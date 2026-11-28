@@ -286,6 +286,19 @@ Dependencies:
 
 Bugfixes:
 
+- The finite projection (`projection="finite"`, `QuadratureProjectionIntegrals`, and with it the core correction of
+  `GPAWPotential`) is accurate for slices thinner than 0.02 Å. The integral table has a limit every 0.02 Å and a slice
+  was read from it by linear interpolation, so two slices of 0.01 Å near a nucleus got the same value (their sum was
+  right): for a carbon atom the slice integrals were off by +-0.5 % up to 0.2 Å from the atom, and by up to 23 % in the on-axis
+  value of the slices 0.03 Å from it. The table now also stores the potential at its limits and is interpolated by
+  cubic Hermite polynomials, and `integration_step` defaults to `None`, which takes the step from the slice thickness:
+  0.02 Å, or the power-of-two fraction of it that is at most a quarter of the slice (0.0025 Å for 0.01 Å slices; the
+  step is not made smaller than 0.00125 Å, with a warning, so slices thinner than 0.005 Å are not fully resolved).
+  The in-plane sum of 0.01 Å slices next to a carbon atom is within 2.6e-5 of the exact slab integral, against 5e-3
+  before. **Behaviour change:** the slices of any thickness are read by the Hermite interpolation. It is more accurate,
+  and changes the on-axis value of the slices that start within about 0.1 Å of a nucleus by up to 0.8 % at a sampling
+  of 0.05 Å (3 % at 0.02 Å), towards the exact value; other slices change by less than 3e-5. Slices thinner than
+  0.08 Å build a finer, larger table, and `integration_step` still fixes the step
 - `AnnularDetector.show()` can be drawn: its one region made a one-colour colormap that matplotlib refused when
   rendering the figure ("data mapping points must start with x=0 and end with x=1"). The detectors with several
   regions keep their colours ([PR #677](https://github.com/abTEM/abTEM/pull/677))
