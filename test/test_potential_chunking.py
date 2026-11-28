@@ -1460,7 +1460,7 @@ class TestCrystalPotentialChunking:
         held = crystal._member_pools = (
             crystal._build_member_pool(
                 crystal.potential_unit,
-                crystal._n_lateral_tiles,
+                crystal._min_pool_size,
                 7,
                 crystal._surface_repetitions,
             ),

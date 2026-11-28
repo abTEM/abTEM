@@ -5,7 +5,7 @@ import warnings
 import numpy as np
 import pytest
 from ase.build import bulk
-from utils import devices
+from utils import devices, requires_mps
 
 from abtem import (
     CrystalPotential,
@@ -16,9 +16,11 @@ from abtem import (
     SMatrix,
     TransmissionFunction,
 )
+from abtem.core import config
 from abtem.core.backend import asnumpy
 from abtem.core.utils import get_dtype
 from abtem.multislice import (
+    MultisliceTransform,
     RealSpaceMultislice,
     transition_potential_multislice_and_detect,
 )
@@ -30,6 +32,20 @@ ENERGY = 200e3
 pytestmark = pytest.mark.filterwarnings(
     "ignore:.*atom.* of the potential unit are within:UserWarning"
 )
+
+
+def _on_metal(function):
+    """Run `function` only on the real Metal device, as emulated float64 needs."""
+    marks = (
+        *requires_mps,
+        pytest.mark.skipif(
+            str(config.get("torch.device")).lower() != "mps",
+            reason="Metal shaders need the real MPS device",
+        ),
+    )
+    for mark in marks:
+        function = mark(function)
+    return function
 
 
 def _unit(device="cpu", sigmas=0.078, directions="xy", num_configs=4):
@@ -99,6 +115,19 @@ def test_mixing_keeps_the_incident_intensity(device):
     )
 
 
+@_on_metal
+def test_mixing_keeps_the_incident_intensity_in_emulated_float64():
+    """The emulated double precision of Metal steps the waves on the GPU, where
+    the rescaling cannot reach them, so a mixed crystal runs on the host."""
+    with config.set({"precision": "float64", "torch.emulate-float64": True}):
+        crystal = _crystal(_unit().build(lazy=False), (1, 1, 60))
+        wave = PlaneWave(energy=ENERGY, extent=crystal.extent, gpts=crystal.gpts)
+        incident = np.sum(np.abs(np.asarray(wave.build(lazy=False).array)) ** 2)
+        exit_wave = np.asarray(wave.multislice(crystal, lazy=False).array)
+    assert exit_wave.dtype == np.complex128
+    assert np.isclose(np.sum(np.abs(exit_wave) ** 2), incident, rtol=1e-12)
+
+
 def test_mixing_of_a_lazy_ensemble_matches_the_eager_one():
     """Each member of a partitioned crystal draws its own phases from its seed,
     so the lazy and eager ensembles agree and their members differ."""
@@ -159,9 +188,17 @@ def test_mixing_is_refused_where_it_is_not_supported():
     crystal = _crystal(_unit(), (1, 1, 2))
     with pytest.raises(NotImplementedError, match="scattering matrix"):
         SMatrix(potential=crystal, energy=ENERGY, semiangle_cutoff=10)
-    with pytest.raises(NotImplementedError, match="RealSpaceMultislice"):
-        PlaneWave(energy=ENERGY).multislice(
-            crystal, algorithm=RealSpaceMultislice(), lazy=False
+    s_matrix = SMatrix(energy=ENERGY, semiangle_cutoff=10, extent=10, gpts=48)
+    with pytest.raises(NotImplementedError, match="scattering matrix"):
+        s_matrix.potential = crystal
+    for lazy in (True, False):
+        with pytest.raises(NotImplementedError, match="RealSpaceMultislice"):
+            PlaneWave(energy=ENERGY).multislice(
+                crystal, algorithm=RealSpaceMultislice(), lazy=lazy
+            )
+    with pytest.raises(NotImplementedError, match="core-loss"):
+        MultisliceTransform(
+            crystal, multislice_func=transition_potential_multislice_and_detect
         )
     waves = PlaneWave(energy=ENERGY, extent=crystal.extent, gpts=crystal.gpts)
     with pytest.raises(NotImplementedError, match="core-loss"):

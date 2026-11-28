@@ -4595,6 +4595,7 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
 
     @potential.setter
     def potential(self, potential: BasePotential):
+        _require_no_phase_scramble_mixing(potential, "the scattering matrix")
         self._potential = potential
         self._grid = _grid_of_potential(potential)
 

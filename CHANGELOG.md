@@ -19,9 +19,10 @@ Features:
   mixed, and a unit known to be displaced along the beam warns at construction. The mixed slices are transmission
   functions, so `generate_slices` takes the `energy` for them, which the Fourier multislice passes; the multislice
   rescales every wave function to its incident intensity after each slice, since a mixed transmission function is not
-  unitary, so the intensity a static potential loses is kept as well. `build()`, iteration and
-  `generate_chunked_slices` of a mixed crystal, the scattering matrix, the core-loss multislice and
-  `RealSpaceMultislice` raise `NotImplementedError` for it ([PR #703](https://github.com/abTEM/abTEM/pull/703))
+  unitary, so the intensity a static potential loses is kept as well; with emulated double precision on Metal this
+  multislice runs on the host. `build()`, iteration and `generate_chunked_slices` of a mixed crystal, the scattering
+  matrix, the core-loss multislice and `RealSpaceMultislice` raise `NotImplementedError` for it, also when a lazy run
+  is set up ([PR #703](https://github.com/abTEM/abTEM/pull/703))
 - Double precision on Apple Metal: the device `mps` with `precision: float64` (it was refused before) keeps
   the data as float64 on the host and runs the Fourier multislice (also the core-loss one), the
   infinite-projection potential and the large host FFTs on the GPU in double-float arithmetic (pairs of

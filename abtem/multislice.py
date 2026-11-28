@@ -1145,6 +1145,8 @@ def multislice_and_detect(
         reason = _EmulatedDoubleMultislice.unsupported_reason(
             waves, algorithm, return_backscattered
         )
+        if reason is None and _uses_phase_scramble_mixing(potential):
+            reason = "phase-scrambled waves are rescaled on the host after every slice"
         if reason is not None:
             _warn_multislice_stays_on_the_host(reason)
             emulate_float64 = False
@@ -1808,6 +1810,15 @@ class MultisliceTransform(WavesTransform[BaseMeasurements]):
             multislice_func = multislice_and_detect
 
         potential = validate_potential(potential)
+        # refused here as well as in the drivers, so that a lazy run fails when it
+        # is set up rather than when it is computed
+        if multislice_func is transition_potential_multislice_and_detect:
+            _require_no_phase_scramble_mixing(potential, "the core-loss multislice")
+        elif not isinstance(
+            multislice_func_kwargs.get("algorithm", FourierMultislice()),
+            FourierMultislice,
+        ):
+            _require_no_phase_scramble_mixing(potential, "RealSpaceMultislice")
 
         self._potential = potential
 
