@@ -23,6 +23,7 @@ from abtem.core import config
 from abtem.core.backend import asnumpy
 from abtem.integrals import (
     GaussianProjectionIntegrals,
+    ProjectionIntegralTable,
     QuadratureProjectionIntegrals,
 )
 from abtem.parametrizations import (
@@ -702,3 +703,134 @@ def test_charge_density_neutral_atom_matches_screened_coulomb_per_slice(z0, devi
     )
     # Far from the atom a neutral atom's potential is ~0 in every slice.
     assert np.abs(numeric[:, -1]).max() < tolerance
+
+
+# --------------------------------------------------------------------------
+# Finite projection of slices thinner than the spacing of the integral table
+# --------------------------------------------------------------------------
+
+
+@devices
+def test_finite_projection_thin_slices_match_slab_integrals(device):
+    """0.01 A slices next to a nucleus against the independent slab integral.
+
+    The integral table is built at limits 0.02 A apart, and a slice integral is
+    read from it by interpolation. Read linearly, two slices of 0.01 A that fall
+    in the same step got the same value, the error alternating by +-0.5 % of the
+    slice (5e-3, 30x the bound below) for a carbon atom at every slice up to 0.2 A
+    away; the table has to resolve the slice, which is what the
+    automatic integration step does.
+
+    Slices that contain the atom or touch the 0.01 A next to it are excluded:
+    their pixel sum is limited by the discretisation of the log-singular core
+    (see test_finite_projection_atom_slice_converges), not by the table. The
+    others agree to the 2.6e-5 that the truncation at the 1e-7 eV cutoff
+    leaves (their error is that constant at every slice, float32 included, which
+    is how it is known not to be the table); 2e-4 is ~8x that.
+    """
+    parametrization = LobatoParametrization()
+    z0, dz, sampling = 4.003, 0.01, 0.0125
+    atoms = Atoms([6], positions=[(3.0063, 2.9937, z0)], cell=(6.0, 6.0, 8.0))
+    potential = Potential(
+        atoms,
+        sampling=sampling,
+        slice_thickness=dz,
+        integrator=QuadratureProjectionIntegrals(
+            parametrization, cutoff_tolerance=_TIGHT_CUTOFF
+        ),
+        device=device,
+    )
+
+    first = int(z0 // dz) - 2
+    last = first + 25
+    built = potential.build(first_slice=first, last_slice=last, lazy=False)
+    numeric = asnumpy(built.array).astype(np.float64).sum((1, 2)) * sampling**2
+
+    V = parametrization.potential("C")
+    limits = potential.slice_limits[first:last]
+    oracle = np.array([_slab_integral(V, a - z0, b - z0) for a, b in limits])
+
+    away = np.array([b <= z0 - 0.01 or a >= z0 + 0.01 for a, b in limits])
+    assert away.sum() >= 20
+    rel = numeric / oracle - 1
+    assert np.abs(rel[away]).max() < 2e-4, rel
+
+
+def test_automatic_integration_step_follows_the_slice_thickness():
+    """The step is the default 0.02 A for slices of 0.08 A and thicker, and
+    otherwise the power-of-two fraction of it that is at most a quarter of the
+    slice (so that slices of nearly the same thickness share one table). A given
+    step is used as it is."""
+    integrator = QuadratureProjectionIntegrals()
+    assert integrator.integration_step is None
+    steps = {
+        t: integrator._resolve_integration_step(t)
+        for t in (None, 0.0, 2.0, 0.5, 0.08, 0.05, 0.0125, 0.01, 0.005)
+    }
+    assert steps == {
+        None: 0.02,
+        0.0: 0.02,
+        2.0: 0.02,
+        0.5: 0.02,
+        0.08: 0.02,
+        0.05: 0.01,
+        0.0125: 0.0025,
+        0.01: 0.0025,
+        0.005: 0.00125,
+    }
+
+    fixed = QuadratureProjectionIntegrals(integration_step=0.03)
+    assert fixed.integration_step == 0.03
+    assert fixed._resolve_integration_step(0.001) == 0.03
+
+    # Thinner than the floor of 0.005 A: the floor is used, and the user is told.
+    with pytest.warns(UserWarning, match="too thin"):
+        assert integrator._resolve_integration_step(0.0025) == 0.00125
+
+
+def test_integral_tables_are_kept_per_integration_step():
+    """A table built for one step must not serve slices that need another."""
+    integrator = QuadratureProjectionIntegrals()
+    sampling = (0.1, 0.1)
+    coarse = integrator.get_integral_table("C", sampling)
+    fine = integrator.get_integral_table("C", sampling, 0.005)
+    assert integrator.get_integral_table("C", sampling, 0.005) is fine
+    assert integrator.get_integral_table("C", sampling) is coarse
+    assert fine is not coarse
+    assert np.diff(fine.limits).max() < np.diff(coarse.limits).max()
+
+
+def test_hermite_integral_table_interpolation():
+    """With its slopes, the table interpolates a cumulative integral by cubic
+    Hermite polynomials: exact for a cubic whatever the limits, and continued
+    beyond the first and last limit with the slope of that limit."""
+    limits = np.array([-1.0, -0.2, 0.3, 0.4, 1.5])
+    radial = np.array([0.1, 0.2])
+    scale = np.array([1.0, -2.0])
+
+    def cumulative(z):
+        return (z**3 - z + 0.5)[:, None] * scale
+
+    def slope(z):
+        return (3 * z**2 - 1)[:, None] * scale
+
+    table = ProjectionIntegralTable(radial, limits, cumulative(limits), slope(limits))
+    a = np.array([-0.9, -0.1, 0.35, 0.0])
+    b = np.array([-0.5, 0.39, 1.4, 1.0])
+    np.testing.assert_allclose(
+        table.integrate(a, b), cumulative(b) - cumulative(a), atol=1e-12
+    )
+
+    beyond = np.array([-3.0, 2.5])
+    inside = np.array([limits[0], limits[-1]])
+    expected = cumulative(inside) + (beyond - inside)[:, None] * slope(inside)
+    np.testing.assert_allclose(
+        table.integrate(inside, beyond), expected - cumulative(inside), atol=1e-12
+    )
+
+    # Without slopes the table is interpolated linearly, as it used to be.
+    linear = ProjectionIntegralTable(radial, limits, cumulative(limits))
+    np.testing.assert_allclose(
+        linear.integrate(limits[1:2], limits[2:3]),
+        cumulative(limits[2:3]) - cumulative(limits[1:2]),
+    )

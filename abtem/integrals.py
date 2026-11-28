@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from abc import ABCMeta, abstractmethod
 from collections import OrderedDict
 from collections.abc import Mapping
@@ -756,11 +757,10 @@ def superpose_deltas(
 
     if weights is not None:
         v = v * weights[None]
-    
+
     try:
         xp.add.at(array, (i, j), v)
     except AttributeError:
-        
         if device_name_from_array_module(xp) == "gpu":
             cupyx.scatter_add(array, (i, j), v)
         else:
@@ -1127,15 +1127,33 @@ class ProjectionIntegralTable:
     limits : array
         The points along the projection direction where the projection integrals are
         evaluated.
+    values : array
+        The cumulative projection integral at each limit and radial point.
+    derivatives : array, optional
+        The derivative of the cumulative integral with respect to the limit, i.e. the
+        potential itself, at each limit and radial point. With the derivatives the
+        table is interpolated by cubic Hermite polynomials, which resolves an interval
+        between two limits much better than the piecewise-linear interpolation used
+        without them; that is what makes slices thinner than the spacing of the limits
+        accurate.
     """
 
-    def __init__(self, radial_gpts: np.ndarray, limits: np.ndarray, values: np.ndarray):
+    def __init__(
+        self,
+        radial_gpts: np.ndarray,
+        limits: np.ndarray,
+        values: np.ndarray,
+        derivatives: np.ndarray | None = None,
+    ):
         assert values.shape[0] == len(limits)
         assert values.shape[1] == len(radial_gpts)
+        if derivatives is not None:
+            assert derivatives.shape == values.shape
 
         self._radial_gpts = radial_gpts
         self._limits = limits
         self._values = values
+        self._derivatives = derivatives
 
     @property
     def radial_gpts(self) -> np.ndarray:
@@ -1149,7 +1167,16 @@ class ProjectionIntegralTable:
     def values(self) -> np.ndarray:
         return self._values
 
+    @property
+    def derivatives(self) -> np.ndarray | None:
+        return self._derivatives
+
     def _interpolate(self, x: np.ndarray) -> np.ndarray:
+        if self._derivatives is None:
+            return self._interpolate_linear(x)
+        return self._interpolate_hermite(x)
+
+    def _interpolate_linear(self, x: np.ndarray) -> np.ndarray:
         # Piecewise-linear interpolation along the limits axis with linear
         # extrapolation from the end segments; equivalent to
         # scipy.interpolate.interp1d(limits, values, axis=0, kind="linear",
@@ -1163,6 +1190,35 @@ class ProjectionIntegralTable:
         return self._values[idx] + weights[..., None] * (
             self._values[idx + 1] - self._values[idx]
         )
+
+    def _interpolate_hermite(self, x: np.ndarray) -> np.ndarray:
+        # Cubic Hermite interpolation of the cumulative integral from its values
+        # and slopes (the potential) at the limits. Outside the limits the
+        # integral continues with the slope of the end point, as the linear
+        # interpolation extrapolates, so an atom beyond the cutoff behaves the same.
+        limits = self._limits
+        clipped = np.clip(x, limits[0], limits[-1])
+        idx = np.searchsorted(limits, clipped, side="right") - 1
+        idx = np.clip(idx, 0, len(limits) - 2)
+        x0 = limits[idx]
+        h = limits[idx + 1] - x0
+        t = ((clipped - x0) / h)[..., None]
+        h = h[..., None]
+        t2 = t * t
+        t3 = t2 * t
+
+        y0, y1 = self._values[idx], self._values[idx + 1]
+        d0, d1 = self._derivatives[idx], self._derivatives[idx + 1]
+        result = (
+            (2 * t3 - 3 * t2 + 1) * y0
+            + (t3 - 2 * t2 + t) * h * d0
+            + (3 * t2 - 2 * t3) * y1
+            + (t3 - t2) * h * d1
+        )
+
+        below = np.minimum(x - limits[0], 0.0)[..., None]
+        above = np.maximum(x - limits[-1], 0.0)[..., None]
+        return result + below * self._derivatives[0] + above * self._derivatives[-1]
 
     def integrate(self, a: float | np.ndarray, b: float | np.ndarray) -> np.ndarray:
         a = np.atleast_1d(np.asarray(a, dtype=self._limits.dtype))
@@ -1205,6 +1261,16 @@ def cutoff_taper(radial_gpts, cutoff, taper):
     return taper_values
 
 
+_DEFAULT_INTEGRATION_STEP = 0.02
+# The cubic Hermite interpolation of the table resolves a slice to about 1e-4 on
+# the axis of an atom from four steps per slice, and to about 1e-2 from one.
+_STEPS_PER_SLICE = 4
+# A table has 2 * cutoff / step rows (4000 for carbon at 0.0025 Å, each with twice
+# the number of radial points as numbers), so the step is not made smaller than
+# this by the thickness of a slice alone.
+_MIN_AUTOMATIC_INTEGRATION_STEP = _DEFAULT_INTEGRATION_STEP / 16
+
+
 class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
     """
     Projection integration plan for calculating finite projection integrals based on
@@ -1224,7 +1290,16 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         to zero. Default is 0.85.
     integration_step : float, optional
         The step size between integration limits used for calculating the integral
-        table. Default is 0.02.
+        table [Å]. The integral of a slice is read from the table by cubic Hermite
+        interpolation between the limits, so a slice thinner than the step is
+        resolved only to the extent that the potential is smooth over a step, which
+        near a nucleus it is not. By default (None) the step is 0.02 Å, or a power
+        of two smaller than that so that the step is at most a quarter of the slice
+        thickness, which keeps the integral of a slice accurate to about 1e-4 of its
+        value on the axis of an atom for slices down to 0.005 Å; the steps are
+        chosen per slice, and a table is calculated for each step used. Slices
+        thinner than 0.005 Å use the step of a 0.005 Å slice, with a warning, because
+        the table grows as the inverse of the step; pass a step to choose it.
     quad_order : int, optional
         Order of quadrature integration passed to scipy.integrate.fixed_quad.
         Default is 8.
@@ -1238,7 +1313,7 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         cutoff_tolerance: float = 1e-4,
         inner_cutoff_factor: float = 2.0,
         taper: float = 0.85,
-        integration_step: float = 0.02,
+        integration_step: float | None = None,
         quad_order: int = 8,
     ):
         self._parametrization = validate_parametrization(parametrization)
@@ -1291,10 +1366,40 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         return self._cutoff_tolerance
 
     @property
-    def integration_step(self) -> float:
+    def integration_step(self) -> float | None:
         """The step size between integration limits used for calculating the integral
-        table."""
+        table [Å], or None if it follows the thickness of the slices."""
         return self._integration_step
+
+    def _resolve_integration_step(self, thickness: float | None = None) -> float:
+        """The step between the limits of the integral table used for slices of the
+        given thickness [Å]."""
+        if self._integration_step is not None:
+            return self._integration_step
+
+        if thickness is None or not thickness > 0:
+            return _DEFAULT_INTEGRATION_STEP
+
+        target = thickness / _STEPS_PER_SLICE
+        if target >= _DEFAULT_INTEGRATION_STEP:
+            return _DEFAULT_INTEGRATION_STEP
+
+        # Powers of two of the default, so that slices of similar thickness (the
+        # last slice of a cell is often a little thinner) share a table.
+        n = int(np.ceil(np.log2(_DEFAULT_INTEGRATION_STEP / target) - 1e-9))
+        step = _DEFAULT_INTEGRATION_STEP / 2**n
+        if step < _MIN_AUTOMATIC_INTEGRATION_STEP:
+            warnings.warn(
+                f"The slice thickness {thickness:.4g} Å is too thin for the "
+                f"automatic integration step; the projection integrals of "
+                f"QuadratureProjectionIntegrals use a step of "
+                f"{_MIN_AUTOMATIC_INTEGRATION_STEP:.4g} Å, so a slice is resolved "
+                f"to fewer than {_STEPS_PER_SLICE} steps. Pass integration_step "
+                f"to choose the step.",
+                stacklevel=3,
+            )
+            step = _MIN_AUTOMATIC_INTEGRATION_STEP
+        return step
 
     def cutoff(self, symbol: str) -> float:
         return optimize_cutoff(
@@ -1319,19 +1424,24 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         ) / 2
         return taper_values
 
-    def _integral_limits(self, cutoff: float):
-        limits = np.linspace(-cutoff, 0, int(np.ceil(cutoff / self._integration_step)))
+    def _integral_limits(self, cutoff: float, integration_step: float | None = None):
+        if integration_step is None:
+            integration_step = self._resolve_integration_step()
+        limits = np.linspace(-cutoff, 0, int(np.ceil(cutoff / integration_step)))
         return np.concatenate((limits, -limits[::-1][1:]))
 
     def _calculate_integral_table(
-        self, symbol: str, sampling: tuple[float, float]
+        self,
+        symbol: str,
+        sampling: tuple[float, float],
+        integration_step: float | None = None,
     ) -> ProjectionIntegralTable:
         potential = self.parametrization.potential(symbol)
         cutoff = self.cutoff(symbol)
 
         inner_limit = min(sampling) / self._inner_cutoff_factor
         radial_gpts = self._radial_gpts(inner_limit, cutoff)
-        limits = self._integral_limits(cutoff)
+        limits = self._integral_limits(cutoff, integration_step)
 
         # def potential_blurred(r, func):
         #     ri = np.linspace(-4, 4, 101)[(None,) * len(r.shape)]
@@ -1368,11 +1478,16 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
                 + integrate.fixed_quad(project_along_z, a, b, n=self._quad_order)[0]
             )
 
-        table = table * self._taper_values(radial_gpts, cutoff, self._taper)[None]
+        taper_values = self._taper_values(radial_gpts, cutoff, self._taper)[None]
+        table = table * taper_values
 
-        return ProjectionIntegralTable(radial_gpts, limits[1:], table)
+        # The slope of the cumulative integral is the potential itself; with it the
+        # table is interpolated by cubic Hermite polynomials.
+        derivatives = project_along_z(limits[1:]).T * taper_values
 
-    def get_integral_table(self, symbol, sampling):
+        return ProjectionIntegralTable(radial_gpts, limits[1:], table, derivatives)
+
+    def get_integral_table(self, symbol, sampling, integration_step=None):
         """
         Build table of projection integrals of the radial atomic potential.
 
@@ -1380,20 +1495,27 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         ----------
         symbol : str
             Chemical symbol to build the integral table.
-        inner_limit : float, optional
-            Smallest radius from the core at which to calculate the projection integral
-            [Å].
+        sampling : tuple of float
+            The sampling of the grid the potential is calculated on [Å], which sets
+            the smallest radius from the core at which to calculate the projection
+            integral.
+        integration_step : float, optional
+            The step between the limits of the table [Å]. Default is the
+            `integration_step` of the integrator, or 0.02 Å if that follows the
+            thickness of the slices.
 
         Returns
         -------
         projection_integral_table :
             ProjectionIntegralTable
         """
-        key = (symbol, tuple(sampling), _precision_key())
+        if integration_step is None:
+            integration_step = self._resolve_integration_step()
+        key = (symbol, tuple(sampling), integration_step, _precision_key())
         table = self._tables.get(key)
         if table is None:
             table = self._tables.put(
-                key, self._calculate_integral_table(symbol, sampling)
+                key, self._calculate_integral_table(symbol, sampling, integration_step)
             )
 
         return table
@@ -1410,8 +1532,11 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         xp = get_array_module(device)
 
         array = xp.zeros(gpts, dtype=get_dtype(complex=False))
+        integration_step = self._resolve_integration_step(b - a)
         for number in np.unique(atoms.numbers):
-            table = self.get_integral_table(chemical_symbols[number], sampling)
+            table = self.get_integral_table(
+                chemical_symbols[number], sampling, integration_step
+            )
 
             positions = atoms.positions[atoms.numbers == number]
 
