@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import warnings
 
 import dask.config
 import pytest
@@ -142,6 +143,68 @@ class TestEnvironmentVariables:
         assert "chunk_size" not in fresh_config["dask"]
 
 
+class TestSectionAndKeyVariables:
+    """``ABTEM_<SECTION>`` and ``ABTEM_<SECTION>__<KEY>`` in one environment:
+    the variable of the key wins, whatever the order of the environment."""
+
+    SECTION = "ABTEM_DIAGNOSTICS"
+    KEY = "ABTEM_DIAGNOSTICS__TASK_PROGRESS"
+
+    @staticmethod
+    def _environment(items, section_first):
+        return dict(items if section_first else reversed(items))
+
+    @pytest.mark.parametrize("section_first", [True, False])
+    def test_a_key_variable_wins_over_a_section_set_to_a_value(self, section_first):
+        env = self._environment([(self.SECTION, "1"), (self.KEY, "1")], section_first)
+
+        with pytest.warns(UserWarning) as record:
+            collected = config.collect_env(env)
+
+        assert collected == {"diagnostics": {"task_progress": 1}}
+        message = str(record[0].message)
+        assert "ABTEM_DIAGNOSTICS=1" in message
+        assert self.KEY in message
+
+    @pytest.mark.parametrize("section_first", [True, False])
+    def test_a_key_variable_overrides_the_key_of_a_section_given_as_a_dict(
+        self, section_first
+    ):
+        env = self._environment(
+            [
+                (self.SECTION, "{'task-progress': False, 'progress-bar': True}"),
+                (self.KEY, "1"),
+            ],
+            section_first,
+        )
+
+        collected = config.collect_env(env)
+
+        assert collected == {"diagnostics": {"task-progress": 1, "progress-bar": True}}
+
+    @pytest.mark.parametrize("section_first", [True, False])
+    def test_the_deprecated_dask_variables_resolve_the_same_way(self, section_first):
+        env = self._environment(
+            [("DASK_DIAGNOSTICS", "1"), ("DASK_DIAGNOSTICS__TASK_PROGRESS", "1")],
+            section_first,
+        )
+
+        with pytest.warns(FutureWarning):
+            with pytest.warns(UserWarning) as record:
+                collected = config.collect_legacy_env(env)
+
+        assert collected == {"diagnostics": {"task_progress": 1}}
+        message = str(next(w for w in record if w.category is UserWarning).message)
+        assert "DASK_DIAGNOSTICS=1" in message
+        assert "DASK_DIAGNOSTICS__TASK_PROGRESS" in message
+
+    def test_a_lone_section_or_a_lone_key_is_unchanged(self):
+        assert config.collect_env({self.SECTION: "1"}) == {"diagnostics": 1}
+        assert config.collect_env({self.KEY: "1"}) == {
+            "diagnostics": {"task_progress": 1}
+        }
+
+
 class TestControlEnvVarsDoNotLeak:
     """ABTEM_CONFIG/ABTEM_ROOT_CONFIG control config *discovery* (_get_paths);
     they must not also be read as configuration values by collect_env, or
@@ -173,6 +236,40 @@ class TestMalformedYaml:
 
         # Falls back to the shipped default rather than raising.
         assert config.get("device", config=fresh_config) == "cpu"
+
+
+class TestValueInPlaceOfASection:
+    """A section of the defaults set to a value, so its keys read their defaults."""
+
+    def test_warns_once_where_the_configuration_is_loaded(self, tmp_path, fresh_config):
+        write_config(tmp_path, "diagnostics: true")
+        with pytest.warns(UserWarning, match="'diagnostics' to True where a section"):
+            refresh_into(fresh_config, paths=[tmp_path])
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            value = config.get("diagnostics.task_progress", False, config=fresh_config)
+        assert value is False
+
+    def test_an_environment_variable_warns_once(self, fresh_config):
+        with pytest.warns(UserWarning, match="'diagnostics' to 1 where") as record:
+            refresh_into(fresh_config, env={"ABTEM_DIAGNOSTICS": "1"})
+        assert len(record) == 1
+
+    def test_nested_keys_and_missing_keys_do_not_warn(self, fresh_config):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            refresh_into(fresh_config, env={"ABTEM_DIAGNOSTICS__TASK_PROGRESS": "1"})
+            assert config.get("diagnostics.task_progress", config=fresh_config) == 1
+            assert config.get("diagnostics.no_such_key", 7, config=fresh_config) == 7
+
+    def test_a_read_without_a_default_raises(self, tmp_path, fresh_config):
+        write_config(tmp_path, "diagnostics: true")
+        with pytest.warns(UserWarning, match="'diagnostics'"):
+            refresh_into(fresh_config, paths=[tmp_path])
+
+        with pytest.raises(TypeError):
+            config.get("diagnostics.task_progress", config=fresh_config)
 
 
 class TestLegacyDaskEnvironmentVariables:
