@@ -19,7 +19,7 @@ from abtem.core import config
 from abtem.core.axes import AxisMetadata
 from abtem.core.backend import emulates_float64, get_array_module
 from abtem.core.chunks import Chunks, ValidatedChunks, validate_chunks
-from abtem.core.complex import complex_exponential
+from abtem.core.complex import abs2, complex_exponential
 from abtem.core.diagnostics import TqdmWrapper
 from abtem.core.energy import energy2wavelength
 from abtem.core.ensemble import (
@@ -959,14 +959,14 @@ class RealSpaceMultislice:
 
 
 def _uses_phase_scramble_mixing(potential) -> bool:
-    return getattr(potential, "mixing", None) == "phase_scramble"
+    """Whether `potential` yields phase-scrambled slices (see `CrystalPotential`)."""
+    return getattr(potential, "_phase_scrambles", False)
 
 
 def _total_intensity(waves: Waves):
-    """The total intensity of every member of ``waves``, in double precision."""
+    """The total intensity of every member of ``waves``."""
     xp = get_array_module(waves.device)
-    intensity = xp.abs(waves._array).astype(xp.float64) ** 2
-    return xp.sum(intensity, axis=(-2, -1), keepdims=True)
+    return xp.sum(abs2(waves._array), axis=(-2, -1), keepdims=True)
 
 
 def _rescale_total_intensity(waves: Waves, target) -> None:
@@ -974,16 +974,15 @@ def _rescale_total_intensity(waves: Waves, target) -> None:
 
     The transmission functions of ``mixing="phase_scramble"`` are an average of
     the pool's transmission functions with random phases, so they are not unitary,
-    and the intensity of the wave would grow or decay geometrically with depth.
-    Every step of the multislice is linear in the wave, so rescaling a member
-    after a slice changes only its overall intensity, which is held at the
-    incident one. The intensity a static potential loses beyond the antialiasing
-    aperture is therefore kept.
+    and the intensity of the wave would decay geometrically with depth. Every step
+    of the multislice is linear in the wave, so rescaling a member after a slice
+    changes only its overall intensity, which is held at the incident one. Each
+    member is rescaled by itself, as each is a separate measurement, such as one
+    probe position.
     """
     xp = get_array_module(waves.device)
-    total = xp.maximum(_total_intensity(waves), xp.finfo(xp.float64).tiny)
-    scale = xp.sqrt(target / total).astype(waves._array.dtype)
-    waves._array = waves._array * scale
+    total = xp.maximum(_total_intensity(waves), np.finfo(get_dtype()).tiny)
+    waves._array = waves._array * xp.sqrt(target / total)
 
 
 def _require_no_phase_scramble_mixing(potential, method: str) -> None:

@@ -11,6 +11,17 @@ Fixes that were also released in 1.0.11 are listed under that version as well.
 
 Features:
 
+- `CrystalPotential(..., mixing="phase_scramble")` combines all frozen-phonon configurations of the unit in every slice,
+  as the sum of their transmission functions with independent random phases divided by their number (B.G. Mendis,
+  Microsc. Microanal. 29 (2023) 1111), so that a single pass samples all frozen-phonon pathways and a small pool gives a
+  smooth thermal diffuse background; the default `mixing="random"` draws one configuration per lateral tile as before.
+  The pool is the unit's own (it is not enlarged to the number of lateral tiles), a unit without frozen phonons is not
+  mixed, and a unit known to be displaced along the beam warns at construction. The mixed slices are transmission
+  functions, so `generate_slices` takes the `energy` for them, which the Fourier multislice passes; the multislice
+  rescales every wave function to its incident intensity after each slice, since a mixed transmission function is not
+  unitary, so the intensity a static potential loses is kept as well. `build()`, iteration and
+  `generate_chunked_slices` of a mixed crystal, the scattering matrix, the core-loss multislice and
+  `RealSpaceMultislice` raise `NotImplementedError` for it ([PR #703](https://github.com/abTEM/abTEM/pull/703))
 - Double precision on Apple Metal: the device `mps` with `precision: float64` (it was refused before) keeps
   the data as float64 on the host and runs the Fourier multislice (also the core-loss one), the
   infinite-projection potential and the large host FFTs on the GPU in double-float arithmetic (pairs of

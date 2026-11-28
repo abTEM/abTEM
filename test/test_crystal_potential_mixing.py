@@ -1,0 +1,170 @@
+"""The phase-scramble mixing of a `CrystalPotential` (``mixing="phase_scramble"``)."""
+
+import warnings
+
+import numpy as np
+import pytest
+from ase.build import bulk
+from utils import devices
+
+from abtem import (
+    CrystalPotential,
+    FrozenPhonons,
+    PixelatedDetector,
+    PlaneWave,
+    Potential,
+    SMatrix,
+    TransmissionFunction,
+)
+from abtem.core.backend import asnumpy
+from abtem.core.utils import get_dtype
+from abtem.multislice import (
+    RealSpaceMultislice,
+    transition_potential_multislice_and_detect,
+)
+
+ENERGY = 200e3
+
+# The atoms of the cubic cell lie on its entrance plane, which a crystal that
+# corrects its surfaces warns about.
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:.*atom.* of the potential unit are within:UserWarning"
+)
+
+
+def _unit(device="cpu", sigmas=0.078, directions="xy", num_configs=4):
+    si = bulk("Si", crystalstructure="diamond", a=5.43, cubic=True)
+    frozen_phonons = FrozenPhonons(
+        si, num_configs=num_configs, sigmas=sigmas, directions=directions, seed=1
+    )
+    return Potential(
+        frozen_phonons, gpts=(48, 48), slice_thickness=5.43 / 4, device=device
+    )
+
+
+def _crystal(unit, repetitions, mixing="phase_scramble", **kwargs):
+    kwargs = {"num_frozen_phonons": 1, "seeds": (0,), **kwargs}
+    return CrystalPotential(unit, repetitions=repetitions, mixing=mixing, **kwargs)
+
+
+def _pattern(crystal, device="cpu", lazy=False):
+    wave = PlaneWave(energy=ENERGY, device=device)
+    pattern = wave.multislice(crystal, PixelatedDetector(max_angle="valid"), lazy=lazy)
+    pattern = asnumpy(pattern.compute().array if lazy else pattern.array)
+    return pattern / pattern.sum()
+
+
+@devices
+def test_mixed_slices_of_a_laterally_tiled_crystal(device):
+    """The mixture is formed on the unit cell and tiled, and the pool is the
+    unit's own: it is not enlarged to the four lateral tiles."""
+    unit = _unit(device, num_configs=2).build(lazy=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        crystal = _crystal(unit, (2, 2, 4))
+        slices = list(crystal.generate_slices(energy=ENERGY))
+
+    assert crystal._built_pool().shape[0] == 2
+    assert len(slices) == 16
+    for slic in slices:
+        assert isinstance(slic, TransmissionFunction)
+        array = asnumpy(slic.array)
+        assert np.all(np.isfinite(array))
+        assert np.array_equal(array[:, :48], array[:, 48:])
+        assert np.array_equal(array[:, :, :48], array[:, :, 48:])
+        assert array.dtype == get_dtype(complex=True)
+
+
+@devices
+@pytest.mark.parametrize("correct_surfaces", [False, True])
+def test_mixing_identical_configurations_is_elastic(device, correct_surfaces):
+    """Mixing identical configurations multiplies every slice by a random
+    constant, which the rescaling removes: the pattern is the elastic one."""
+    unit = _unit(device, sigmas=0.0)
+    kwargs = {"correct_surfaces": correct_surfaces}
+    mixed = _pattern(_crystal(unit, (1, 1, 10), **kwargs), device)
+    static = _pattern(_crystal(unit, (1, 1, 10), mixing="random", **kwargs), device)
+    assert np.allclose(mixed, static, atol=1e-5 * static.max())
+
+
+@devices
+def test_mixing_keeps_the_incident_intensity(device):
+    crystal = _crystal(_unit(device).build(lazy=False), (1, 1, 60))
+    wave = PlaneWave(energy=ENERGY, extent=crystal.extent, gpts=crystal.gpts)
+    incident = asnumpy(wave.build(lazy=False).array)
+    exit_wave = asnumpy(wave.multislice(crystal, lazy=False).array)
+    assert np.all(np.isfinite(exit_wave))
+    assert np.isclose(
+        np.sum(np.abs(exit_wave) ** 2), np.sum(np.abs(incident) ** 2), rtol=1e-4
+    )
+
+
+def test_mixing_of_a_lazy_ensemble_matches_the_eager_one():
+    """Each member of a partitioned crystal draws its own phases from its seed,
+    so the lazy and eager ensembles agree and their members differ."""
+    crystal = _crystal(
+        _unit(), (1, 1, 4), num_frozen_phonons=2, seeds=(0, 1), ensemble_mean=False
+    )
+    lazy = _pattern(crystal, lazy=True)
+    eager = _pattern(crystal, lazy=False)
+    assert np.allclose(lazy, eager, atol=1e-6 * eager.max())
+    assert not np.allclose(eager[0], eager[1])
+
+
+def test_a_unit_without_frozen_phonons_is_not_mixed():
+    """The slices of a static unit are not mixed, so nothing is rescaled and
+    nothing that needs unmixed slices is refused."""
+    unit = _unit(num_configs=1, sigmas=0.0)
+    mixed = _crystal(unit, (1, 1, 10), num_frozen_phonons=None, seeds=None)
+    static = _crystal(
+        unit, (1, 1, 10), mixing="random", num_frozen_phonons=None, seeds=None
+    )
+    assert not mixed._phase_scrambles
+    assert np.array_equal(_pattern(mixed), _pattern(static))
+    mixed.build(lazy=False)
+    SMatrix(potential=mixed, energy=ENERGY, semiangle_cutoff=10)
+
+
+@pytest.mark.parametrize("directions, warns", [("xy", False), ("xyz", True)])
+def test_mixing_warns_once_of_displacements_along_the_beam(directions, warns):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        crystal = _crystal(_unit(directions=directions), (1, 1, 2))
+        list(crystal.generate_slices(energy=ENERGY))
+    caught = [w for w in caught if "displaced along" in str(w.message)]
+    assert len(caught) == int(warns)
+    if warns:
+        assert caught[0].filename == __file__
+
+
+def test_an_unknown_mixing_raises():
+    with pytest.raises(ValueError, match="mixing must be"):
+        _crystal(_unit(), (1, 1, 2), mixing="scrambled")
+
+
+def test_mixed_slices_need_the_energy():
+    crystal = _crystal(_unit(), (1, 1, 2))
+    for method in (
+        crystal.generate_slices,
+        crystal.build,
+        crystal.generate_chunked_slices,
+        lambda: next(iter(crystal)),
+    ):
+        with pytest.raises(NotImplementedError, match="phase_scramble"):
+            result = method()
+            next(iter(result))
+
+
+def test_mixing_is_refused_where_it_is_not_supported():
+    crystal = _crystal(_unit(), (1, 1, 2))
+    with pytest.raises(NotImplementedError, match="scattering matrix"):
+        SMatrix(potential=crystal, energy=ENERGY, semiangle_cutoff=10)
+    with pytest.raises(NotImplementedError, match="RealSpaceMultislice"):
+        PlaneWave(energy=ENERGY).multislice(
+            crystal, algorithm=RealSpaceMultislice(), lazy=False
+        )
+    waves = PlaneWave(energy=ENERGY, extent=crystal.extent, gpts=crystal.gpts)
+    with pytest.raises(NotImplementedError, match="core-loss"):
+        transition_potential_multislice_and_detect(
+            waves.build(lazy=False), crystal, None
+        )
