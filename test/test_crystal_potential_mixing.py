@@ -8,6 +8,7 @@ from ase.build import bulk
 from utils import devices, requires_mps
 
 from abtem import (
+    AtomsEnsemble,
     CrystalPotential,
     FrozenPhonons,
     PixelatedDetector,
@@ -166,22 +167,43 @@ def test_mixing_warns_once_of_displacements_along_the_beam(directions, warns):
         assert caught[0].filename == __file__
 
 
+@pytest.mark.parametrize("axis, warns", [(0, False), (2, True)])
+def test_mixing_warns_of_snapshots_that_differ_along_the_beam(axis, warns):
+    """An ensemble of atoms warns only when its snapshots differ in z."""
+    si = bulk("Si", crystalstructure="diamond", a=5.43, cubic=True)
+    rng = np.random.default_rng(0)
+    snapshots = []
+    for _ in range(3):
+        atoms = si.copy()
+        atoms.positions[:, axis] += rng.normal(0.0, 0.078, len(atoms))
+        snapshots.append(atoms)
+    unit = Potential(
+        AtomsEnsemble(snapshots), gpts=(48, 48), slice_thickness=5.43 / 4
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _crystal(unit, (1, 1, 2))
+    caught = [w for w in caught if "displaced along" in str(w.message)]
+    assert len(caught) == int(warns)
+
+
 def test_an_unknown_mixing_raises():
     with pytest.raises(ValueError, match="mixing must be"):
         _crystal(_unit(), (1, 1, 2), mixing="scrambled")
 
 
 def test_mixed_slices_need_the_energy():
+    """Every path that makes slices without the energy raises at the call, and
+    names itself."""
     crystal = _crystal(_unit(), (1, 1, 2))
-    for method in (
-        crystal.generate_slices,
-        crystal.build,
-        crystal.generate_chunked_slices,
-        lambda: next(iter(crystal)),
+    for method, name in (
+        (crystal.generate_slices, r"generate_slices\(\) without energy"),
+        (crystal.build, r"build\(\)"),
+        (crystal.generate_chunked_slices, r"generate_chunked_slices\(\)"),
+        (lambda: iter(crystal), "Iterating"),
     ):
-        with pytest.raises(NotImplementedError, match="phase_scramble"):
-            result = method()
-            next(iter(result))
+        with pytest.raises(NotImplementedError, match=rf"^{name} .*phase_scramble"):
+            method()
 
 
 def test_mixing_is_refused_where_it_is_not_supported():
