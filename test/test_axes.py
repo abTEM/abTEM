@@ -44,13 +44,24 @@ def test_linear_axis_getitem_with_length_one_tuple():
     [slice(None, None, -1), slice(None, None, 2), slice(-3, None), slice(5, 2), -1],
 )
 def test_linear_axis_getitem_rejects_unsupported_slices(bad_item):
-    """Strided, negative or empty slices cannot be represented by shifting the
+    """Strided, negative or reversed slices cannot be represented by shifting the
     offset. This must raise TypeError, which `_get_ensemble_axes_metadata_items`
     catches to fall back to a plain copy of the axis."""
     axis = RealSpaceAxis(offset=10.0, sampling=0.5)
 
     with pytest.raises(TypeError):
         axis[bad_item]
+
+
+@pytest.mark.parametrize("start", [0, 2])
+def test_linear_axis_getitem_of_an_empty_slice_shifts_the_offset(start):
+    # a lazy ensemble axis of length 0 partitions into `slice(0, 0)`
+    axis = RealSpaceAxis(offset=10.0, sampling=0.5)
+
+    empty = axis[start:start]
+
+    assert empty.offset == pytest.approx(10.0 + start * 0.5)
+    assert empty.sampling == axis.sampling
 
 
 def test_linear_axis_getitem_rejects_unsupported_types():

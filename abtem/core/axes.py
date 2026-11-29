@@ -262,9 +262,11 @@ class LinearAxis(AxisMetadata):
                 f"step, got {item!r}"
             )
 
-        if start < 0 or (stop is not None and stop <= start):
+        # An empty slice (stop equal to start) is represented: a lazy ensemble axis of
+        # length 0 partitions into `slice(0, 0)`.
+        if start < 0 or (stop is not None and stop < start):
             raise TypeError(
-                f"{type(self).__name__} does not support the negative or empty "
+                f"{type(self).__name__} does not support the negative or reversed "
                 f"index {item!r}"
             )
 

@@ -786,3 +786,29 @@ def test_real_space_pixelated_detector_resamples_to_a_sampling_that_divides_the_
 
     assert result.shape == (36, 36)
     assert result.base_axes_metadata[0].sampling == pytest.approx(0.3)
+
+
+@pytest.mark.parametrize(
+    "detector",
+    [abtem.AnnularDetector(inner=50, outer=100), abtem.PixelatedDetector(max_angle=50)],
+    ids=["annular", "pixelated"],
+)
+def test_detector_of_lazy_waves_sliced_to_no_scan_positions(detector):
+    scan = abtem.GridScan(start=(0, 0), end=(4, 4), sampling=1.0)
+    probe = abtem.Probe(energy=100e3, semiangle_cutoff=20, gpts=64, extent=8)
+    waves = probe.build(scan=scan, lazy=True)
+
+    measurement = detector.detect(waves[2:2]).compute()
+
+    assert measurement.shape[0] == 0
+    assert measurement.array.size == 0
+
+
+def test_apply_ctf_to_lazy_waves_sliced_to_no_scan_positions():
+    scan = abtem.GridScan(start=(0, 0), end=(4, 4), sampling=1.0)
+    probe = abtem.Probe(energy=100e3, semiangle_cutoff=20, gpts=64, extent=8)
+    waves = probe.build(scan=scan, lazy=True)
+
+    empty = waves[2:2].apply_ctf(defocus=10.0).compute()
+
+    assert empty.shape == (0,) + waves.shape[1:]
