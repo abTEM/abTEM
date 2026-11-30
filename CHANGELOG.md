@@ -60,7 +60,7 @@ Magnitudes are from small test systems and vary with the data.
 
 ### Known issues
 
-- The backscattered waves of `RealSpaceMultislice(expansion_scope="full")` (`return_backscattered=True`) are not reliable yet: they are back-propagated without their round-trip phase, their source is not linear in the incident wave, and unequal slice thicknesses add spurious reflections ([#685](https://github.com/abTEM/abTEM/pull/685), [#690](https://github.com/abTEM/abTEM/pull/690)). The fixes belong to a later release.
+- `RealSpaceMultislice(expansion_scope="full")` is not reliable yet. Its backscatter source is not linear in the incident wave, and unequal slice thicknesses add spurious reflections; the source is subtracted from the forward wave, so the transmitted wave is affected too, with or without `return_backscattered`. The backscattered waves (`return_backscattered=True`) are in addition back-propagated without their round-trip phase ([#685](https://github.com/abTEM/abTEM/pull/685), [#690](https://github.com/abTEM/abTEM/pull/690)). The fixes belong to a later release.
 
 ## 1.0.11
 
