@@ -423,8 +423,8 @@ def _fft_dispatch(
             # included ("Invalid number of FFT data points (0)"). The output has
             # the input's shape and the dtype CuPy gives a non-empty array; with
             # an explicit size it is left to CuPy. A zero-length transformed
-            # axis, which no public call produces, also returns empty here,
-            # where NumPy and FFTW raise.
+            # axis (waves of zero gpts have one) also returns empty here, where
+            # NumPy and FFTW raise.
             single = x.dtype in (np.float16, np.float32, np.complex64)
             return cp.empty(x.shape, dtype=np.complex64 if single else np.complex128)
         _configure_cufft_cache()

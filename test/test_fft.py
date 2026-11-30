@@ -635,9 +635,14 @@ def test_lazy_fft_of_an_array_split_along_the_transformed_axes(
 def test_fftw_transform_of_an_empty_array(shape, dtype, overwrite_x):
     # NumPy flags every empty array c_contiguous whatever its strides, and gives
     # np.empty zero strides, while FFTW plans are made for the strides of a
-    # C-ordered buffer of the shape; the copy of overwrite_x=False hides it
-    empty = np.empty(shape, dtype=dtype)
+    # C-ordered buffer of the shape; the copy of overwrite_x=False hides it. The
+    # buffer is aligned: an unaligned one is copied whatever its strides
+    buffer = abtem_fft.pyfftw.empty_aligned(
+        64, np.uint8, n=abtem_fft.pyfftw.simd_alignment
+    )
+    empty = np.ndarray(shape, dtype, buffer=buffer, strides=(0,) * len(shape))
     assert empty.flags.c_contiguous
+    assert abtem_fft.pyfftw.is_byte_aligned(empty)
     assert empty.strides == (0,) * len(shape)
 
     # a plan exists for the shape
