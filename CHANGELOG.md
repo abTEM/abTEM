@@ -57,6 +57,10 @@ Magnitudes are from small test systems and vary with the data.
 - `==` compares seeds and shapes exactly and no longer depends on operand order ([#670](https://github.com/abTEM/abTEM/pull/670)); it also tells different atoms apart (a potential with an atom moved by 1.2 Å compared equal).
 - The `normalization` arguments of `downsample` and `BlochWaves.calculate_exit_waves` are deprecated; the latter takes `normalize` (default `False`), as plane waves do ([#695](https://github.com/abTEM/abTEM/pull/695)).
 
+### Known issues
+
+- The backscattered waves of `RealSpaceMultislice(expansion_scope="full")` (`return_backscattered=True`) are not reliable yet: they are back-propagated without their round-trip phase, their source is not linear in the incident wave, and unequal slice thicknesses add spurious reflections ([#685](https://github.com/abTEM/abTEM/pull/685), [#690](https://github.com/abTEM/abTEM/pull/690)). The fixes belong to a later release.
+
 ## 1.0.11
 
 A bugfix release on top of 1.0.10 with fixes ported from `dev`; no features and no new defaults.
