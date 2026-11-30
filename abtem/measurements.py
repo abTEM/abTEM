@@ -3778,13 +3778,9 @@ class DiffractionPatterns(_BaseMeasurement2D):
 
         # Broadcast rather than meshgrid, which not every array module has.
         x, y = (xp.asarray(c) for c in angular_coordinates)
-        # float64: `centers` below is always float64 (built from Python floats), and
-        # comparing it against a lower-precision `r` is only safe if every array
-        # module promotes the same way. NumPy promotes a lower-precision array minus
-        # a `numpy.float64` scalar to float64 (NEP 50); CuPy only started doing the
-        # same from its 14.0 release, so at a configured precision below float64
-        # this comparison silently ran in that lower precision on every older CuPy,
-        # changing which pixels a 'step' bin boundary includes.
+        # float64: CuPy before 14.0 subtracts a numpy.float64 bin centre from float32
+        # radii in float32 (NumPy promotes), which moves pixels across a 'step' bin
+        # edge.
         r = xp.sqrt(x[:, None] ** 2 + y[None, :] ** 2).astype(np.float64)
 
         centers = np.arange(0, max_angle, radial_sampling)

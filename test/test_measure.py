@@ -1768,6 +1768,60 @@ def test_azimuthal_average_on_a_device_equals_the_reference(
     np.testing.assert_allclose(asnumpy(result.array), expected, rtol=1e-5, atol=1e-7)
 
 
+class _WeakScalarArray(np.ndarray):
+    """Types a NumPy float scalar operand as a Python float, as CuPy before 14.0 does:
+    a float32 array minus a numpy.float64 scalar stays float32."""
+
+    def __array_ufunc__(self, ufunc, method, *inputs, **kwargs):
+        def plain(x):
+            if isinstance(x, _WeakScalarArray):
+                return x.view(np.ndarray)
+            return float(x) if isinstance(x, np.floating) else x
+
+        result = getattr(ufunc, method)(*map(plain, inputs), **kwargs)
+        if isinstance(result, np.ndarray):
+            return result.view(_WeakScalarArray)
+        return result
+
+
+class _WeakScalarModule:
+    def __getattr__(self, name):
+        return getattr(np, name)
+
+    @staticmethod
+    def asarray(a, dtype=None):
+        return np.asarray(a, dtype=dtype).view(_WeakScalarArray)
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_azimuthal_average_step_bins_do_not_depend_on_scalar_promotion(
+    lazy, monkeypatch
+):
+    # The float32 radii were compared with the numpy.float64 bin centres as the array
+    # module promotes them. In float32, as on CuPy before 14.0, pixels within a few
+    # float32 steps of a bin edge fell on its other side: half of the bins changed.
+    data = np.random.default_rng(1).random((3, 33, 40)).astype(np.float32)
+    patterns = DiffractionPatterns(
+        data,
+        sampling=1 / 20.0,
+        fftshift=True,
+        metadata={"energy": 200e3},
+        ensemble_axes_metadata=[OrdinalAxis(values=(0, 1, 2))],
+    )
+    if lazy:
+        patterns = patterns.ensure_lazy(chunks=(1, -1, -1))
+    expected = patterns.azimuthal_average(weighting_function="step").compute().array
+
+    weak = _WeakScalarModule.asarray(np.ones(3, np.float32))
+    assert (weak - np.float64(0.1)).dtype == np.float32
+    monkeypatch.setattr(
+        abtem.measurements, "get_array_module", lambda *args: _WeakScalarModule()
+    )
+    result = patterns.azimuthal_average(weighting_function="step").compute().array
+
+    np.testing.assert_allclose(np.asarray(result), expected, rtol=1e-5, atol=1e-7)
+
+
 def test_show_overlays_the_rows_of_an_ensemble_without_base_axes():
     # An ensemble is plotted along its last axis. The line labels came from every
     # axis, including that one, so there were more labels than lines, which
