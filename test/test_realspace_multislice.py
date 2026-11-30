@@ -988,6 +988,23 @@ class TestStencilNumericalAccuracy:
             err_msg=f"Stencil mismatch at accuracy={accuracy} on {device}",
         )
 
+    @pytest.mark.parametrize("device", ["cpu", gpu])
+    @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+    def test_stencil_of_an_empty_batch_is_empty(self, device, dtype):
+        """Lazy waves sliced to no positions reach the stencil with a batch of 0,
+        for which a GPU launch would have a grid of depth 0."""
+        from abtem.finite_difference import _laplace_operator_stencil
+
+        xp = get_array_module(device)
+        stencil = _laplace_operator_stencil(
+            4, 1.0, mode="wrap", dtype=dtype, device=device
+        )
+
+        result = stencil(xp.zeros((0, 2, 36, 28), dtype=dtype))
+
+        assert result.shape == (0, 2, 36, 28)
+        assert result.dtype == dtype
+
     @pytest.mark.parametrize("device", [gpu])
     def test_gpu_stencil_rejects_non_complex_dtype(self, device):
         """The raw GPU kernel only ships complex specializations; a real array
