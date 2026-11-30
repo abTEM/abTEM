@@ -315,6 +315,9 @@ def _laplace_operator_stencil(
         out = xp.zeros_like(a)
 
         M, H, W = a.shape
+        if M == 0:
+            # a launch with a grid of depth 0 is not valid
+            return out
 
         _init_laplace_stencil_kernels()
         if a.dtype == xp.complex128:

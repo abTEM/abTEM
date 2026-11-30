@@ -2,7 +2,13 @@ import ase
 import ase.build
 import numpy as np
 import pytest
-from utils import devices, gpu, requires_gpu, to_host_array
+from utils import (
+    devices,
+    gpu,
+    requires_gpu,
+    skip_float64_on_single_precision_arrays,
+    to_host_array,
+)
 
 import abtem
 from abtem.core.energy import energy2wavelength
@@ -965,6 +971,26 @@ class TestStencilNumericalAccuracy:
             atol=1e-5,
             err_msg=f"Stencil mismatch at accuracy={accuracy} on {device}",
         )
+
+    @devices
+    @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+    def test_stencil_of_an_empty_batch_is_empty(self, device, dtype):
+        """Lazy waves sliced to no positions reach the stencil with a batch of 0,
+        for which a GPU launch would have a grid of depth 0."""
+        from abtem.core.backend import get_array_module
+        from abtem.finite_difference import _laplace_operator_stencil
+
+        if dtype == np.complex128:
+            skip_float64_on_single_precision_arrays(device)
+        xp = get_array_module(device)
+        stencil = _laplace_operator_stencil(
+            4, 1.0, mode="wrap", dtype=dtype, device=device
+        )
+
+        result = stencil(xp.zeros((0, 2, 36, 28), dtype=dtype))
+
+        assert result.shape == (0, 2, 36, 28)
+        assert result.dtype == dtype
 
     @requires_gpu
     def test_gpu_stencil_rejects_non_complex_dtype(self):
