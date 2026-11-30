@@ -10,6 +10,7 @@ import threading
 import warnings
 from abc import ABCMeta, abstractmethod
 from collections import defaultdict
+from functools import lru_cache
 from numbers import Number
 from types import ModuleType
 from typing import (
@@ -134,6 +135,11 @@ def _reduced_scanned_images_or_line_profiles(
         if i not in source
     ]
 
+    # a reduced scan is in increasing order, whatever order the positions were in
+    index = _increasing_scan_index(old_measurement)
+    if index is not None:
+        new_array = new_array[index]
+
     if source != destination:
         xp = get_array_module(new_array)
         if old_measurement.is_lazy:
@@ -193,8 +199,30 @@ def _scan_axes(measurement):
 
 
 def _scan_sampling(measurements: BaseMeasurements | BaseWaves) -> tuple[float, ...]:
+    """The distance between neighbouring scan positions along each scan axis; a
+    reversed scan axis has a negative sampling and the same distance."""
     return tuple(
-        measurements.axes_metadata[i].sampling for i in _scan_axes(measurements)
+        abs(measurements.axes_metadata[i].sampling) for i in _scan_axes(measurements)
+    )
+
+
+def _increasing_scan_index(
+    array_object: BaseMeasurements | BaseWaves,
+) -> tuple[slice, ...] | None:
+    """The index that puts every reversed scan axis (negative sampling) of
+    `array_object` back in increasing order, or None if none is reversed. Scan axes
+    are ensemble axes, which come first, so their positions index the array object
+    directly."""
+    reversed_axes = {
+        i
+        for i in _scan_axes(array_object)
+        if array_object.axes_metadata[i].sampling < 0
+    }
+    if not reversed_axes:
+        return None
+    return tuple(
+        slice(None, None, -1) if i in reversed_axes else slice(None)
+        for i in range(max(reversed_axes) + 1)
     )
 
 
@@ -213,13 +241,6 @@ def _scan_area_per_pixel(measurements):
         return np.prod(_scan_sampling(measurements))
     else:
         raise RuntimeError("Cannot infer pixel area from axes metadata.")
-
-
-def _scan_extent(measurement):
-    extent = ()
-    for n, metadata in zip(_scan_shape(measurement), _scan_axes_metadata(measurement)):
-        extent += (metadata.sampling * n,)
-    return extent
 
 
 def _array_module_fn(array, xp: ModuleType, name: str):
@@ -272,6 +293,98 @@ def _spatial_frequency_squared(
     return kx[:, None] ** 2 + ky[None] ** 2
 
 
+def _radial_weight_map(
+    gpts: tuple[int, int],
+    sampling: tuple[float, float],
+    sensitivity: Callable,
+    fftshift: bool = False,
+    xp: ModuleType = np,
+    offset: tuple[float, float] = (0.0, 0.0),
+) -> np.ndarray:
+    """
+    Build a per-pixel radial sensitivity weight map for a diffraction pattern grid.
+
+    The weight of each pixel is given by evaluating ``sensitivity`` at the radial
+    scattering angle (in mrad) of that pixel, measured from the detector centre, i.e.
+    from the optical axis displaced by ``offset``. The offset is applied like the
+    detector masks and bins apply it (whole pixels, without wrapping), so a weight
+    always belongs to the same pixels as its detector region; pixels shifted in from
+    beyond the Nyquist frequency get a weight of 0.
+
+    The map depends only on the grid/sensitivity, not on any diffraction pattern data,
+    so results are cached: the same (gpts, sampling, sensitivity, fftshift, xp,
+    offset) at the same precision is evaluated once and reused across dask
+    blocks/scan positions instead of being recomputed (including, for a measured
+    sensitivity curve, the GPU-to-CPU round trip of the interpolation) on every call.
+    The returned array is shared between callers and must not be modified.
+
+    Parameters
+    ----------
+    gpts : two int
+        Number of grid points of the diffraction pattern.
+    sampling : two float
+        Angular sampling of the diffraction pattern [mrad].
+    sensitivity : callable
+        Function mapping radial scattering angle [mrad] to a sensitivity weight.
+    fftshift : bool, optional
+        If True, the zero-frequency is shifted to the center of the array.
+    xp : module, optional
+        The array module (``numpy`` or ``cupy``) of the returned weight map.
+    offset : two float, optional
+        Offset of the detector centre from the optical axis [mrad].
+
+    Returns
+    -------
+    weights : np.ndarray
+        Per-pixel sensitivity weights with shape ``gpts``.
+    """
+    # The precision is part of the cache key: the map must follow the configured
+    # precision, or a cached float64 map would widen float32 patterns.
+    return _radial_weight_map_cached(
+        tuple(int(n) for n in gpts),
+        tuple(float(d) for d in sampling),
+        sensitivity,
+        bool(fftshift),
+        xp,
+        tuple(float(o) for o in offset),
+        get_dtype(complex=False),
+    )
+
+
+@lru_cache(maxsize=32)
+def _radial_weight_map_cached(
+    gpts: tuple[int, int],
+    sampling: tuple[float, float],
+    sensitivity: Callable,
+    fftshift: bool,
+    xp: ModuleType,
+    offset: tuple[float, float],
+    dtype,
+) -> np.ndarray:
+    kx, ky = spatial_frequencies(
+        gpts, (1 / sampling[0] / gpts[0], 1 / sampling[1] / gpts[1]), False, xp
+    )
+
+    alpha = xp.sqrt(kx[:, None] ** 2 + ky[None] ** 2)
+
+    weights = xp.asarray(sensitivity(alpha), dtype=dtype)
+    if xp is np:
+        # A private copy: the callable may hand back an array it owns, and the
+        # cached map is made read-only below.
+        weights = np.array(weights, dtype=dtype)
+
+    if np.any(np.array(offset) != 0.0):
+        weights = _shift_bins_without_wrap(weights, offset, sampling, fill=0.0)
+
+    if fftshift:
+        weights = xp.fft.fftshift(weights)
+
+    if xp is np:
+        weights.flags.writeable = False
+
+    return weights
+
+
 def _annular_detector_mask(
     gpts: tuple[int, int],
     sampling: tuple[float, float],
@@ -281,11 +394,28 @@ def _annular_detector_mask(
     fftshift: bool = False,
     xp: ModuleType = np,
     k2: Optional[np.ndarray] = None,
+    sensitivity: Optional[Callable] = None,
 ) -> np.ndarray | list[np.ndarray]:
     if k2 is None:
         k2 = _spatial_frequency_squared(gpts, sampling, xp)
 
     bins = (k2 >= inner**2) & (k2 < outer**2)
+
+    if sensitivity is not None:
+        # Weight the (boolean) mask by the per-pixel radial sensitivity. The combined
+        # float mask is rolled and fftshifted below, so the weights are computed here
+        # without an fftshift. Select (rather than multiply) by the weight so that a
+        # sensitivity callable that is undefined (e.g. NaN) outside [inner, outer] does
+        # not corrupt pixels the mask already excludes: 0 * nan is nan, but
+        # where(False, weights, 0) is always exactly 0.
+        weights = _radial_weight_map(
+            gpts=gpts,
+            sampling=sampling,
+            sensitivity=sensitivity,
+            fftshift=False,
+            xp=xp,
+        )
+        bins = xp.where(bins, weights, 0.0)
 
     if np.any(np.array(offset) != 0.0):
         bins = _shift_bins_without_wrap(bins, offset, sampling, fill=False)
@@ -564,6 +694,31 @@ def _sum_run_length_encoded(array, result, separators):
             result[i, x] = total
 
 
+def _is_inexact(dtype) -> bool:
+    return np.issubdtype(dtype, np.inexact)
+
+
+def _integrated_dtype(dtype, weighted: bool) -> np.dtype:
+    """The dtype of a radial integral of an array of `dtype`.
+
+    Floating point and complex counts keep their dtype. Integer counts sum exactly
+    to a 64-bit integer, as NumPy and CuPy sum them, unless a per-pixel sensitivity
+    weights them, which gives the configured precision.
+    """
+    dtype = np.dtype(dtype)
+    if _is_inexact(dtype):
+        return dtype
+    return get_dtype(complex=False) if weighted else np.dtype(np.int64)
+
+
+def _averaged_dtype(dtype) -> np.dtype:
+    """The dtype of an average of an array of `dtype`: its own if floating point or
+    complex, otherwise the configured precision (averaging integer counts must not
+    truncate them, nor ignore the configured precision)."""
+    dtype = np.dtype(dtype)
+    return dtype if _is_inexact(dtype) else get_dtype(complex=False)
+
+
 def _sum_runs(array, separators):
     """Sum the runs of `array` (n_batch, n_selected) between `separators` into a
     zeroed (n_batch, n_runs) array, with the kernel of the array's backend: the
@@ -593,23 +748,24 @@ def _sum_runs(array, separators):
 AZIMUTHAL_STEP_SINGLE_PASS = True
 
 
-def _cupy_safe_coordinates(array, coordinates):
-    """Cast map_coordinates coordinates to the precision CuPy computes in.
+def _cupy_double_precision(array):
+    """Return a CuPy map_coordinates input in double precision.
 
-    For a float32 (or complex64) input, cupyx's spline kernel takes the
-    starting index from floor((float)c) but the weights from floor(c) on the
-    coordinate's own dtype. A float64 coordinate just below an integer,
-    k - 1e-12, then rounds to k for the index but not for the weights, and
-    the result is the value at node k + 1. Giving the coordinates the
-    kernel's precision keeps both floors consistent. SciPy computes in
-    float64 throughout and is left alone -- on the CPU, and on Metal, whose
+    cupyx's map_coordinates computes in the precision of its input. For a
+    single-precision input, CuPy 14.1 and later take the starting index from
+    floor((float)c) but the weights from floor(c) on the coordinate's own
+    dtype, so a float64 coordinate just below an integer, k - 1e-12, gives the
+    value at node k + 1, while float32 coordinates are consistent but rounded
+    by up to half a float32 spacing: 1.2e-4 pixels 2048 pixels into an axis. A
+    double-precision input makes the prefilter, the index and the weights
+    float64; the output keeps the caller's dtype. SciPy computes in float64
+    throughout and is left alone -- on the CPU, and on Metal, whose
     map_coordinates is SciPy's run on the host.
     """
     xp = get_array_module(array)
     if cp is None or xp is not cp:
-        return coordinates
-    float_dtype = xp.promote_types(array.real.dtype, xp.float32)
-    return coordinates.astype(float_dtype, copy=False)
+        return array
+    return array.astype(xp.promote_types(array.dtype, xp.float64), copy=False)
 
 
 def _interpolate_stack(
@@ -639,11 +795,12 @@ def _interpolate_stack(
         padding = 2 * order
         array = xp.pad(array, ((0, 0), (padding,) * 2, (padding,) * 2), mode=mode)
 
-    positions = _cupy_safe_coordinates(array, positions + padding)
+    positions = positions + padding
     output = xp.zeros((array.shape[0], positions.shape[0]), dtype=array.dtype)
 
     for i in range(array.shape[0]):
-        map_coordinates(array[i], positions.T, output=output[i], order=order, **kwargs)
+        member = _cupy_double_precision(array[i])
+        map_coordinates(member, positions.T, output=output[i], order=order, **kwargs)
 
     output = output.reshape(old_shape[:-2] + positions_shape[:-1])
     return output
@@ -976,20 +1133,12 @@ class BaseMeasurements(ArrayObject, EqualityMixin, CopyMixin, metaclass=ABCMeta)
             "Provide one of 'dose_per_area' or 'total_dose'."
         )
 
-        if (dose_per_area is not None) and (total_dose is not None):
+        # exactly one of the two: with neither, the dose would be NaN
+        if (dose_per_area is None) == (total_dose is None):
             raise wrong_dose_error
 
-        if dose_per_area is not None and total_dose is None:
+        if dose_per_area is not None:
             total_dose = self._area_per_pixel * dose_per_area
-        elif total_dose is None:
-            pass
-
-        elif total_dose is not None:
-            if dose_per_area is not None:
-                raise wrong_dose_error
-
-        else:
-            raise wrong_dose_error
 
         total_dose = np.array(total_dose, dtype=dtype)
 
@@ -1294,6 +1443,7 @@ class MeasurementsEnsemble(BaseMeasurements):
             figsize=figsize,
             # interact=interact,
             title=title,
+            units=units,
             **kwargs,
         )
 
@@ -1425,7 +1575,10 @@ class _BaseMeasurement2D(BaseMeasurements):
             scan.add_margin(margin)
 
         positions = xp.asarray(
-            (scan.get_positions(lazy=False) - self._first_pixel_coordinates)
+            (
+                scan.get_positions(lazy=False, dtype=np.float64)
+                - self._first_pixel_coordinates
+            )
             / self.sampling
         )
 
@@ -2236,9 +2389,7 @@ class Images(_BaseMeasurement2D):
         self._check_is_complex()
         if self.is_lazy:
             xp = get_array_module(self.array)
-            array = self.array.rechunk(
-                self.array.chunks[:-2] + ((self.shape[-2],), (self.shape[-1],))
-            )
+            array = self.no_base_chunks().array
             array = array.map_blocks(
                 _integrate_gradient_2d,
                 sampling=self.sampling,
@@ -2413,15 +2564,13 @@ class Images(_BaseMeasurement2D):
 
         array = None
         if self.is_lazy:
-            array = self.array.rechunk(
-                chunks=self.array.chunks[:-2] + ((self.shape[-2],), (self.shape[-1],))
-            )
+            array = self.no_base_chunks().array
             if method == "fft":
                 array = array.map_blocks(
                     fft_interpolate,
                     new_shape=gpts,
                     normalization=normalization,
-                    chunks=self.array.chunks[:-2] + ((gpts[0],), (gpts[1],)),
+                    chunks=array.chunks[:-2] + ((gpts[0],), (gpts[1],)),
                     # fft_interpolate works in the configured precision
                     meta=xp.array(
                         (), dtype=get_dtype(complex=np.iscomplexobj(self.array))
@@ -2436,7 +2585,7 @@ class Images(_BaseMeasurement2D):
                     order=order,
                     cval=cval,
                     pad_mode=boundary,
-                    chunks=self.array.chunks[:-2] + ((gpts[0],), (gpts[1],)),
+                    chunks=array.chunks[:-2] + ((gpts[0],), (gpts[1],)),
                     meta=xp.array((), dtype=self.array.dtype),
                 )
 
@@ -2543,9 +2692,7 @@ class Images(_BaseMeasurement2D):
         xp = get_array_module(self.array)
 
         if self.is_lazy:
-            array = self.array.rechunk(
-                chunks=self.array.chunks[:-2] + ((self.shape[-2],), (self.shape[-1],))
-            )
+            array = self.no_base_chunks().array
             # Real on purpose, unlike the dtype-preserving map_blocks
             # elsewhere: _diffractograms returns xp.abs(...), so the output is
             # a power spectrum even when the image itself is complex, with the
@@ -2721,14 +2868,17 @@ class _BaseMeasurement1D(BaseMeasurements):
         new_points = xp.linspace(3.0, array.shape[-1] - 3.0, gpts, endpoint=endpoint)[
             None
         ]
-        new_points = _cupy_safe_coordinates(array, new_points)
 
         # Follow the input dtype: hardcoding float32 downgrades a float64
         # profile and makes map_coordinates reject a complex one outright
         # ("output must have complex dtype").
         new_array = xp.zeros(array.shape[:-1] + (gpts,), dtype=array.dtype)
         for i in range(len(array)):
-            map_coordinates(array[i], new_points, new_array[i], order=order)
+            # By keyword: Metal's map_coordinates is SciPy's run on the host, and
+            # takes `output` only as a keyword. Passed positionally it is copied
+            # to the host like any other argument, written there and discarded.
+            member = _cupy_double_precision(array[i])
+            map_coordinates(member, new_points, output=new_array[i], order=order)
 
         return new_array.reshape(old_shape[:-1] + (gpts,))
 
@@ -2778,13 +2928,13 @@ class _BaseMeasurement1D(BaseMeasurements):
             sampling = self.extent / gpts
 
         if self.is_lazy:
-            array = self.array.rechunk(self.array.chunks[:-1] + ((self.shape[-1],),))
+            array = self.no_base_chunks().array
             array = array.map_blocks(
                 self._interpolate,
                 gpts=gpts,
                 endpoint=endpoint,
                 order=order,
-                chunks=self.array.chunks[:-1] + (gpts,),
+                chunks=array.chunks[:-1] + (gpts,),
                 meta=xp.array((), dtype=self.array.dtype),
             )
         else:
@@ -2869,6 +3019,7 @@ class _BaseMeasurement1D(BaseMeasurements):
             interactive=not interact and display,
             legend=legend,
             common_scale=common_scale,
+            units=units,
             **kwargs,
         )
 
@@ -3044,6 +3195,7 @@ def _fourier_space_bilinear_nodes_and_weight(
     old_angular_sampling: tuple[float, float],
     new_angular_sampling: tuple[float, float],
     xp,
+    dtype,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     nodes = []
     weights = []
@@ -3057,15 +3209,16 @@ def _fourier_space_bilinear_nodes_and_weight(
         1 / new_angular_sampling[1] / new_shape[1],
     )
 
+    # In float64 on the host whatever `dtype`: a frequency n / 2 steps from zero
+    # rounded to float32 is off by about eps * n / 2 steps, and so is its weight.
     for n, m, r, d in zip(old_shape, new_shape, old_sampling, new_sampling):
-        k = xp.fft.fftshift(xp.fft.fftfreq(n, r).astype(xp.float32))
-        k_new = xp.fft.fftshift(xp.fft.fftfreq(m, d).astype(xp.float32))
-        distances = k_new[None] - k[:, None]
-        distances[distances < 0.0] = np.inf
-        w = distances.min(0) / (k[1] - k[0])
-        w[w == np.inf] = 0.0
-        nodes.append(distances.argmin(0))
-        weights.append(w)
+        k = np.fft.fftshift(np.fft.fftfreq(n, r))
+        k_new = np.fft.fftshift(np.fft.fftfreq(m, d))
+        # the node at or below each new frequency; node 0, weight 0 below the first
+        node = np.maximum(np.searchsorted(k, k_new, side="right") - 1, 0)
+        w = np.maximum(k_new - k[node], 0.0) / (k[1] - k[0])
+        nodes.append(xp.asarray(node))
+        weights.append(xp.asarray(w, dtype=dtype))
 
     v, u = nodes
     vw, uw = weights
@@ -3810,6 +3963,8 @@ def _diffraction_pattern_resampling_gpts(
 
         elif isinstance(sampling, float):
             validated_sampling = (sampling,) * 2
+        elif isinstance(sampling, (tuple, list)) and len(sampling) == 2:
+            validated_sampling = tuple(float(d) for d in sampling)
         else:
             raise ValueError("Invalid sampling.")
 
@@ -3826,7 +3981,7 @@ def _diffraction_pattern_resampling_gpts(
             gpts = (gpts,) * 2
 
         validated_sampling = tuple(
-            d * old_n / new_n for d, old_n, new_n in zip(sampling, old_gpts, gpts)
+            d * old_n / new_n for d, old_n, new_n in zip(old_sampling, old_gpts, gpts)
         )
 
     return gpts, validated_sampling
@@ -4138,45 +4293,49 @@ class DiffractionPatterns(_BaseMeasurement2D):
 
         from abtem.bloch.indexing import estimate_necessary_excitation_error
 
+        # bloch.indexing.index_diffraction_spots takes one orientation and one
+        # energy. The orientation matrices, and the energies of an energy
+        # ensemble, have the block's ensemble shape (or length 1 on an axis)
+        # followed by two axes. Split along the first ensemble axis on which
+        # either varies and index each member with its own matrix and energy,
+        # so its spots are filtered and assigned exactly as for that member
+        # indexed on its own.
         energy = np.asarray(energy)
-        if energy.ndim > 0:
-            # Per-member energies of an energy ensemble, shaped like the
-            # orientation matrices: this block's ensemble shape (1 on every
-            # axis but the energy axis) followed by two length-1 axes. Each
-            # member's spots are filtered and assigned with its own excitation
-            # errors -- exactly as for a single-energy measurement of that
-            # member -- rather than with one energy for the whole ensemble.
-            energy = energy[..., 0, 0]
-            kwargs = dict(
-                hkl=hkl, mask_all=mask_all, sampling=sampling, cell=cell,
-                sg_max=sg_max, g_max=g_max, centering=centering, radius=radius,
+        per_member = (orientation_matrices, energy)
+        varying = [
+            i
+            for i, n in enumerate(
+                np.broadcast_shapes(*(x.shape[:-2] for x in per_member if x.ndim))
             )
-            varying = [i for i, n in enumerate(energy.shape) if n > 1]
-            if not varying:
-                return DiffractionPatterns._index_diffraction_spots(
-                    array=array,
-                    orientation_matrices=orientation_matrices,
-                    energy=float(energy.ravel()[0]),
-                    **kwargs,
-                )
-            (axis,) = varying
+            if n > 1
+        ]
+        if varying:
+            axis = varying[0]
+            take = (slice(None),) * axis
             members = []
-            for j in range(energy.shape[axis]):
-                take = (slice(None),) * axis + (slice(j, j + 1),)
-                om = orientation_matrices
-                if om.shape[axis] > 1:
-                    om = om[take]
+            for j in range(array.shape[axis]):
+                om, e = (
+                    x[take + (slice(j, j + 1),)] if x.ndim and x.shape[axis] > 1 else x
+                    for x in per_member
+                )
                 members.append(
                     DiffractionPatterns._index_diffraction_spots(
-                        array=array[take],
+                        array=array[take + (slice(j, j + 1),)],
                         orientation_matrices=om,
-                        energy=float(energy[take].ravel()[0]),
-                        **kwargs,
+                        hkl=hkl,
+                        mask_all=mask_all,
+                        sampling=sampling,
+                        cell=cell,
+                        sg_max=sg_max,
+                        g_max=g_max,
+                        centering=centering,
+                        energy=e,
+                        radius=radius,
                     )
                 )
             return get_array_module(members[0]).concatenate(members, axis=axis)
 
-        energy = float(energy)
+        energy = energy.item()
         if sg_max is None:
             sg_max = estimate_necessary_excitation_error(energy, g_max)
 
@@ -4227,8 +4386,11 @@ class DiffractionPatterns(_BaseMeasurement2D):
             three floats (for orthorhombic unit cells).
         orientation_matrices : numpy.ndarray, optional
             Orientation matrices used for indexing the diffraction spots. The shape of
-            the orientation matrices must be broadcastable with the ensemble shape of
-            the diffraction patterns.
+            the orientation matrices, without the last two axes, must broadcast to the
+            ensemble shape of the diffraction patterns: each axis has length 1 or the
+            length of that ensemble axis. Extra leading axes of length 1 beyond the
+            ensemble axes are dropped; longer ones raise an error. Each pattern is
+            indexed with its own matrix.
         sg_max : float, optional
             Maximum excitation error [1/Å] of the indexed diffraction spots.
             The default is estimated from the energy and `g_max`.
@@ -4257,13 +4419,31 @@ class DiffractionPatterns(_BaseMeasurement2D):
         )
         from abtem.bloch.utils import filter_reciprocal_space_vectors, make_hkl_grid
 
-        if orientation_matrices is not None and not is_broadcastable(
-            self.ensemble_shape, orientation_matrices.shape[:-2]
-        ):
-            raise ValueError(
-                "The ensemble shape and the shape of the orientation matrices must be"
-                " broadcastable."
-            )
+        # each pattern is indexed with one matrix: leading axes of length 1 beyond
+        # the ensemble are dropped, and an axis of the remaining ensemble shape is
+        # either 1 or as long as the matching ensemble axis
+        if orientation_matrices is not None:
+            n_extra = orientation_matrices.ndim - 2 - len(self.ensemble_shape)
+            if n_extra > 0:
+                if any(n != 1 for n in orientation_matrices.shape[:n_extra]):
+                    raise ValueError(
+                        "The orientation matrices have more ensemble axes than the "
+                        "diffraction patterns, and the extra leading axes are not of "
+                        "length 1: the ensemble shape of the matrices is "
+                        f"{orientation_matrices.shape[:-2]}, that of the patterns is "
+                        f"{self.ensemble_shape}."
+                    )
+                orientation_matrices = orientation_matrices[(0,) * n_extra]
+            if any(
+                m not in (1, n)
+                for n, m in zip(
+                    self.ensemble_shape[::-1], orientation_matrices.shape[-3::-1]
+                )
+            ):
+                raise ValueError(
+                    "Every axis of the orientation matrices' ensemble shape must have"
+                    " length 1 or the length of the matching ensemble axis."
+                )
 
         ensemble_ndim = len(self.array.shape[:-2])
 
@@ -4311,10 +4491,11 @@ class DiffractionPatterns(_BaseMeasurement2D):
             )
 
         if self.is_lazy:
+            array = self.no_base_chunks().array
+
             def block_chunks(shape):
                 return tuple(
-                    c if n == sum(c) else 1
-                    for n, c in zip(shape, self.array.chunks[:-2])
+                    c if n == sum(c) else 1 for n, c in zip(shape, array.chunks[:-2])
                 )
 
             lazy_args = [
@@ -4339,7 +4520,7 @@ class DiffractionPatterns(_BaseMeasurement2D):
 
             intensities = da.map_blocks(
                 index_block,
-                self.array,
+                array,
                 *lazy_args,
                 hkl=hkl,
                 mask_all=mask,
@@ -4350,7 +4531,7 @@ class DiffractionPatterns(_BaseMeasurement2D):
                 centering=centering,
                 radius=radius,
                 drop_axis=len(self.array.shape) - 1,
-                chunks=self.array.chunks[:-2] + (mask.sum(),),
+                chunks=array.chunks[:-2] + (mask.sum(),),
                 meta=get_array_module(self.array).array((), dtype=self.dtype),
             )
         else:
@@ -4507,7 +4688,12 @@ class DiffractionPatterns(_BaseMeasurement2D):
     def _batch_interpolate_bilinear(array, new_sampling, sampling, new_gpts):
         xp = get_array_module(array)
         v, u, vw, uw = _fourier_space_bilinear_nodes_and_weight(
-            array.shape[-2:], new_gpts, sampling, new_sampling, xp
+            array.shape[-2:],
+            new_gpts,
+            sampling,
+            new_sampling,
+            xp,
+            np.finfo(array.dtype).dtype,  # real, also for complex patterns
         )
 
         old_shape = array.shape
@@ -4532,11 +4718,15 @@ class DiffractionPatterns(_BaseMeasurement2D):
     def interpolate(
         self,
         sampling: Optional[str | float | tuple[float, float]] = None,
-        gpts: Optional[tuple[int, int]] = None,
+        gpts: Optional[int | tuple[int, int]] = None,
     ):
         """
         Interpolate diffraction pattern(s) producing equivalent pattern(s) with a
-        different sampling.
+        different sampling. A sampling finer than that of the diffraction patterns, or
+        more `gpts`, is accepted: the interpolation is bilinear and adds no angular
+        resolution, and the new frequencies outside the range of the patterns'
+        frequencies (a pixel or two at the ends of each axis) take the value of the
+        nearest edge pixel, up to the renormalisation that keeps the sums.
 
         Parameters
         ----------
@@ -4545,7 +4735,7 @@ class DiffractionPatterns(_BaseMeasurement2D):
             If a single value, the same sampling is used for both axes. If 'uniform',
             the diffraction patterns are down-sampled along the axis with the smallest
             pixel size such that the sampling is uniform.
-        gpts : tuple of int
+        gpts : int or tuple of int
             Number of grid points of the diffraction patterns after interpolation in
             `x` and `y`.
             Do not use if 'sampling' is used.
@@ -4560,7 +4750,7 @@ class DiffractionPatterns(_BaseMeasurement2D):
             self.sampling, self.base_shape, sampling, gpts, adjust_sampling=False
         )
 
-        array = self.array
+        array = self.no_base_chunks().array
         if np.issubdtype(array.dtype, np.integer):
             # counts, e.g. from a detector, are interpolated in the configured
             # precision
@@ -4572,7 +4762,7 @@ class DiffractionPatterns(_BaseMeasurement2D):
                 sampling=self.sampling,
                 new_sampling=sampling,
                 new_gpts=gpts,
-                chunks=self.array.chunks[:-2] + ((gpts[0],), (gpts[1],)),
+                chunks=array.chunks[:-2] + ((gpts[0],), (gpts[1],)),
                 # explicit: inference calls the function on a zero-size block,
                 # which it cannot interpolate, and would fall back to a NumPy
                 # meta, so a CuPy result would report its device as "cpu"
@@ -4816,8 +5006,20 @@ class DiffractionPatterns(_BaseMeasurement2D):
         fftshift,
         rotation,
         offset,
+        sensitivity=None,
     ):
         xp = get_array_module(array)
+
+        if sensitivity is not None:
+            weights = _radial_weight_map(
+                gpts=array.shape[-2:],
+                sampling=sampling,
+                sensitivity=sensitivity,
+                fftshift=fftshift,
+                xp=xp,
+                offset=offset,
+            )
+            array = array * weights
 
         # The flat index array and the separators are functions of the
         # detector geometry alone, but indexing a device array with a host
@@ -4877,6 +5079,7 @@ class DiffractionPatterns(_BaseMeasurement2D):
         outer: Optional[float] = None,
         rotation: float = 0.0,
         offset: tuple[float, float] = (0.0, 0.0),
+        sensitivity: Optional[Callable] = None,
     ):
         """
         Create polar measurements from the diffraction patterns by binning the
@@ -4906,15 +5109,31 @@ class DiffractionPatterns(_BaseMeasurement2D):
         offset : two float
             Offset of the bins from the origin in `x` and `y` [mrad].
             Default is (0.0, 0.0).
+        sensitivity : callable, optional
+            Function mapping radial scattering angle [mrad] to a per-pixel sensitivity
+            weight. If given, the diffraction patterns are weighted by this factor before
+            binning, simulating a radially varying detector sensitivity. By default the
+            bins are uniformly sensitive.
 
         Returns
         -------
         polar_measurements : PolarMeasurements
             The polar measurements.
+
+        Raises
+        ------
+        TypeError
+            If the diffraction patterns are complex.
         """
 
         if nbins_radial <= 0 or nbins_azimuthal <= 0:
             raise RuntimeError("number of bins must be greater than zero")
+
+        if np.iscomplexobj(self.array):
+            raise TypeError(
+                "polar binning of complex diffraction patterns is not supported, "
+                "bin their `.intensity()` instead"
+            )
 
         if outer is None:
             outer = min(self.max_angles)
@@ -4933,6 +5152,7 @@ class DiffractionPatterns(_BaseMeasurement2D):
                 fftshift=self.fftshift,
                 rotation=rotation,
                 offset=offset,
+                sensitivity=sensitivity,
                 drop_axis=(len(self.shape) - 2, len(self.shape) - 1),
                 chunks=self.array.chunks[:-2]
                 + (
@@ -4956,6 +5176,7 @@ class DiffractionPatterns(_BaseMeasurement2D):
                 fftshift=self.fftshift,
                 rotation=rotation,
                 offset=offset,
+                sensitivity=sensitivity,
             )
 
         radial_sampling = (outer - inner) / nbins_radial
@@ -5001,6 +5222,11 @@ class DiffractionPatterns(_BaseMeasurement2D):
         -------
         radially_binned_measurement : PolarMeasurements
             Radially binned polar measurement(s).
+
+        Raises
+        ------
+        TypeError
+            If the diffraction patterns are complex.
         """
 
         if outer is None:
@@ -5015,7 +5241,16 @@ class DiffractionPatterns(_BaseMeasurement2D):
         )
 
     @staticmethod
-    def _integrate_fourier_space(array, sampling, inner, outer, fftshift, offset):
+    def _integrate_fourier_space(
+        array,
+        sampling,
+        inner,
+        outer,
+        fftshift,
+        offset,
+        sensitivity=None,
+        result_dtype=None,
+    ):
         xp = get_array_module(array)
 
         bins = _annular_detector_mask(
@@ -5026,9 +5261,13 @@ class DiffractionPatterns(_BaseMeasurement2D):
             fftshift=fftshift,
             offset=offset,
             xp=xp,
+            sensitivity=sensitivity,
         )
 
-        return xp.sum(array * bins, axis=(-2, -1))
+        integrated = xp.sum(array * bins, axis=(-2, -1))
+        if result_dtype is None:
+            return integrated
+        return integrated.astype(result_dtype, copy=False)
 
     @_per_energy
     def integrate_radial(
@@ -5036,6 +5275,7 @@ class DiffractionPatterns(_BaseMeasurement2D):
         inner: float,
         outer: float = None,
         offset: tuple[float, float] = (0.0, 0.0),
+        sensitivity: Optional[Callable] = None,
     ) -> Images:
         """
         Create images by integrating the diffraction patterns over an annulus defined by
@@ -5049,6 +5289,11 @@ class DiffractionPatterns(_BaseMeasurement2D):
             Outer integration limit [mrad].
         offset : tuple of float
             Offset of center of annular integration region [mrad].
+        sensitivity : callable, optional
+            Function mapping radial scattering angle [mrad] to a per-pixel sensitivity
+            weight. If given, the diffraction patterns are weighted by this factor before
+            integration, simulating a radially varying detector sensitivity. By default
+            the detector is uniformly sensitive within the integration limits.
 
         Returns
         -------
@@ -5064,7 +5309,7 @@ class DiffractionPatterns(_BaseMeasurement2D):
                 inners = inner
 
             measurements = [
-                self.integrate_radial(inner=inner, outer=outer)
+                self.integrate_radial(inner=inner, outer=outer, sensitivity=sensitivity)
                 for inner, outer in zip(inners, outers)
             ]
 
@@ -5082,6 +5327,9 @@ class DiffractionPatterns(_BaseMeasurement2D):
         self._check_integration_limits(inner, outer)
 
         xp = get_array_module(self.array)
+        result_dtype = _integrated_dtype(
+            self.array.dtype, weighted=sensitivity is not None
+        )
 
         if self.is_lazy:
             integrated_intensity = self.array.map_blocks(
@@ -5091,8 +5339,10 @@ class DiffractionPatterns(_BaseMeasurement2D):
                 outer=outer,
                 fftshift=self.fftshift,
                 offset=offset,
+                sensitivity=sensitivity,
+                result_dtype=result_dtype,
                 drop_axis=(len(self.shape) - 2, len(self.shape) - 1),
-                meta=xp.array((), dtype=self.array.dtype),
+                meta=xp.array((), dtype=result_dtype),
             )
         else:
             integrated_intensity = self._integrate_fourier_space(
@@ -5102,6 +5352,8 @@ class DiffractionPatterns(_BaseMeasurement2D):
                 outer=outer,
                 fftshift=self.fftshift,
                 offset=offset,
+                sensitivity=sensitivity,
+                result_dtype=result_dtype,
             )
 
         return _reduced_scanned_images_or_line_profiles(integrated_intensity, self)
@@ -5235,7 +5487,7 @@ class DiffractionPatterns(_BaseMeasurement2D):
         xp = get_array_module(self.array)
 
         if self.is_lazy:
-            array = self.array.map_blocks(
+            array = self.no_base_chunks().array.map_blocks(
                 self._bandlimit,
                 inner=inner,
                 outer=outer,
@@ -5315,11 +5567,12 @@ class DiffractionPatterns(_BaseMeasurement2D):
 
         if self.is_lazy:
             xp = get_array_module(self.array)
-            array = self.array.map_blocks(
+            array = self.no_base_chunks().array
+            array = array.map_blocks(
                 self._crop,
                 gpts=gpts,
                 fftshift=self.fftshift,
-                chunks=self.array.chunks[:-2] + gpts,
+                chunks=array.chunks[:-2] + gpts,
                 meta=xp.array((), dtype=self.dtype),
             )
         else:
@@ -5480,8 +5733,11 @@ class DiffractionPatterns(_BaseMeasurement2D):
         coordinate_dtype: Optional[np.dtype] = None,
         step_bounds: Optional[tuple[np.ndarray, np.ndarray]] = None,
         step_runs: Optional[tuple[np.ndarray, np.ndarray, np.ndarray]] = None,
+        result_dtype: Optional[np.dtype] = None,
     ):
         """Azimuthal averages of the pixel-unit patterns in the last two axes.
+
+        The averages have the dtype `result_dtype`, by default that of `array`.
 
         `step_runs` (`_azimuthal_step_runs`) average the step bins in one pass;
         `step_bounds` are the first and last bin of every pixel, for averaging
@@ -5490,6 +5746,7 @@ class DiffractionPatterns(_BaseMeasurement2D):
         are cast to, for the Gaussian weighting.
         """
         xp = get_array_module(array)
+        result_dtype = np.dtype(array.dtype if result_dtype is None else result_dtype)
 
         if step_runs is not None:
             # One gather of the binned pixels and one summing pass, instead of a
@@ -5498,10 +5755,19 @@ class DiffractionPatterns(_BaseMeasurement2D):
                 _on_device_of(run, array) for run in step_runs
             )
             flat = array.reshape((-1, array.shape[-2] * array.shape[-1]))
-            sums = _sum_runs(flat[:, pixels], separators)
+            gathered = flat[:, pixels]
+            if not _is_inexact(gathered.dtype):
+                # Integer counts are summed in the precision of the average, not in
+                # their own type, which wraps around (uint8, int16, uint16) and which
+                # the floating point kernels of the GPU cannot read.
+                gathered = gathered.astype(
+                    result_dtype if _is_inexact(result_dtype) else get_dtype()
+                )
+            sums = _sum_runs(gathered, separators)
             # an empty bin averages to 0, as bin by bin
             values = sums / xp.maximum(counts, 1).astype(sums.real.dtype)
-            return values.reshape(array.shape[:-2] + centers.shape)
+            values = values.reshape(array.shape[:-2] + centers.shape)
+            return values.astype(result_dtype, copy=False)
 
         if weighting_function == "step":
             # On the device of the array, unless a node shared by the blocks was
@@ -5512,11 +5778,12 @@ class DiffractionPatterns(_BaseMeasurement2D):
             x, y = (xp.asarray(c, dtype=coordinate_dtype) for c in coordinates)
             r = np.sqrt(x[:, None] ** 2 + y[None, :] ** 2)
 
-        # Follow the input dtype: the default float64 both ignores the
-        # configured precision and silently drops the imaginary part when
-        # the summed values are assigned back in. On the device of the array:
-        # a host array cannot take the device sums assigned into it.
-        values = xp.zeros(array.shape[:-2] + centers.shape, dtype=array.dtype)
+        # The result dtype, not the default float64, which ignores the configured
+        # precision and silently drops the imaginary part when the summed values
+        # are assigned back in; and not an integer dtype, which would truncate the
+        # averages. On the device of the array: a host array cannot take the device
+        # sums assigned into it.
+        values = xp.zeros(array.shape[:-2] + centers.shape, dtype=result_dtype)
         for i, center in enumerate(centers):
             if weighting_function == "step":
                 mask = (first <= i) & (i <= last)
@@ -5638,6 +5905,8 @@ class DiffractionPatterns(_BaseMeasurement2D):
         else:
             kwargs = dict(coordinates=coordinates, coordinate_dtype=get_dtype())
 
+        result_dtype = _averaged_dtype(self.array.dtype)
+
         if self.is_lazy:
             base_axes = tuple(
                 range(
@@ -5650,11 +5919,12 @@ class DiffractionPatterns(_BaseMeasurement2D):
                 centers=centers,
                 weighting_function=weighting_function,
                 width=width,
+                result_dtype=result_dtype,
                 **kwargs,
                 drop_axis=base_axes,
                 new_axis=base_axes[0],
                 chunks=self.array.chunks[:-2] + (len(centers),),
-                meta=xp.array((), dtype=self.array.dtype),
+                meta=xp.array((), dtype=result_dtype),
             )
         else:
             array = self._azimuthal_average(
@@ -5662,6 +5932,7 @@ class DiffractionPatterns(_BaseMeasurement2D):
                 centers=centers,
                 weighting_function=weighting_function,
                 width=width,
+                result_dtype=result_dtype,
                 **kwargs,
             )
 
@@ -5810,19 +6081,19 @@ def _complex_from_real_and_imag(real, imag):
     return array
 
 
-def _polar_bins_to_grid(array, regions):
+def _polar_bins_to_grid(array, regions, real_dtype):
     """Place polar-bin values (..., nbins_radial, nbins_azimuthal) on a regular grid.
 
     ``regions`` labels each grid pixel with its flat bin index (radial major, as
     from ``_polar_detector_bins``), or a negative value outside every bin, which
-    becomes NaN. Gathers with the array's own module, so it works for NumPy and
-    CuPy, and per block of a dask array.
+    becomes NaN. The result has the real dtype ``real_dtype``. Gathers with the
+    array's own module, so it works for NumPy and CuPy, and per block of a dask array.
     """
     xp = get_array_module(array)
     flat = array.reshape(array.shape[:-2] + (-1,))
     labels = xp.asarray(regions)
-    gathered = flat[..., xp.maximum(labels, 0)].astype(np.float32)
-    return xp.where(labels < 0, np.float32(np.nan), gathered)
+    gathered = flat[..., xp.maximum(labels, 0)].astype(real_dtype)
+    return xp.where(labels < 0, real_dtype.type(np.nan), gathered)
 
 
 class PolarMeasurements(BaseMeasurements):
@@ -6305,7 +6576,9 @@ class PolarMeasurements(BaseMeasurements):
         Returns
         -------
         diffraction_patterns : DiffractionPatterns
-            The diffraction patterns discretized from the polar measurements.
+            The diffraction patterns discretized from the polar measurements, in the
+            real precision of the polar bins (the configured precision for integer
+            counts). Pixels outside every bin are NaN.
         """
 
         if np.isscalar(gpts):
@@ -6334,19 +6607,27 @@ class PolarMeasurements(BaseMeasurements):
             return_indices=False,
         )
 
+        # The real precision of the bins; counts get the configured precision, which
+        # holds the NaN outside the bins.
+        if np.issubdtype(self.array.dtype, np.integer):
+            dtype = np.dtype(get_dtype(complex=False))
+        else:
+            dtype = np.finfo(self.array.dtype).dtype
+
         if self.is_lazy:
             # per block, over whole polar bins, so the graph runs once and the
             # result stays lazy
-            array = self.array.rechunk(self.array.chunks[:-2] + (-1, -1))
+            array = self.no_base_chunks().array
             xp = get_array_module(array)
             new_array = array.map_blocks(
                 _polar_bins_to_grid,
                 regions=regions,
+                real_dtype=dtype,
                 chunks=array.chunks[:-2] + ((regions.shape[0],), (regions.shape[1],)),
-                meta=xp.array((), dtype=np.float32),
+                meta=xp.array((), dtype=dtype),
             )
         else:
-            new_array = _polar_bins_to_grid(self.array, regions)
+            new_array = _polar_bins_to_grid(self.array, regions, dtype)
 
         wavelength = energy2wavelength(self._get_energy())
         sampling = (
@@ -6440,7 +6721,11 @@ class PolarMeasurements(BaseMeasurements):
 
         # np.moveaxis dispatches to da.moveaxis or cupy.moveaxis; cupy.moveaxis
         # rejects a dask array
-        array = np.moveaxis(self.array, image_axes, (-2, -1))[..., 0, :, :]
+        array = self.array
+        index = _increasing_scan_index(self)
+        if index is not None:
+            array = array[index]
+        array = np.moveaxis(array, image_axes, (-2, -1))[..., 0, :, :]
 
         ensemble_axes_metadata = [
             axis.copy()
@@ -6693,16 +6978,22 @@ class IndexedDiffractionPatterns(BaseMeasurements):
         )
 
         self._miller_indices = miller_indices
-        self._intensities = array
         self._reciprocal_lattice_vectors = reciprocal_lattice_vectors
 
+    def __setstate__(self, state):
+        # abTEM 1.0.11 and earlier kept `_intensities`, an alias of the array.
+        state.pop("_intensities", None)
+        self.__dict__.update(state)
+
+    @classmethod
     def from_array_and_metadata(
-        self, array: np.ndarray, axes_metadata: list[AxisMetadata], metadata: dict
+        cls, array: np.ndarray, axes_metadata: list[AxisMetadata], metadata: dict
     ) -> BaseMeasurements:
         raise NotImplementedError
 
+    @property
     def _area_per_pixel(self):
-        raise NotImplementedError
+        raise RuntimeError("Cannot infer pixel area for indexed diffraction patterns.")
 
     @property
     def base_axes_metadata(self) -> list[AxisMetadata]:
@@ -6986,14 +7277,8 @@ class IndexedDiffractionPatterns(BaseMeasurements):
         else:
             c = intensities_dict[spot]
 
-        intensities = self.intensities / c
-        return self.__class__(
-            intensities,
-            self.miller_indices.copy(),
-            self.positions.copy(),
-            ensemble_axes_metadata=self.ensemble_axes_metadata,
-            metadata=self._metadata,
-        )
+        kwargs = self._copy_kwargs(exclude=("array",))
+        return self.__class__(array=self.intensities / c, **kwargs)
 
     def to_data_array(self):
         """

@@ -6,13 +6,20 @@ save path -- via mocks / a threaded CPU cluster -- so the behaviour is
 exercised on ordinary (single-GPU or CPU) CI.
 """
 
+import asyncio
 import sys
 import types
 from unittest import mock
 
 import pytest
 
-from utils import requires_gpu
+from utils import (
+    INSUFFICIENT_DRIVER_ERROR,
+    NO_DEVICE_ERROR,
+    CUDARuntimeErrorStandIn,
+    cupy_cuda_stand_in,
+    requires_gpu,
+)
 
 import abtem
 import abtem.array
@@ -34,21 +41,48 @@ def test_is_gpu_dask_client_closed():
 
 
 def test_is_gpu_dask_client_single_threaded_running():
-    client = mock.Mock(status="running")
+    client = mock.Mock(status="running", asynchronous=False)
     client.nthreads.return_value = {"w1": 1, "w2": 1}
     assert is_gpu_dask_client(client) is True
 
 
 def test_is_gpu_dask_client_rejects_multithreaded():
-    client = mock.Mock(status="running")
+    client = mock.Mock(status="running", asynchronous=False)
     client.nthreads.return_value = {"w1": 2}
     assert is_gpu_dask_client(client) is False
 
 
+def test_is_gpu_dask_client_raises_what_the_scheduler_query_raises():
+    client = mock.Mock(status="running", asynchronous=False)
+    client.nthreads.side_effect = OSError("connection to the scheduler dropped")
+    with pytest.raises(OSError, match="dropped"):
+        is_gpu_dask_client(client)
+
+
 def test_is_gpu_dask_client_rejects_empty():
-    client = mock.Mock(status="running")
+    client = mock.Mock(status="running", asynchronous=False)
     client.nthreads.return_value = {}
     assert is_gpu_dask_client(client) is False
+
+
+@pytest.mark.filterwarnings("ignore")
+def test_is_gpu_dask_client_rejects_an_asynchronous_client_in_its_event_loop():
+    """Inside its event loop an asynchronous client answers with coroutines, so a
+    single-threaded one is still not used for a synchronous compute."""
+    from distributed import Client, LocalCluster
+
+    async def check():
+        async with LocalCluster(
+            asynchronous=True,
+            processes=False,
+            n_workers=1,
+            threads_per_worker=1,
+            dashboard_address=":0",
+        ) as cluster:
+            async with Client(cluster, asynchronous=True) as client:
+                return is_gpu_dask_client(client)
+
+    assert asyncio.run(check()) is False
 
 
 @pytest.mark.filterwarnings("ignore")
@@ -68,6 +102,12 @@ def test_is_gpu_dask_client_rejects_real_cpu_cluster():
 # --------------------------------------------------------------------------
 
 
+@pytest.fixture
+def no_gpu(monkeypatch):
+    """No CuPy, so the cluster tests do not probe the machine's own driver."""
+    monkeypatch.setattr(backend, "cp", None)
+
+
 def _fake_dask_cuda_module():
     m = types.ModuleType("dask_cuda")
     # ensure_cuda_cluster may pass memory_limit=..., so accept **kwargs
@@ -75,7 +115,7 @@ def _fake_dask_cuda_module():
     return m
 
 
-def test_ensure_cuda_cluster_memoizes(monkeypatch):
+def test_ensure_cuda_cluster_memoizes(monkeypatch, no_gpu):
     monkeypatch.setattr(backend, "_cuda_cluster_client", None)
     monkeypatch.setitem(sys.modules, "dask_cuda", _fake_dask_cuda_module())
     created = []
@@ -92,7 +132,7 @@ def test_ensure_cuda_cluster_memoizes(monkeypatch):
     assert len(created) == 1  # created once, then reused
 
 
-def test_ensure_cuda_cluster_recreates_when_dead(monkeypatch):
+def test_ensure_cuda_cluster_recreates_when_dead(monkeypatch, no_gpu):
     monkeypatch.setattr(backend, "_cuda_cluster_client", mock.Mock(status="closed"))
     monkeypatch.setitem(sys.modules, "dask_cuda", _fake_dask_cuda_module())
     created = []
@@ -125,7 +165,7 @@ def _fake_dask_cuda_capturing(captured):
     return m
 
 
-def test_ensure_cuda_cluster_forwards_rmm_pool_and_devices(monkeypatch):
+def test_ensure_cuda_cluster_forwards_rmm_pool_and_devices(monkeypatch, no_gpu):
     monkeypatch.setattr(backend, "_cuda_cluster_client", None)
     captured = {}
     monkeypatch.setitem(sys.modules, "dask_cuda", _fake_dask_cuda_capturing(captured))
@@ -140,7 +180,7 @@ def test_ensure_cuda_cluster_forwards_rmm_pool_and_devices(monkeypatch):
     assert captured.get("CUDA_VISIBLE_DEVICES") == "0,2"
 
 
-def test_ensure_cuda_cluster_defaults_omit_optional_kwargs(monkeypatch):
+def test_ensure_cuda_cluster_defaults_omit_optional_kwargs(monkeypatch, no_gpu):
     monkeypatch.setattr(backend, "_cuda_cluster_client", None)
     captured = {}
     monkeypatch.setitem(sys.modules, "dask_cuda", _fake_dask_cuda_capturing(captured))
@@ -152,7 +192,77 @@ def test_ensure_cuda_cluster_defaults_omit_optional_kwargs(monkeypatch):
     assert "CUDA_VISIBLE_DEVICES" not in captured
 
 
-def test_ensure_cuda_cluster_explains_missing_main_guard(monkeypatch):
+def _fake_cupy(get_device_count):
+    """A stand-in for ``backend.cp`` exposing the device probe of
+    ``ensure_cuda_cluster``."""
+    return types.SimpleNamespace(cuda=cupy_cuda_stand_in(get_device_count))
+
+
+def _start_cuda_cluster(monkeypatch, cupy_stand_in):
+    """Start the cluster against ``cupy_stand_in`` and return the keyword
+    arguments that reached ``LocalCUDACluster``."""
+    monkeypatch.setattr(backend, "_cuda_cluster_client", None)
+    monkeypatch.setattr(backend, "cp", cupy_stand_in)
+    captured = {}
+    monkeypatch.setitem(sys.modules, "dask_cuda", _fake_dask_cuda_capturing(captured))
+    monkeypatch.setattr(
+        "distributed.Client", lambda cluster: mock.Mock(status="running")
+    )
+    backend.ensure_cuda_cluster()
+    return captured
+
+
+def test_ensure_cuda_cluster_raises_a_failing_device_count_every_time(monkeypatch):
+    """CuPy's ``is_available()`` would answer False from the second call on."""
+
+    def failing_count():
+        raise CUDARuntimeErrorStandIn(*INSUFFICIENT_DRIVER_ERROR)
+
+    cupy_stand_in = _fake_cupy(failing_count)
+    for _ in range(2):
+        with pytest.raises(CUDARuntimeErrorStandIn, match="InsufficientDriver"):
+            _start_cuda_cluster(monkeypatch, cupy_stand_in)
+
+
+@pytest.mark.parametrize("n_gpus", [2, 3])
+def test_ensure_cuda_cluster_gives_each_worker_a_share_of_the_memory(
+    monkeypatch, n_gpus
+):
+    from distributed.system import MEMORY_LIMIT
+
+    captured = _start_cuda_cluster(monkeypatch, _fake_cupy(lambda: n_gpus))
+    assert captured["memory_limit"] == int(0.85 * MEMORY_LIMIT / n_gpus)
+
+
+@pytest.mark.parametrize(
+    "devices, n_workers", [([0, 1], 2), ("0,2,3", 3), ((1,), 1)], ids=str
+)
+def test_ensure_cuda_cluster_divides_the_memory_among_the_listed_devices(
+    monkeypatch, devices, n_workers
+):
+    from distributed.system import MEMORY_LIMIT
+
+    with abtem.config.set({"dask.multi-gpu-devices": devices}):
+        captured = _start_cuda_cluster(monkeypatch, _fake_cupy(lambda: 4))
+    assert captured["memory_limit"] == int(0.85 * MEMORY_LIMIT / n_workers)
+
+
+def _no_device_count():
+    raise CUDARuntimeErrorStandIn(*NO_DEVICE_ERROR)
+
+
+@pytest.mark.parametrize(
+    "cupy_stand_in",
+    [None, _fake_cupy(_no_device_count)],
+    ids=["no cupy", "no device"],
+)
+def test_ensure_cuda_cluster_without_a_device_leaves_worker_memory_to_dask_cuda(
+    monkeypatch, cupy_stand_in
+):
+    assert "memory_limit" not in _start_cuda_cluster(monkeypatch, cupy_stand_in)
+
+
+def test_ensure_cuda_cluster_explains_missing_main_guard(monkeypatch, no_gpu):
     """The cryptic multiprocessing spawn error is translated into guidance."""
     monkeypatch.setattr(backend, "_cuda_cluster_client", None)
 
@@ -169,7 +279,7 @@ def test_ensure_cuda_cluster_explains_missing_main_guard(monkeypatch):
         backend.ensure_cuda_cluster()
 
 
-def test_ensure_cuda_cluster_reraises_other_runtime_errors(monkeypatch):
+def test_ensure_cuda_cluster_reraises_other_runtime_errors(monkeypatch, no_gpu):
     monkeypatch.setattr(backend, "_cuda_cluster_client", None)
 
     def raise_other(self, **kwargs):
@@ -572,3 +682,141 @@ def test_cpu_distributed_compute_pushes_config(process_client):
         images.compute(progress_bar=False)
 
         assert set(client.run(_worker_precision).values()) == {"float64"}
+
+
+def test_config_plugin_does_not_overwrite_the_clients_own_config():
+    # In-process workers (LocalCluster(processes=False)) share the client's
+    # config dict. A worker that joins later runs the plugin's setup, which must
+    # not replay the old snapshot over configuration changed after the push.
+    pytest.importorskip("distributed")
+    import copy
+
+    from abtem.core import config
+    from abtem.core.config import config as config_dict
+
+    snapshot = copy.deepcopy(config_dict)
+    snapshot["precision"] = "float64"
+    plugin = backend._make_config_plugin(snapshot)
+
+    with config.set({"precision": "float32"}):
+        plugin.setup()
+        assert config.get("precision") == "float32"
+
+        # A worker in another process still receives the snapshot.
+        plugin._origin_pid = -1
+        plugin.setup()
+        assert config.get("precision") == "float64"
+
+
+def test_adding_an_in_process_worker_keeps_the_clients_config():
+    distributed = pytest.importorskip("distributed")
+    from abtem.core import config
+
+    backend._pushed_config_token = None
+    try:
+        with distributed.LocalCluster(
+            n_workers=1, processes=False, threads_per_worker=1, dashboard_address=":0"
+        ) as cluster, distributed.Client(cluster, set_as_default=False) as client:
+            with config.set({"precision": "float64"}):
+                backend.push_config_to_workers(client)
+            assert config.get("precision") == "float32"
+
+            cluster.scale(2)
+            client.wait_for_workers(2, timeout=60)
+            assert config.get("precision") == "float32"
+    finally:
+        backend._pushed_config_token = None
+        config.set({"precision": "float32"})
+
+
+class _RecordingTifffile:
+    """Stands in for tifffile, which abTEM does not install, and records what
+    ``imwrite`` is given."""
+
+    def __init__(self):
+        self.written = {}
+
+    def imwrite(self, filename, data, **kwargs):
+        self.written[filename] = data
+
+    def imread(self, filename):
+        return self.written[filename]
+
+
+@pytest.fixture(params=["recorded", "tifffile"])
+def tifffile_module(request, monkeypatch):
+    if request.param == "tifffile":
+        return pytest.importorskip("tifffile")
+
+    recorder = _RecordingTifffile()
+    monkeypatch.setattr(abtem.array, "_optional_module", lambda *a, **k: recorder)
+    return recorder
+
+
+def test_cpu_distributed_to_tiff_uses_the_clients_config(
+    process_client, tmp_path, tifffile_module
+):
+    import numpy as np
+
+    from abtem.core import config
+
+    client = process_client
+    assert set(client.run(_worker_precision).values()) == {"float32"}
+    path = str(tmp_path / "intensity.tiff")
+    with client.as_current(), config.set({"precision": "float64"}):
+        intensity = (
+            abtem.PlaneWave(energy=100e3, extent=5, gpts=16)
+            .build(lazy=True)
+            .intensity()
+        )
+        with pytest.warns(UserWarning, match="computed in memory"):
+            intensity.to_tiff(path)
+
+    assert tifffile_module.imread(path).dtype == np.float64
+
+
+def test_cpu_distributed_to_zarr_compute_false_uses_the_clients_config(
+    process_client, tmp_path
+):
+    import numpy as np
+
+    from abtem.core import config
+
+    client = process_client
+    assert set(client.run(_worker_precision).values()) == {"float32"}
+    path = str(tmp_path / "waves.zarr")
+    with client.as_current(), config.set({"precision": "float64"}):
+        waves = abtem.PlaneWave(energy=100e3, extent=5, gpts=16).build(lazy=True)
+        delayed = waves.to_zarr(path, compute=False)
+
+        # The workers hold the configuration of the call, not of whenever the
+        # delayed object happens to be computed.
+        assert set(client.run(_worker_precision).values()) == {"float64"}
+        delayed.compute()
+
+    assert abtem.from_zarr(path).array.dtype == np.complex128
+
+
+def test_an_attribute_error_from_the_config_plugin_reaches_the_caller(monkeypatch):
+    # Registering the plugin runs its setup on every worker; an error there
+    # comes back from ``push_config_to_workers`` as it was raised.
+    distributed = pytest.importorskip("distributed")
+    from distributed.diagnostics.plugin import WorkerPlugin
+
+    class FailingPlugin(WorkerPlugin):
+        name = backend._CONFIG_PLUGIN_NAME
+
+        def setup(self, worker=None):
+            raise AttributeError("setup of the configuration plugin failed")
+
+    plugin = FailingPlugin()
+    monkeypatch.setattr(backend, "_make_config_plugin", lambda snapshot: plugin)
+    monkeypatch.setattr(backend, "_pushed_config_token", None)
+    with (
+        distributed.LocalCluster(
+            n_workers=1, processes=False, threads_per_worker=1, dashboard_address=":0"
+        ) as cluster,
+        distributed.Client(cluster, set_as_default=False) as client,
+    ):
+        with pytest.raises(AttributeError, match="configuration plugin failed"):
+            backend.push_config_to_workers(client)

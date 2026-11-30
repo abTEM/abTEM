@@ -13,32 +13,26 @@ from dask.array.core import broadcast_chunks
 from threadpoolctl import threadpool_limits  # type: ignore
 
 from abtem.core import backend, config
-from abtem.core.backend import check_cupy_is_installed, get_array_module
+from abtem.core.backend import check_cupy_is_installed, cp, get_array_module
 from abtem.core.complex import complex_exponential
 from abtem.core.grid import spatial_frequencies
 from abtem.core.utils import get_dtype
 
+# Why an FFT library could not be imported, chained into the error raised when
+# it is used.
+_import_errors: dict[str, ImportError] = {}
+
 try:
     import pyfftw  # type: ignore
-except (ModuleNotFoundError, ImportError):
+except ImportError as error:
     pyfftw = None
+    _import_errors["pyfftw"] = error
 
 try:
     import mkl_fft  # type: ignore
-except ModuleNotFoundError:
+except ImportError as error:
     mkl_fft = None
-
-try:
-    import cupy as cp  # type: ignore
-except ModuleNotFoundError:
-    cp = None
-except ImportError:
-    if config.get("device") == "gpu":
-        warnings.warn(
-            "The CuPy library could not be imported. Please check your installation, or"
-            "change your configuration to use CPU."
-        )
-    cp = None
+    _import_errors["mkl_fft"] = error
 
 
 # Deliberately NOT scipy.fft.next_fast_len's set: scipy targets pocketfft,
@@ -116,19 +110,15 @@ _warned_slow_fft_shapes_lock = threading.Lock()
 _SLOW_FFT_WARN_MIN_ELEMENTS = 1024 * 1024
 
 
-def _transform_lengths(shape, func_name: str = "fft2", kwargs=None) -> tuple[int, ...]:
+def _transformed_axes(ndim: int, func_name: str, kwargs: dict) -> tuple[int, ...]:
     """
-    The array lengths a transform actually acts on.
+    The axes of an array of `ndim` dimensions that a transform acts on.
 
-    Only the transformed axes matter for the Bluestein fallback: batch axes are
-    looped over, whatever their length. Which axes those are depends on the
-    function -- ``fftn`` transforms all of them unless ``axes`` says otherwise,
-    ``fft2`` the trailing two, ``fft`` a single one -- so reading the trailing
-    two axes unconditionally misreports every non-2D transform.
+    Which axes those are depends on the function -- ``fftn`` transforms all of
+    them unless ``axes`` says otherwise, ``fft2`` the trailing two, ``fft`` a
+    single one.
     """
-    kwargs = kwargs or {}
     axes = kwargs.get("axes")
-    # An explicit `s` overrides the array lengths (None entries keep theirs).
     s = kwargs.get("s")
 
     if axes is None:
@@ -136,8 +126,8 @@ def _transform_lengths(shape, func_name: str = "fft2", kwargs=None) -> tuple[int
             # numpy and cupy apply `s` to the TRAILING len(s) axes when no axes
             # are given, so deriving the axes from the array rank alone would
             # pair `s` with the wrong ones.
-            count = len(s) if s is not None else len(shape)
-            axes = tuple(range(len(shape) - count, len(shape)))
+            count = len(s) if s is not None else ndim
+            axes = tuple(range(ndim - count, ndim))
         elif func_name.endswith("fft2"):
             axes = (-2, -1)
         else:
@@ -147,8 +137,21 @@ def _transform_lengths(shape, func_name: str = "fft2", kwargs=None) -> tuple[int
     # for arrays of fewer than two dimensions, and this runs ahead of every GPU
     # transform: raising here would break a transform that would otherwise
     # succeed, rather than merely skipping a diagnostic.
-    ndim = len(shape)
-    axes = tuple(axis for axis in axes if -ndim <= axis < ndim)
+    return tuple(axis for axis in axes if -ndim <= axis < ndim)
+
+
+def _transform_lengths(shape, func_name: str = "fft2", kwargs=None) -> tuple[int, ...]:
+    """
+    The array lengths a transform actually acts on.
+
+    Only the transformed axes matter for the Bluestein fallback: batch axes are
+    looped over, whatever their length. Reading the trailing two axes
+    unconditionally would misreport every non-2D transform.
+    """
+    kwargs = kwargs or {}
+    # An explicit `s` overrides the array lengths (None entries keep theirs).
+    s = kwargs.get("s")
+    axes = _transformed_axes(len(shape), func_name, kwargs)
 
     lengths = []
     for i, axis in enumerate(axes):
@@ -201,6 +204,147 @@ def _warn_slow_fft_size(shape, func_name: str = "fft2", kwargs=None):
     )
 
 
+class SlowFFTSizeWarning(UserWarning):
+    """A transform runs on a length the device is markedly slower at, where a
+    nearby length would be faster.
+
+    abTEM chooses the same grids on every device; this tells the user when the
+    device at hand would prefer another one (see :func:`metal_fft_advice` and
+    :func:`emulated_fft_advice`).
+    """
+
+
+# Metal's FFT (float32, the 'mps' device) runs powers of two 2-4x faster per
+# pixel than any other fast length, 0.38 against 0.72-1.5 ns/pixel on Apple M2,
+# and lengths with a prime factor above 7 slower still (a 272^2 grid, 2^4 * 17,
+# ran no faster than the CPU). Relative costs per pixel, for the advice below.
+_METAL_COST_FAST = 2.5
+_METAL_COST_SLOW = 10.0
+
+# Smaller transforms are dominated by launch overheads; a different grid would
+# not help enough to be worth a warning.
+_METAL_WARN_MIN_ELEMENTS = 256 * 256
+
+# The emulated float64 FFT (abtem.core._double_float) takes two passes, and is
+# about twice as slow per pixel, on lines longer than one threadgroup holds.
+_EMULATED_MAX_LINE = 2048
+
+
+def _next_power_of_two(n: int) -> int:
+    return 1 << (max(1, int(n)) - 1).bit_length()
+
+
+def _metal_cost(lengths) -> float:
+    def per_pixel(n):
+        if n & (n - 1) == 0:
+            return 1.0
+        return _METAL_COST_FAST if is_fast_fft_size(n) else _METAL_COST_SLOW
+
+    return math.prod(lengths) * max(per_pixel(n) for n in lengths)
+
+
+def metal_fft_advice(lengths) -> Optional[tuple[int, ...]]:
+    """
+    A grid at least as fine that Metal's float32 FFT transforms faster, or None.
+
+    A power of two is much faster per pixel than any other length, so it can win
+    despite its extra pixels; for a 360 x 360 grid 512 x 512 does, for 300 x 300
+    it does not.
+
+    Parameters
+    ----------
+    lengths : tuple of int
+        The transformed lengths.
+    """
+    lengths = tuple(int(n) for n in lengths)
+    candidates = [
+        tuple(_next_power_of_two(n) for n in lengths),
+        tuple(next_fast_fft_size(n) for n in lengths),
+    ]
+    best = min(candidates, key=_metal_cost)
+    return best if _metal_cost(best) < _metal_cost(lengths) else None
+
+
+def _next_fast_without_seven(n: int) -> int:
+    n = next_fast_fft_size(n)
+    while n % 7 == 0:
+        n = next_fast_fft_size(n + 1)
+    return n
+
+
+def emulated_fft_advice(lengths) -> Optional[str]:
+    """
+    What makes the emulated float64 FFT (``torch.emulate-float64``) markedly
+    slower on these lengths, and the remedy, or None.
+
+    Its radix-7 passes cost 1.3-3.6x more per pixel than lengths with factors 2,
+    3 and 5 only, and lines longer than 2048 points take two passes. Powers of two
+    are no faster than other lengths here.
+
+    Parameters
+    ----------
+    lengths : tuple of int
+        The transformed lengths.
+    """
+    lengths = tuple(int(n) for n in lengths)
+    if any(n > _EMULATED_MAX_LINE for n in lengths):
+        return (
+            f"lines longer than {_EMULATED_MAX_LINE} points take two passes and "
+            "are about twice as slow per pixel; a grid of at most "
+            f"{_EMULATED_MAX_LINE} points per side, or the CPU, is faster"
+        )
+    if any(n % 7 == 0 for n in lengths):
+        suggestion = " x ".join(str(_next_fast_without_seven(n)) for n in lengths)
+        return (
+            "a factor 7 makes the transform 1.3-3.6x slower per pixel; "
+            f"{suggestion}, without one, is faster"
+        )
+    return None
+
+
+def _warn_once(key, message: str) -> None:
+    with _warned_slow_fft_shapes_lock:
+        if key in _warned_slow_fft_shapes:
+            return
+        _warned_slow_fft_shapes.add(key)
+    warnings.warn(message, SlowFFTSizeWarning)
+
+
+def _warn_slow_metal_fft_size(shape, func_name: str = "fft2", kwargs=None):
+    """Warn once per large Metal transform that another grid would speed up."""
+    lengths = _transform_lengths(shape, func_name, kwargs)
+    if not lengths or math.prod(lengths) < _METAL_WARN_MIN_ELEMENTS:
+        return
+    if all(n & (n - 1) == 0 for n in lengths):
+        return
+    advice = metal_fft_advice(lengths)
+    if advice is None:
+        return
+    shown = " x ".join(str(n) for n in lengths)
+    _warn_once(
+        ("metal", lengths),
+        f"FFT size {shown} is slow on Metal, whose FFT runs powers of two 2-4x "
+        f"faster per pixel: a {' x '.join(str(n) for n in advice)} grid would be "
+        "faster despite its extra pixels. Consider setting gpts explicitly.",
+    )
+
+
+def warn_if_slow_emulated_fft(lengths) -> None:
+    """Warn once per grid that the emulated float64 FFT is markedly slow on."""
+    lengths = tuple(int(n) for n in lengths)
+    if math.prod(lengths) < _METAL_WARN_MIN_ELEMENTS:
+        return
+    advice = emulated_fft_advice(lengths)
+    if advice is None:
+        return
+    shown = " x ".join(str(n) for n in lengths)
+    _warn_once(
+        ("emulated", lengths),
+        f"FFT size {shown} is slow in the emulated float64 on Metal "
+        f"(torch.emulate-float64): {advice}. Consider setting gpts explicitly.",
+    )
+
+
 def warn_if_slow_gpu_fft(x, func_name: str = "fft2", **kwargs):
     """
     Emit the slow-FFT diagnostic for a transform run outside ``_fft_dispatch``.
@@ -218,9 +362,9 @@ def warn_if_slow_gpu_fft(x, func_name: str = "fft2", **kwargs):
 
 def _raise_fft_lib_not_present(lib_name: str):
     raise RuntimeError(
-        f"FFT library {lib_name} not present. Install this package or change the FFT"
-        "library in your configuration."
-    )
+        f"FFT library {lib_name} could not be imported. Install this package or change"
+        " the FFT library in your configuration."
+    ) from _import_errors.get(lib_name)
 
 
 def _fft_name_to_fftw_direction(name: str) -> str:
@@ -249,12 +393,22 @@ def _fftw_aligned(array: np.ndarray) -> np.ndarray:
     so planning for whatever buffer arrives would make the result depend on
     where malloc happened to place it. Every buffer is instead brought to an
     aligned, C-contiguous layout -- by copying when it is not in it already,
-    which changes no arithmetic -- so that it always gets the same plan.
+    which changes no arithmetic -- so that it always gets the same plan. The
+    layout is the strides of a C-ordered buffer of the same shape (an axis of
+    length 0 counts as 1, as for ``pyfftw.zeros_aligned``), which the plans are
+    made for and ``update_arrays`` requires: NumPy's ``c_contiguous`` flag
+    ignores the strides along axes of length 0 or 1, which an empty array or
+    ``x[None]`` can have otherwise.
 
     A copy is a new buffer, so a caller passing ``overwrite_x=True`` must use the
     returned result rather than expect its own array to hold it.
     """
-    if array.flags.c_contiguous and pyfftw.is_byte_aligned(array):
+
+    c_strides = tuple(
+        array.itemsize * math.prod(max(n, 1) for n in array.shape[axis + 1 :])
+        for axis in range(array.ndim)
+    )
+    if array.strides == c_strides and pyfftw.is_byte_aligned(array):
         return array
     return _fftw_aligned_copy(array)
 
@@ -646,6 +800,73 @@ def _fft_dtype(dtype: np.dtype) -> np.dtype:
     return np.result_type(dtype, np.complex64)
 
 
+# The smallest transforms worth the round trip to the GPU in the emulated float64,
+# measured on Apple M2: below these the host FFT is faster than the two copies.
+# A single 256 x 256 image breaks even (3.1 ms on the host, 2.3 on the GPU), a
+# batch of 16 images of 128 x 128 wins (7.9 against 5.3 ms), a single 192 x 192
+# or 16 images of 64 x 64 does not.
+_EMULATED_FFT_MIN_IMAGE = 128 * 128
+_EMULATED_FFT_MIN_TOTAL = 256 * 256
+
+
+def _emulated_fft_applies(x, kwargs) -> bool:
+    """Whether a host transform of ``x`` runs on the GPU in emulated float64.
+
+    That is for float64 and complex128 arrays of at least
+    ``_EMULATED_FFT_MIN_IMAGE`` elements per image and ``_EMULATED_FFT_MIN_TOTAL``
+    in all, transformed over their last two axes, whose lengths the emulation
+    handles, when double precision runs on Metal (``backend.emulates_float64``).
+    Everything else, and so every caller that names axes, a shape or a
+    normalisation, keeps the host library.
+    """
+    if kwargs or x.ndim < 2 or x.dtype not in (np.complex128, np.float64):
+        return False
+    if not backend.emulates_float64():
+        return False
+    if x.shape[-1] * x.shape[-2] < _EMULATED_FFT_MIN_IMAGE:
+        return False
+    if x.size < _EMULATED_FFT_MIN_TOTAL:
+        return False
+
+    from abtem.core import _double_float
+
+    try:
+        _double_float.check_transform(x.shape)
+    except ValueError:
+        return False
+    # Lengths the emulation is markedly slow at stay on the host, where they
+    # are as fast as any, rather than warn about a path the user did not choose.
+    return emulated_fft_advice(x.shape[-2:]) is None
+
+
+def _emulated_fft2(x: np.ndarray, inverse: bool) -> np.ndarray:
+    """The 2D transform of ``x`` on the GPU, in emulated float64."""
+    from abtem.core import _double_float
+
+    return _double_float.to_numpy(
+        _double_float.fft2(_double_float.from_numpy(x), inverse=inverse)
+    )
+
+
+def _emulated_fft2_convolve(x: np.ndarray, kernel: np.ndarray):
+    """``ifft2(fft2(x) * kernel)`` in one trip to the GPU, or None when the
+    emulation does not apply: the kernel is one image, broadcast over ``x``."""
+    if (
+        not _emulated_fft_applies(x, {})
+        or kernel.ndim < 2
+        or kernel.shape[:-2] != (1,) * (kernel.ndim - 2)
+        or kernel.shape[-2:] != x.shape[-2:]
+        or kernel.dtype not in (np.complex128, np.float64)
+    ):
+        return None
+
+    from abtem.core import _double_float
+
+    factor = _double_float.from_numpy(kernel.reshape(kernel.shape[-2:]))
+    spectrum = _double_float.fft2(_double_float.from_numpy(x), post=factor)
+    return _double_float.to_numpy(_double_float.fft2(spectrum, inverse=True))
+
+
 def _fft_dispatch(
     x: U,
     func_name: str,
@@ -655,6 +876,8 @@ def _fft_dispatch(
     xp = get_array_module(x)
 
     if isinstance(x, np.ndarray):
+        if func_name in ("fft2", "ifft2") and _emulated_fft_applies(x, kwargs):
+            return _emulated_fft2(x, inverse=func_name == "ifft2")
         if config.get("fft") == "mkl":
             return _mkl_fft_dispatch(x, func_name, overwrite_x, **kwargs)
         elif config.get("fft") == "fftw":
@@ -665,16 +888,28 @@ def _fft_dispatch(
             raise RuntimeError()
 
     if isinstance(x, da.core.Array):
+        # Each block is transformed on its own, so it must hold the whole of
+        # every transformed axis.
+        axes = _transformed_axes(x.ndim, func_name, kwargs)
         return da.map_blocks(
             _fft_dispatch,
-            x,
+            x.rechunk({axis: -1 for axis in axes}),
             func_name=func_name,
             overwrite_x=overwrite_x,
             **kwargs,
             meta=xp.array((), dtype=_fft_dtype(x.dtype)),
         )
 
+    if 0 in x.shape and kwargs.get("s") is None:
+        # CuPy, and torch 2.14's MKL transforms on the CPU, reject an array
+        # with a zero-length axis, a batch axis included. Without `s` the
+        # output has the input's shape; with one it is left to the backend.
+        # A zero-length transformed axis, which no public call produces, also
+        # returns empty here, where NumPy and FFTW raise.
+        return xp.empty(x.shape, dtype=_fft_dtype(x.dtype))
+
     if backend.tp is not None and isinstance(x, backend.TorchNDArray):
+        _warn_slow_metal_fft_size(x.shape, func_name, kwargs)
         return getattr(backend.tp.fft, func_name)(x, **kwargs)
 
     check_cupy_is_installed()  # type: ignore
@@ -721,6 +956,61 @@ def ifft2(x: U, overwrite_x: bool = False, **kwargs) -> U:
     Using the FFT library specified in the configuration.
     """
     return _fft_dispatch(x, func_name="ifft2", overwrite_x=overwrite_x, **kwargs)
+
+
+def real_fft2_available(x) -> bool:
+    """Whether `rfft2` and `irfft2` can transform `x`, an array of real data.
+
+    The transforms of real data take half the work and memory of the complex ones, but
+    only the libraries that have them are used: NumPy (`fft="numpy"`), CuPy and torch
+    (CPU and Metal). The plans of pyFFTW and the calls of MKL here are those of the
+    complex transforms, and a dask array has no known shape of its half spectrum; they
+    keep the complex ones.
+    """
+    if isinstance(x, np.ndarray):
+        return config.get("fft") == "numpy"
+    if backend.tp is not None and isinstance(x, backend.TorchNDArray):
+        return True
+    return cp is not None and isinstance(x, cp.ndarray)
+
+
+def rfft2(x, **kwargs):
+    """
+    Compute the 2-dimensional discrete Fourier transform of real data, as the half
+    spectrum: the last axis holds the frequencies up to the Nyquist frequency only.
+    Use only where `real_fft2_available(x)`.
+    """
+    if isinstance(x, np.ndarray) and config.get("fft") == "numpy":
+        return np.fft.rfft2(x, **kwargs)
+
+    if backend.tp is not None and isinstance(x, backend.TorchNDArray):
+        return backend.tp.fft.rfft2(x, **kwargs)
+
+    if cp is not None and isinstance(x, cp.ndarray):
+        _configure_cufft_cache()
+        _warn_slow_fft_size(x.shape, "rfft2", kwargs)
+        return _cupy_fft_with_cache_fallback(cp.fft.rfft2, x, **kwargs)
+
+    raise NotImplementedError("rfft2 needs fft='numpy', a CuPy or a torch array")
+
+
+def irfft2(x, s, **kwargs):
+    """
+    Compute the inverse of `rfft2`: real data of the shape `s` from its half spectrum.
+    Use only where `real_fft2_available(x)`.
+    """
+    if isinstance(x, np.ndarray) and config.get("fft") == "numpy":
+        return np.fft.irfft2(x, s=s, **kwargs)
+
+    if backend.tp is not None and isinstance(x, backend.TorchNDArray):
+        return backend.tp.fft.irfft2(x, s=s, **kwargs)
+
+    if cp is not None and isinstance(x, cp.ndarray):
+        _configure_cufft_cache()
+        _warn_slow_fft_size(x.shape, "irfft2", dict(kwargs, s=s))
+        return _cupy_fft_with_cache_fallback(cp.fft.irfft2, x, s=s, **kwargs)
+
+    raise NotImplementedError("irfft2 needs fft='numpy', a CuPy or a torch array")
 
 
 # --- Shared diffraction-pattern FFT ----------------------------------------
@@ -836,6 +1126,10 @@ def ifftn(x: U, overwrite_x: bool = False, **kwargs) -> U:
 
 
 def _fft2_convolve(x: U, kernel: U, overwrite_x: bool = False) -> U:
+    if isinstance(x, np.ndarray) and isinstance(kernel, np.ndarray):
+        convolved = _emulated_fft2_convolve(x, kernel)
+        if convolved is not None:
+            return convolved
     x = fft2(x, overwrite_x=overwrite_x)
     # In place, keeping the dtype of the transform, unless x is the side that
     # broadcasts: the product is then larger than x. Decided from the shapes, as
@@ -925,6 +1219,8 @@ def fft2_convolve(x: U, kernel: np.ndarray, overwrite_x: bool = False) -> U:
     if isinstance(x, da.core.Array):
         # The product is taken in place, so the blocks keep the dtype of the transform.
         dtype = _fft_dtype(x.dtype)
+        # Each block is convolved on its own, so it must hold the whole grid.
+        x = x.rechunk({-2: -1, -1: -1})
         # The kernel goes in as a second dask array, so each block of x meets
         # the matching block of the kernel. Passed whole, it is broadcast
         # against every block, and a kernel axis longer than a block of x

@@ -19,7 +19,8 @@ from abtem.measurements import IndexedDiffractionPatterns
 from abtem.prism.s_matrix import SMatrix, SMatrixArray
 from abtem.multislice import RealSpaceMultislice
 from abtem.waves import PlaneWave, Probe, Waves
-from utils import devices, gpu, lazy_params, si_cubic_atoms
+from abtem.core.backend import asnumpy
+from utils import devices, float64_devices, gpu, lazy_params, si_cubic_atoms
 
 ENERGIES = [80e3, 200e3, 300e3]
 
@@ -98,6 +99,56 @@ class TestPlaneWaveEnergyEnsemble:
             )
 
 
+class TestEnergyEnsembleChunkSplitting:
+    """An energy ensemble split across dask chunks must keep its ensemble axis.
+
+    A chunk holding exactly one member reconstructs as a builder with a scalar
+    energy and no ensemble axis, so _calculate_array returns the bare base
+    array while map_blocks has been told to expect one axis per ensemble
+    dimension. Downstream, ArrayObject._apply_transform splits its blockwise
+    args positionally, so a block of the wrong ndim silently feeds the array's
+    own RealSpaceAxis to the transform's reconstruction chain.
+
+    The split only happens once a single wave exceeds the chunk-size budget --
+    at production grids, not at test grids -- so force it by shrinking the
+    budget rather than growing gpts.
+    """
+
+    @staticmethod
+    def _build_with_chunk_size(chunk_size):
+        with abtem.config.set({"dask.chunk-size": chunk_size}):
+            pw = PlaneWave(energy=ENERGIES, gpts=32, sampling=0.1)
+            return pw.build(lazy=True)
+
+    def test_split_blocks_keep_ensemble_axis(self):
+        waves = self._build_with_chunk_size("4 kB")
+        array = waves.array
+        assert len(array.chunks[0]) > 1, "ensemble was not split; lower chunk-size"
+
+        for i in range(array.numblocks[0]):
+            block = array.blocks[i, 0, 0].compute()
+            assert block.ndim == array.ndim, (
+                f"block {i} has ndim {block.ndim} (shape {block.shape}), "
+                f"expected {array.ndim}"
+            )
+
+    def test_split_matches_unsplit(self):
+        split = self._build_with_chunk_size("4 kB")
+        whole = self._build_with_chunk_size("128 MB")
+
+        assert len(split.array.chunks[0]) > 1
+        assert len(whole.array.chunks[0]) == 1
+        assert np.array_equal(split.compute().array, whole.compute().array)
+
+    def test_multislice_over_split_ensemble(self):
+        atoms = ase.build.bulk("Si", cubic=True)
+        with abtem.config.set({"dask.chunk-size": "4 kB"}):
+            pw = PlaneWave(energy=ENERGIES, gpts=32, sampling=0.1)
+            assert len(pw.build(lazy=True).array.chunks[0]) > 1
+            result = pw.multislice(atoms).compute()
+        assert result.array.shape[0] == len(ENERGIES)
+
+
 class TestProbeEnergyEnsemble:
     @lazy_params
     def test_multislice_members_match_single_energy(self, lazy):
@@ -107,8 +158,13 @@ class TestProbeEnergyEnsemble:
         1/A), the propagator and the interaction constant must all use the
         member's own energy. The potential is a CrystalPotential, which
         generates its slices with its own code."""
+
+        # centered along z: atoms on the entrance plane of a crystal that corrects
+        # its surfaces are warned about
+        atoms = _srtio3_atoms()
+        atoms.center(axis=2)
         potential = abtem.CrystalPotential(
-            abtem.Potential(_srtio3_atoms(), sampling=0.1, projection="finite"),
+            abtem.Potential(atoms, sampling=0.1, projection="finite"),
             repetitions=(1, 1, 2),
         )
         energies = [60e3, 100e3, 200e3]
@@ -484,25 +540,24 @@ class TestEnergyEnsembleSpotIndexing:
         )
         assert np.all(values[..., others] == 0)
 
-    # a rotation series is only indexable lazily, one orientation per block
-    @pytest.mark.parametrize("energy_chunk", [1, 2])
-    def test_lazy_rotation_series_matches_single_energy(self, energy_chunk):
-        dp = self._patterns(chunks=(1, energy_chunk))
+    # the orientation axis is 3 long and the energy axis 2, so a member
+    # indexed with another member's matrix or energy fails the comparison
+    @pytest.mark.parametrize("chunks", [None, (1, 1), (3, 1), (1, 2), (3, 2)])
+    def test_rotation_series_matches_each_member_indexed_alone(self, chunks):
+        dp = self._patterns(chunks=chunks)
         om = self._orientation_matrices()
         ensemble = dp.index_diffraction_spots(
             cell=self._cell(), orientation_matrices=om[:, None], centering="F"
-        ).compute()
-        for j in range(len(self.ENERGIES)):
-            single = (
-                dp[:, j]
-                .index_diffraction_spots(
-                    cell=self._cell(), orientation_matrices=om, centering="F"
+        )
+        assert ensemble.is_lazy == (chunks is not None)
+        values = np.asarray(ensemble.compute().array)
+        reference = self._patterns()
+        for i in range(len(self.ROTATIONS)):
+            for j in range(len(self.ENERGIES)):
+                single = reference[i, j].index_diffraction_spots(
+                    cell=self._cell(), orientation_matrices=om[i], centering="F"
                 )
-                .compute()
-            )
-            self._assert_member_matches(
-                ensemble, np.asarray(ensemble.array)[:, j], single
-            )
+                self._assert_member_matches(ensemble, values[i, j], single)
 
     # an integration radius has its own device handling (the disk weights)
     @pytest.mark.parametrize("device", ["cpu", gpu])
@@ -942,6 +997,8 @@ class TestBlochWavesEnergyEnsemble:
             assert [type(a) for a in result.ensemble_axes_metadata] == axes
             assert result.ensemble_axes_metadata[0].values == tuple(BLOCH_ENERGIES)
             assert result.shape[0] == len(BLOCH_ENERGIES)
+            # the EnergyAxis is the one record of the energies
+            assert result.metadata["energy"] is None
 
         union = {tuple(hkl): j for j, hkl in enumerate(dp_single.miller_indices)}
         for i, energy in enumerate(BLOCH_ENERGIES):
@@ -960,6 +1017,9 @@ class TestBlochWavesEnergyEnsemble:
                     assert not any(
                         isinstance(a, EnergyAxis) for a in result.axes_metadata
                     ), message
+                # each member reports its own energy, not the first
+                assert patterns[i]._get_energy() == dp._get_energy() == energy
+                assert exit_waves[i].wavelength == ew.wavelength, message
 
                 indices = [union[tuple(hkl)] for hkl in dp.miller_indices]
                 member = np.asarray(patterns.array[i])
@@ -978,6 +1038,39 @@ class TestBlochWavesEnergyEnsemble:
                     np.asarray(exit_waves.array[i]), reference, rtol=0,
                     atol=1e-5 * np.abs(reference).max(), err_msg=message,
                 )
+
+    def test_energy_matches_plane_wave_contract(self, bw_multi):
+        """Several energies are a distribution, as PlaneWave.energy, and leave
+        the accelerator (and so the wavelength) without an energy; the
+        distribution round-trips through the constructor. One energy stays a
+        float."""
+        from abtem.core.energy import EnergyUndefinedError
+        from abtem.distributions import BaseDistribution
+
+        plane_wave = PlaneWave(energy=BLOCH_ENERGIES, gpts=8, extent=2.0)
+        for obj in (bw_multi, bw_multi.rotate("x", np.array([0.0, 0.01]))):
+            assert isinstance(obj.energy, BaseDistribution)
+            np.testing.assert_array_equal(
+                obj.energy.values, plane_wave.energy.values
+            )
+            np.testing.assert_array_equal(
+                obj.energy.weights, plane_wave.energy.weights
+            )
+        assert bw_multi.accelerator.energy is plane_wave.accelerator.energy is None
+        with pytest.raises(EnergyUndefinedError):
+            bw_multi.wavelength
+
+        rebuilt = BlochWaves(
+            bw_multi.structure_factor, energy=bw_multi.energy,
+            sg_max=BLOCH_SG_MAX, g_max=BLOCH_G_MAX,
+        )
+        np.testing.assert_array_equal(rebuilt._energies, BLOCH_ENERGIES)
+
+        single = bw_multi.select_energy(BLOCH_ENERGIES[1])
+        assert isinstance(single.energy, float)
+        assert single.energy == single.accelerator.energy == BLOCH_ENERGIES[1]
+        # the multi-energy object keeps its own (absent) accelerator energy
+        assert bw_multi.accelerator.energy is None
 
     def test_inactive_beams_are_zero(self, bw_multi, dp_single):
         """Beams inactive at a given energy must have zero intensity in the output.
@@ -1005,6 +1098,37 @@ class TestBlochWavesEnergyEnsemble:
                 dp_single.array[i, inactive], 0.0,
                 err_msg=f"Inactive beams non-zero at energy index {i}",
             )
+
+
+def test_bloch_waves_multi_energy_diffraction_patterns_eager_matches_lazy():
+    """lazy=False takes a separate code path through the same _embed_beams/
+    stack helpers (used directly, not via da.stack/map_blocks) -- this is
+    the path BlochwaveEnsemble._run_calculate_diffraction_patterns actually
+    calls (it always computes eagerly per dask block), so a bug specific
+    to it doesn't show up through TestBlochWavesEnergyEnsemble's dp_multi/
+    dp_single, which only exercise the lazy branch via .compute(). On CPU both
+    branches use numpy either way; the eager branch additionally needs to
+    allocate its zero-padding array on whatever device the per-energy result
+    is actually on, rather than assuming numpy, since it runs unconditionally
+    for every _run_calculate_diffraction_patterns block regardless of
+    device.
+
+    g_max=3 and sg_max=0.1 (413 beams), not the class's BLOCH_G_MAX and
+    BLOCH_SG_MAX: the energies have different active-beam sets (289 and 385
+    of the 413), so the zero-padding is exercised. At BLOCH_SG_MAX=0.03 one
+    energy activates every beam of the union and nothing is padded."""
+    bw = BlochWaves(_srtio3_atoms(), energy=BLOCH_ENERGIES, sg_max=0.1, g_max=3.0)
+    n_union = int(bw._hkl_mask.sum())
+    assert all(int(sub.sum()) < n_union for sub in bw._energy_hkl_masks), (
+        "every energy must leave some beams of the union inactive, or the "
+        "zero-padding this test is about is not exercised"
+    )
+
+    lazy = bw.calculate_diffraction_patterns(BLOCH_THICKNESS).compute()
+    eager = bw.calculate_diffraction_patterns(BLOCH_THICKNESS, lazy=False)
+    assert isinstance(eager, IndexedDiffractionPatterns)
+    assert eager.array.shape == lazy.array.shape
+    np.testing.assert_array_equal(eager.array, lazy.array)
 
 
 # ---------------------------------------------------------------------------
@@ -1163,3 +1287,216 @@ class TestSMatrixReduceEnergyEnsemble:
         assert isinstance(sma, SMatrixArray)
         assert sma.array.shape[0] == len(TEST_ENERGIES)
         assert isinstance(sma.ensemble_axes_metadata[0], EnergyAxis)
+
+
+def test_smatrix_energy_distribution_keeps_its_weights_and_ensemble_mean():
+    # The axis was built from the energies alone, so the weights were lost and the
+    # ensemble mean dropped, unlike for Probe and PlaneWave.
+    import ase.build
+
+    import abtem
+    from abtem.distributions import gaussian
+
+    energy = gaussian(1e3, 5, center=200e3, sampling_limit=2, ensemble_mean=True)
+    potential = abtem.Potential(
+        ase.build.bulk("Si", cubic=True), gpts=(32, 32), slice_thickness=2
+    )
+    probe_axis = abtem.Probe(
+        energy=energy, semiangle_cutoff=20, extent=potential.extent, gpts=32
+    ).ensemble_axes_metadata[0]
+    s_matrix = abtem.SMatrix(
+        potential=potential, energy=energy, semiangle_cutoff=20, interpolation=1
+    )
+
+    assert s_matrix.ensemble_axes_metadata[0] == probe_axis
+    assert s_matrix.ensemble_axes_metadata[0].weights is not None
+
+    built = s_matrix.build(lazy=False)
+    scanned = s_matrix.scan(
+        scan=abtem.GridScan(gpts=(2, 2), potential=potential),
+        detectors=abtem.AnnularDetector(10, 40),
+        lazy=False,
+    )
+    axis = built.ensemble_axes_metadata[0]
+    assert axis._ensemble_mean
+    np.testing.assert_allclose(axis.weights, probe_axis.weights)
+    # the measurements are averaged over the flagged axis, with those weights (see
+    # test_smatrix_energy_distribution_is_averaged_over_its_energies)
+    assert scanned.shape == (2, 2)
+
+
+def _energy_distribution_smatrix_setup(ensemble_mean):
+    import ase.build
+
+    import abtem
+    from abtem.distributions import gaussian
+
+    energy = gaussian(
+        1e3, 5, center=200e3, sampling_limit=2, ensemble_mean=ensemble_mean
+    )
+    potential = abtem.Potential(
+        ase.build.bulk("Si", cubic=True), gpts=(32, 32), slice_thickness=2
+    )
+    scan = abtem.GridScan(gpts=(2, 3), potential=potential)
+    detector = abtem.AnnularDetector(10, 40)
+
+    def smatrix(energy):
+        return abtem.SMatrix(
+            potential=potential, energy=energy, semiangle_cutoff=20, interpolation=1
+        )
+
+    return energy, smatrix, scan, detector
+
+
+def _compute(measurement):
+    measurement = measurement.compute() if measurement.is_lazy else measurement
+    return np.asarray(asnumpy(measurement.array))
+
+
+@float64_devices
+@lazy_params
+def test_smatrix_energy_distribution_is_averaged_over_its_energies(device, lazy):
+    # Probe averages a distribution flagged ensemble_mean over its energies, as the
+    # frozen phonons of an S-matrix are averaged; the energy axis of an S-matrix was
+    # returned unreduced by every route, with the shape of the unaveraged ensemble.
+    energy, smatrix, scan, detector = _energy_distribution_smatrix_setup(True)
+    assert len(set(energy.weights)) > 1, "the weights must tell the mean from a sum"
+
+    # the probability-weighted mean of the runs of each single energy
+    singles = [
+        _compute(smatrix(float(e)).scan(scan=scan, detectors=detector, lazy=lazy))
+        for e in energy.values
+    ]
+    weights = np.asarray(energy.weights) / np.sum(energy.weights)
+    expected = np.tensordot(weights, np.stack(singles), axes=1)
+    assert expected.shape == (2, 3)
+
+    built = smatrix(energy).build(lazy=lazy)
+    routes = {
+        "scan": smatrix(energy).scan(scan=scan, detectors=detector, lazy=lazy),
+        "reduce": smatrix(energy).reduce(scan=scan, detectors=detector, lazy=lazy),
+        "build().reduce": built.reduce(scan=scan, detectors=detector),
+        "build().scan": built.scan(scan=scan, detectors=detector),
+    }
+    for route, measurement in routes.items():
+        assert measurement.shape == expected.shape, route
+        np.testing.assert_allclose(
+            _compute(measurement), expected, rtol=1e-8, err_msg=route
+        )
+
+
+@float64_devices
+@lazy_params
+def test_smatrix_energy_distribution_without_ensemble_mean_keeps_every_energy(
+    device, lazy
+):
+    energy, smatrix, scan, detector = _energy_distribution_smatrix_setup(False)
+
+    measurement = smatrix(energy).scan(scan=scan, detectors=detector, lazy=lazy)
+    array = _compute(measurement)
+
+    assert array.shape == (len(energy.values), 2, 3)
+    for i, e in enumerate(energy.values):
+        single = smatrix(float(e)).scan(scan=scan, detectors=detector, lazy=lazy)
+        np.testing.assert_allclose(array[i], _compute(single), rtol=1e-8)
+
+
+@float64_devices
+def test_smatrix_energy_distribution_averages_several_detectors(device):
+    # a list of detectors is averaged detector by detector
+    energy, smatrix, scan, _ = _energy_distribution_smatrix_setup(True)
+    detectors = [abtem.AnnularDetector(10, 25), abtem.AnnularDetector(25, 45)]
+
+    measurements = smatrix(energy).scan(scan=scan, detectors=detectors, lazy=False)
+
+    weights = np.asarray(energy.weights) / np.sum(energy.weights)
+    singles = [
+        smatrix(float(e)).scan(scan=scan, detectors=detectors, lazy=False)
+        for e in energy.values
+    ]
+    assert len(measurements) == 2
+    for i, measurement in enumerate(measurements):
+        expected = np.tensordot(
+            weights, np.stack([_compute(single[i]) for single in singles]), axes=1
+        )
+        np.testing.assert_allclose(_compute(measurement), expected, rtol=1e-8)
+
+
+@float64_devices
+@lazy_params
+@pytest.mark.parametrize("frozen_phonons", [False, True], ids=["static", "phonons"])
+def test_smatrix_energy_distribution_is_averaged_in_transition_potential_scan(
+    device, lazy, frozen_phonons
+):
+    # transition_potential_scan splits a multi-energy S-matrix into its energies,
+    # and stacked their measurements along the unreduced energy axis
+    pytest.importorskip("gpaw")
+    from abtem.distributions import gaussian
+    from abtem.inelastic.core_loss import SubshellTransitions, TransitionPotential
+
+    atoms = ase.Atoms("B2", positions=[(2, 2, 1), (4, 5, 3)], cell=(8, 6, 8), pbc=True)
+    structure = atoms
+    if frozen_phonons:
+        structure = abtem.FrozenPhonons(atoms, num_configs=2, sigmas=0.05, seed=1)
+    potential = abtem.Potential(structure, gpts=(48, 56), slice_thickness=2)
+    energy = gaussian(1e3, 3, center=100e3, sampling_limit=2, ensemble_mean=True)
+    assert len(set(energy.weights)) > 1, "the weights must tell the mean from a sum"
+    transition_potential = TransitionPotential(
+        5,
+        SubshellTransitions(
+            Z=5, n=1, l=0, order=1, epsilon=1.0, xc="PBE"
+        ).get_transitions(),
+        double_channel=False,
+    )
+    kwargs = dict(
+        scan=abtem.GridScan((0, 0), (4, 3), gpts=(2, 2)),
+        detectors=abtem.PixelatedDetector(max_angle=30),
+        sites=atoms,
+        double_channel=False,
+        lazy=lazy,
+    )
+
+    def scan(energy):
+        s_matrix = abtem.SMatrix(
+            potential=potential, energy=energy, semiangle_cutoff=20
+        )
+        return _compute(
+            s_matrix.transition_potential_scan(transition_potential, **kwargs)
+        )
+
+    singles = np.stack([scan(float(e)) for e in energy.values])
+    weights = np.asarray(energy.weights) / np.sum(energy.weights)
+    expected = np.tensordot(weights, singles, axes=1)
+
+    result = scan(energy)
+
+    assert result.shape == expected.shape == singles.shape[1:]
+    np.testing.assert_allclose(
+        result, expected, rtol=1e-8, atol=1e-12 * np.abs(expected).max()
+    )
+
+
+def test_stack_energies_without_averaging_keeps_every_energy_of_each_detector():
+    # a caller that defers the averaging of its ensemble axes (the single-energy
+    # path of a reduction) gets every energy back, detector by detector
+    from abtem.prism.s_matrix import _stack_energies
+
+    energy, smatrix, scan, _ = _energy_distribution_smatrix_setup(True)
+    detectors = [abtem.AnnularDetector(10, 25), abtem.AnnularDetector(25, 45)]
+    results = [
+        smatrix(float(e)).scan(scan=scan, detectors=detectors, lazy=False)
+        for e in energy.values
+    ]
+    energy_axis = smatrix(energy)._energy_axis()
+
+    kept = _stack_energies(results, energy_axis, average=False)
+    averaged = _stack_energies(results, energy_axis)
+
+    assert len(kept) == len(averaged) == 2
+    for i in range(2):
+        assert kept[i].shape == (len(energy.values), 2, 3)
+        assert averaged[i].shape == (2, 3)
+        for j, single in enumerate(results):
+            np.testing.assert_allclose(
+                _compute(kept[i])[j], _compute(single[i]), rtol=1e-12
+            )

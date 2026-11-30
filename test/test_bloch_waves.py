@@ -2,26 +2,47 @@ import warnings
 
 import numpy as np
 import pytest
+import scipy.linalg
 import strategies as abtem_st
 from ase import Atoms
 from ase.build import bulk, graphene
+from ase.spacegroup import crystal
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
-from utils import gpu, requires_gpu
+from utils import assert_array_objects_equal, devices, gpu, requires_gpu
 
 import abtem
 from abtem.atoms import orthogonalize_cell
 from abtem.bloch import BlochWavePrecisionWarning, BlochWaves, StructureFactor
-from abtem.bloch.dynamical import BlochwaveEnsemble, calculate_structure_factors
+from abtem.bloch import dynamical
+from abtem.bloch.band_chebyshev import (
+    band_is_faster,
+    gershgorin_bounds,
+    propagate_incident_beam,
+)
+from abtem.bloch.dynamical import (
+    _COMPLEX_EIGH_NEEDS_EVR,
+    BlochwaveEnsemble,
+    _eigh,
+    _warn_if_rocm_eigh_is_slow,
+    calculate_dynamical_scattering,
+    calculate_structure_factors,
+    calculate_structure_matrix,
+    plane_wave_expansion,
+)
 from abtem.bloch.utils import (
     auto_detect_centering,
+    calculate_g_vec,
+    find_inversion_center,
     get_reflection_condition,
     relative_positions_for_centering,
+    structure_factor_coupling_matrix,
     wrapped_is_close,
 )
-from abtem.core.backend import asnumpy
+from abtem.core.backend import asnumpy, get_array_module
 from abtem.core.fft import fft_interpolate
 from abtem.parametrizations import LobatoParametrization
+from abtem.tilt import precession_tilts
 
 
 @st.composite
@@ -359,7 +380,8 @@ def test_rotation_ensemble_with_multiple_energies(device, lazy):
     assert isinstance(patterns.ensemble_axes_metadata[0], NonLinearAxis)
     assert isinstance(patterns.ensemble_axes_metadata[1], EnergyAxis)
     assert patterns.ensemble_axes_metadata[1].values == tuple(energies)
-    assert patterns.metadata["energy"] == energies
+    # the EnergyAxis is the one record of the energies
+    assert patterns.metadata["energy"] is None
     waves = ensemble.calculate_exit_waves(thicknesses, gpts=(16, 16), lazy=lazy)
     assert waves.shape == (3, 2, 2, 16, 16)
     assert isinstance(waves.ensemble_axes_metadata[1], EnergyAxis)
@@ -423,7 +445,8 @@ def test_energy_ensemble_blocks_keep_every_energy():
     ensemble = BlochWaves(structure_factor, energy=[100e3, 200e3], sg_max=0.1).rotate(
         "x", np.array([0.0, 0.02])
     )
-    assert ensemble.energy == 100e3  # backward compatible
+    # a distribution of the energies, as PlaneWave(energy=[...]).energy
+    np.testing.assert_array_equal(ensemble.energy.values, [100e3, 200e3])
     blocks = ensemble.ensemble_blocks(1).compute()
     assert blocks.shape == (2,)
     np.testing.assert_array_equal(blocks[1]._energies, [100e3, 200e3])
@@ -464,6 +487,38 @@ def test_structure_factor_array_projected_potential_honors_lazy(built_lazy):
     for potential in potentials.values():
         assert potential.slice_thickness == potentials[False].slice_thickness
         np.testing.assert_allclose(potential.compute().array, expected, atol=1e-6)
+
+
+def test_a_structure_factor_array_built_from_lists_gives_the_same_patterns():
+    """The Miller indices and the cell are converted in the constructor, so a
+    `StructureFactorArray` built from nested lists holds an integer `ndarray`
+    and a `Cell` and gives the diffraction patterns of the original.
+
+    CPU only: `hkl` and `cell` are host data on every device.
+    """
+    from ase.cell import Cell
+
+    from abtem.bloch.dynamical import StructureFactorArray
+
+    structure_factor = StructureFactor(bulk("Si", cubic=True), g_max=2.0).build(
+        lazy=False
+    )
+    kwargs = structure_factor._copy_kwargs(exclude=("array",))
+    kwargs.update(
+        hkl=structure_factor.hkl.tolist(),
+        cell=np.asarray(structure_factor.cell).tolist(),
+    )
+    from_lists = StructureFactorArray(structure_factor.array.copy(), **kwargs)
+
+    assert isinstance(from_lists.hkl, np.ndarray)
+    assert from_lists.hkl.dtype == structure_factor.hkl.dtype
+    assert isinstance(from_lists.cell, Cell)
+
+    def patterns(structure_factor):
+        bloch_waves = BlochWaves(structure_factor, energy=100e3, sg_max=0.05)
+        return bloch_waves.calculate_diffraction_patterns(10.0, lazy=False)
+
+    assert_array_objects_equal(patterns(from_lists), patterns(structure_factor))
 
 
 @settings(max_examples=5)
@@ -1245,7 +1300,7 @@ def test_projected_potential_sampling_and_integer_gpts(lazy):
 @pytest.mark.parametrize("device", ["cpu", gpu])
 def test_kinematical_pattern_and_eager_exit_waves_on_device(device):
     # NumPy excitation errors / reciprocal vectors used to meet CuPy data
-    from abtem.core.backend import asnumpy
+    from abtem.core.backend import asnumpy, get_array_module
 
     sf = StructureFactor(bulk("Si", cubic=True), g_max=4.0, device=device)
     reference_sf = StructureFactor(bulk("Si", cubic=True), g_max=4.0, device="cpu")
@@ -1595,10 +1650,7 @@ def test_bloch_waves_warn_in_single_precision(device, precision, monkeypatch):
                 abtem.bloch.dynamical, "_issued_precision_warnings", set()
             )
             if precision == "float32":
-                # Metal has no double precision to switch to, so the advice
-                # there is to check on another device.
-                check = "'cpu' or 'gpu' device" if device == "mps" else "precision"
-                with pytest.warns(BlochWavePrecisionWarning, match=check):
+                with pytest.warns(BlochWavePrecisionWarning, match="precision"):
                     calculate()
             else:
                 with warnings.catch_warnings():
@@ -1647,3 +1699,1147 @@ def test_cupy_expm_matches_scipy(dtype, tolerance):
     np.testing.assert_allclose(
         result, reference, atol=tolerance * np.abs(reference).max()
     )
+
+
+def _cbed_silicon(device="cpu", semiangle_cutoff=9.0, cells=4, **probe_kwargs):
+    # Si [001] in a 2 x 2 cell window at 200 kV, with 2.3 mrad pixels: 9 mrad
+    # discs overlap the (220) discs, 13 mrad away. The multislice reference uses
+    # the potential of the same structure factor, built on the host.
+    atoms = bulk("Si", "diamond", a=5.43, cubic=True)
+
+    def structure_factor(device):
+        return StructureFactor(
+            atoms, g_max=3.0, parametrization="lobato", thermal_sigma=0.0, device=device
+        )
+
+    bloch_waves = BlochWaves(
+        structure_factor=structure_factor(device),
+        energy=200e3,
+        sg_max=0.3,
+        g_max=1.5,
+        device=device,
+    )
+    potential = abtem.CrystalPotential(
+        structure_factor("cpu").get_projected_potential(
+            slice_thickness=atoms.cell[2, 2] / 4, lazy=False
+        ),
+        repetitions=(2, 2, cells),
+    )
+    probe = abtem.Probe(
+        semiangle_cutoff=semiangle_cutoff, energy=200e3, device=device, **probe_kwargs
+    ).match_grid(potential)
+    return bloch_waves, probe, potential
+
+
+@pytest.fixture(scope="module")
+def silicon_cbed():
+    with abtem.config.set({"precision": "float64"}):
+        bloch_waves, probe, potential = _cbed_silicon(defocus=50.0)
+        position = (1.6, 3.0)
+        thicknesses = [0.0, potential.thickness]
+        pacbed = bloch_waves.calculate_cbed_patterns(probe, thicknesses).compute()
+        coherent = bloch_waves.calculate_cbed_patterns(
+            probe, thicknesses, scan=[position]
+        ).compute()
+    return probe, potential, position, pacbed.array, coherent.array
+
+
+@pytest.mark.usefixtures("float64")
+def test_cbed_at_zero_thickness_is_the_probe(silicon_cbed):
+    # Only the direct beam leaves a crystal of zero thickness, so every plane
+    # wave stays in its pixel: both patterns are the probe's own diffraction
+    # pattern, zero outside the aperture, with its soft edge.
+    probe, _, _, pacbed, coherent = silicon_cbed
+    expected = probe.build(lazy=False).diffraction_patterns(max_angle=None).array
+    np.testing.assert_allclose(pacbed[0], expected, atol=1e-12)
+    np.testing.assert_allclose(coherent[0], expected, atol=1e-12)
+
+
+def _r_factor(result, reference):
+    return np.abs(result - reference).sum() / reference.sum()
+
+
+@pytest.mark.usefixtures("float64")
+def test_cbed_matches_multislice(silicon_cbed):
+    # Oracle: multislice of the same potential. Without a scan the plane waves
+    # add incoherently, which is the pattern averaged over probe positions (a
+    # 4 x 4 grid in one cell averages out the interference of the overlapping
+    # discs); at one position they add coherently, with the probe's defocus.
+    probe, potential, position, pacbed, coherent = silicon_cbed
+    scan = abtem.GridScan(start=(0, 0), end=(5.43, 5.43), gpts=4, endpoint=False)
+    averaged = probe.multislice(potential, scan=scan, lazy=False)
+    averaged = averaged.diffraction_patterns(max_angle=None).array.mean((0, 1))
+    at_position = probe.multislice(potential, scan=[position], lazy=False)
+    at_position = at_position.diffraction_patterns(max_angle=None).array
+
+    assert _r_factor(pacbed[1], averaged) < 0.01
+    assert _r_factor(coherent[1], at_position) < 0.01
+    # the discs overlap: the averaged pattern is not that at one position
+    assert _r_factor(pacbed[1], at_position) > 10 * _r_factor(coherent[1], at_position)
+
+
+@pytest.mark.usefixtures("float64")
+def test_cbed_of_a_tilted_beam_matches_multislice():
+    # A probe tilted by -tau in x meets the crystal as in multislice, with the
+    # pattern centred on the beam. Rotating the crystal by +tau about y instead
+    # sends the beam along -tau in x of the crystal: the same pattern, unlike
+    # that of a tilt of +tau.
+    bloch_waves, probe, potential = _cbed_silicon(semiangle_cutoff=4.0, cells=12)
+    references = {}
+    for tilt in (-10.0, 10.0):
+        tilted = probe.copy()
+        tilted.tilt = (tilt, 0.0)
+        reference = tilted.multislice(potential, lazy=False)
+        references[tilt] = reference.diffraction_patterns(max_angle=None).array
+
+    tilted.tilt = (-10.0, 0.0)
+    result = bloch_waves.calculate_cbed_patterns(tilted, potential.thickness)
+    assert _r_factor(result.compute().array, references[-10.0]) < 0.03
+
+    rotated = bloch_waves.rotate("y", 0.01).calculate_cbed_patterns(
+        probe, potential.thickness
+    )
+    rotated = rotated.compute().array
+    assert _r_factor(rotated, references[-10.0]) < 0.03
+    assert _r_factor(rotated, references[10.0]) > 0.1
+
+    # Looking along x, Si shows the same projected lattice. The orientations
+    # are passed as matrices, so a 90 degree rotation meets no gimbal lock.
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message="Gimbal lock")
+        along_x = bloch_waves.rotate("y", np.pi / 2).calculate_cbed_patterns(
+            probe, potential.thickness
+        )
+    along_z = bloch_waves.calculate_cbed_patterns(probe, potential.thickness)
+    assert _r_factor(along_x.compute().array, along_z.compute().array) < 0.01
+
+
+def test_cbed_axes_and_laziness():
+    bloch_waves, probe, _ = _cbed_silicon(semiangle_cutoff=3.0)
+    scan = abtem.GridScan(start=(0, 0), end=(5.43, 5.43), gpts=(2, 3))
+    for kwargs, ensemble_shape in (
+        (dict(thicknesses=20.0), ()),
+        (dict(thicknesses=[10.0, 20.0]), (2,)),
+        (dict(thicknesses=20.0, scan=[(1.0, 2.0)]), ()),
+        (dict(thicknesses=[10.0, 20.0], scan=scan), (2, 3, 2)),
+    ):
+        lazy = bloch_waves.calculate_cbed_patterns(probe, **kwargs)
+        assert isinstance(lazy, abtem.DiffractionPatterns)
+        assert lazy.ensemble_shape == ensemble_shape
+        assert lazy.base_shape == probe.gpts
+        assert lazy.sampling == pytest.approx(probe.reciprocal_space_sampling)
+        assert lazy.metadata["energy"] == 200e3
+
+        eager = bloch_waves.calculate_cbed_patterns(probe, lazy=False, **kwargs)
+        np.testing.assert_allclose(lazy.compute().array, eager.array, atol=1e-6)
+
+    # a probe's own scan positions are the scan
+    own_positions = probe.copy()
+    own_positions.scan_positions = scan
+    result = bloch_waves.calculate_cbed_patterns(own_positions, [10.0, 20.0])
+    assert result.ensemble_axes_metadata == lazy.ensemble_axes_metadata
+    np.testing.assert_allclose(result.compute().array, eager.array, atol=1e-6)
+
+    for precision in ("float32", "float64"):
+        with abtem.config.set({"precision": precision}):
+            result = bloch_waves.calculate_cbed_patterns(probe, 20.0)
+            assert result.compute().array.dtype == np.dtype(precision)
+
+
+def test_cbed_probe_ensembles_match_their_members():
+    # Aberration and aperture series share the Bloch-wave solutions, a tilt
+    # series and several energies do not; every member is the pattern of the
+    # probe with that member's values.
+    bloch_waves, probe, _ = _cbed_silicon(semiangle_cutoff=3.0)
+    bloch_waves = BlochWaves(
+        structure_factor=bloch_waves.structure_factor,
+        energy=[150e3, 200e3],
+        sg_max=0.3,
+        g_max=1.5,
+    )
+    tilts = abtem.distributions.from_values([0.0, 2.0])
+    semiangles = abtem.distributions.from_values([2.5, 3.5])
+    ensemble = abtem.Probe(
+        semiangle_cutoff=semiangles,
+        defocus=[0.0, 40.0],
+        tilt=(tilts, 1.0),
+        extent=probe.extent,
+        gpts=probe.gpts,
+    )
+    scan = abtem.GridScan(start=(0, 0), end=(5.43, 5.43), gpts=(1, 2))
+    patterns = bloch_waves.calculate_cbed_patterns(ensemble, [10.0, 20.0], scan=scan)
+
+    assert patterns.ensemble_shape == (2, 2, 2, 1, 2, 2, 2)
+    assert [type(axis).__name__ for axis in patterns.ensemble_axes_metadata] == [
+        "AxisAlignedTiltAxis",
+        "ParameterAxis",
+        "ParameterAxis",
+        "ScanAxis",
+        "ScanAxis",
+        "EnergyAxis",
+        "ThicknessAxis",
+    ]
+    assert patterns.metadata["energy"] is None
+
+    patterns = patterns.compute().array
+    for tilt, defocus, semiangle, energy in ((0, 1, 0, 1), (1, 0, 1, 0)):
+        member = abtem.Probe(
+            semiangle_cutoff=semiangles.values[semiangle],
+            defocus=[0.0, 40.0][defocus],
+            tilt=(tilts.values[tilt], 1.0),
+            energy=bloch_waves._energies[energy],
+            extent=probe.extent,
+            gpts=probe.gpts,
+        )
+        expected = bloch_waves.calculate_cbed_patterns(member, [10.0, 20.0], scan=scan)
+        np.testing.assert_allclose(
+            patterns[tilt, defocus, semiangle, :, :, energy],
+            expected.compute().array,
+            atol=1e-6,
+        )
+
+    # paired tilts, as in precession, are members as well
+    tilts = precession_tilts(2.0, 3)
+    precession = probe.copy()
+    precession.tilt = tilts
+    patterns = bloch_waves.calculate_cbed_patterns(precession, 20.0)
+    assert [type(axis).__name__ for axis in patterns.ensemble_axes_metadata] == [
+        "TiltAxis"
+    ]
+    patterns = patterns.compute().array
+    for i, tilt in enumerate(tilts):
+        member = probe.copy()
+        member.tilt = tuple(tilt)
+        expected = bloch_waves.calculate_cbed_patterns(member, 20.0)
+        np.testing.assert_allclose(patterns[i], expected.compute().array, atol=1e-6)
+
+
+def test_cbed_rejects_invalid_inputs():
+    bloch_waves, probe, _ = _cbed_silicon(semiangle_cutoff=3.0)
+    other_energy = abtem.Probe(
+        semiangle_cutoff=3.0, energy=100e3, extent=probe.extent, gpts=probe.gpts
+    )
+    with pytest.raises(ValueError, match="not among"):
+        bloch_waves.calculate_cbed_patterns(other_energy, 20.0)
+
+    off_grid = abtem.Probe(semiangle_cutoff=3.0, energy=200e3, extent=15.0, gpts=48)
+    with pytest.warns(UserWarning, match="projected lattice"):
+        bloch_waves.calculate_cbed_patterns(off_grid, 20.0)
+
+    own_positions = probe.copy()
+    own_positions.scan_positions = [(1.0, 2.0)]
+    with pytest.raises(ValueError, match="not both"):
+        bloch_waves.calculate_cbed_patterns(own_positions, 20.0, scan=[(1.0, 2.0)])
+
+
+@pytest.mark.parametrize("device", [gpu])
+def test_cbed_matches_cpu(device):
+    kwargs = dict(thicknesses=[10.0, 20.0], scan=[(1.0, 2.0)])
+    with abtem.config.set({"precision": "float64"}):
+        bloch_waves, probe, _ = _cbed_silicon("cpu", semiangle_cutoff=3.0)
+        reference = bloch_waves.calculate_cbed_patterns(probe, **kwargs)
+        reference = reference.compute().array
+    bloch_waves, probe, _ = _cbed_silicon(device, semiangle_cutoff=3.0)
+    result = asnumpy(
+        bloch_waves.calculate_cbed_patterns(probe, **kwargs).compute().array
+    )
+    np.testing.assert_allclose(result, reference, atol=1e-5 * reference.max())
+
+
+def _direct_plane_wave_sum(amplitudes, g, x, y, z):
+    # the sum over the full (thickness, beam, x, y) array of plane waves
+    phase = (
+        g[:, 0, None, None] * x[None, :, None]
+        + g[:, 1, None, None] * y[None, None, :]
+        + g[:, 2, None, None] * np.asarray(z)[..., None, None, None]
+    )
+    return (amplitudes[..., None, None] * np.exp(2j * np.pi * phase)).sum(-3)
+
+
+@pytest.mark.parametrize("precision, tol", [("float64", 1e-12), ("float32", 1e-5)])
+@pytest.mark.parametrize("shape", [(), (3,), (2, 3)], ids=["scalar", "z", "batch-z"])
+@pytest.mark.parametrize("device", ["cpu", gpu])
+def test_plane_wave_expansion_matches_direct_summation(precision, tol, shape, device):
+    if device == "mps" and precision == "float64":
+        pytest.skip("Metal has no double precision")
+    xp = get_array_module(device)
+    rng = np.random.default_rng(0)
+    n_beams, gpts = 40, (24, 20)
+    g = rng.uniform(-1, 1, (n_beams, 3))
+    x = np.linspace(0, 5.4, gpts[0], endpoint=False)
+    y = np.linspace(0, 3.1, gpts[1], endpoint=False)
+    z = rng.uniform(0, 10, shape[-1:])  # a scalar z has no thickness axis
+    amplitudes = rng.normal(size=shape + (n_beams,)) + 1j * rng.normal(
+        size=shape + (n_beams,)
+    )
+    amplitudes /= np.sqrt(n_beams)
+
+    dtype = np.dtype(precision)
+    cdtype = np.result_type(dtype, np.complex64)
+    amplitudes = amplitudes.astype(cdtype)
+    with abtem.config.set({"precision": precision}):
+        # the arrays are on the device, as they are in a calculation on it
+        result = plane_wave_expansion(
+            xp.asarray(amplitudes),
+            xp.asarray(g.astype(dtype)),
+            xp.asarray(x.astype(dtype)),
+            xp.asarray(y.astype(dtype)),
+            xp.asarray(z.astype(dtype)),
+        )
+    assert get_array_module(result) is xp
+    assert result.dtype == cdtype
+    result = asnumpy(result)
+
+    # the reference sees the inputs rounded to the working precision
+    cast = lambda a: a.astype(dtype).astype(np.float64)
+    reference = _direct_plane_wave_sum(
+        amplitudes.astype(complex), cast(g), cast(x), cast(y), cast(z)
+    )
+    assert result.shape == shape + gpts
+    np.testing.assert_allclose(result, reference, atol=tol * np.abs(reference).max())
+
+
+def test_plane_wave_expansion_does_not_form_the_plane_wave_basis():
+    import tracemalloc
+
+    rng = np.random.default_rng(1)
+    n_beams, n_z, gpts = 200, 4, (128, 128)
+    g = rng.uniform(-3, 3, (n_beams, 3))
+    x = np.linspace(0, 5, gpts[0], endpoint=False)
+    y = np.linspace(0, 5, gpts[1], endpoint=False)
+    z = np.linspace(10, 40, n_z)
+    amplitudes = rng.normal(size=(n_z, n_beams)) + 0j
+
+    tracemalloc.start()
+    plane_wave_expansion(amplitudes, g, x, y, z)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+
+    basis_bytes = n_z * n_beams * gpts[0] * gpts[1] * 16
+    assert peak < basis_bytes / 10
+
+
+@pytest.mark.parametrize("lazy", [True, False], ids=["lazy", "eager"])
+@pytest.mark.parametrize("thicknesses", [50.0, [20.0, 50.0, 80.0]])
+@pytest.mark.parametrize("device", ["cpu", gpu])
+def test_exit_waves_match_direct_summation(device, thicknesses, lazy):
+    bloch_waves = _silicon_bloch_waves(device)
+    gpts = (32, 28)
+    with abtem.config.set({"precision": "float64" if device == "cpu" else "float32"}):
+        waves = bloch_waves.calculate_exit_waves(thicknesses, gpts=gpts, lazy=lazy)
+        result = asnumpy(waves.compute().array if lazy else waves.array)
+        z = np.array(thicknesses)
+        amplitudes = asnumpy(
+            bloch_waves._calculate_array(z.astype(abtem.core.utils.get_dtype()), lazy=False)
+        )
+
+    extent = waves.extent
+    x = np.linspace(0, extent[0], gpts[0], endpoint=False)
+    y = np.linspace(0, extent[1], gpts[1], endpoint=False)
+    reference = _direct_plane_wave_sum(
+        amplitudes.astype(complex), np.asarray(bloch_waves.g_vec), x, y, z
+    )
+
+    assert result.shape == z.shape + gpts
+    tol = 1e-12 if device == "cpu" else 1e-5
+    np.testing.assert_allclose(result, reference, atol=tol * np.abs(reference).max())
+
+
+def _baddeleyite():
+    # monoclinic ZrO2 (P2_1/c): centrosymmetric, with a non-orthogonal cell
+    return crystal(
+        ["Zr", "O", "O"],
+        basis=[
+            (0.2754, 0.0395, 0.2083),
+            (0.0700, 0.3317, 0.3447),
+            (0.4496, 0.7569, 0.4792),
+        ],
+        spacegroup=14,
+        cellpar=[5.1505, 5.2116, 5.3173, 90, 99.23, 90],
+    )
+
+
+def test_coupling_matrix_matches_lookup_of_miller_index_differences():
+    structure_factor = StructureFactor(_baddeleyite(), g_max=3.0).build(lazy=False)
+    hkl = BlochWaves(structure_factor, energy=200e3, sg_max=0.1).hkl
+    values = dict(zip(map(tuple, structure_factor.hkl), structure_factor.array))
+    expected = np.array([[values[tuple(gj - gi)] for gj in hkl] for gi in hkl])
+
+    # a small block size gathers the matrix in several blocks
+    A = structure_factor_coupling_matrix(
+        structure_factor.array,
+        structure_factor.hkl,
+        hkl,
+        structure_factor.gpts,
+        max_block_size=10 * len(hkl),
+    )
+
+    assert len(hkl) > 50
+    assert A.flags.f_contiguous
+    np.testing.assert_array_equal(A, expected)
+
+
+def test_couplings_beyond_the_structure_factor_g_max_are_zero():
+    # With g_max above half the structure factor's, beams couple through reflection
+    # differences beyond its g_max and off its grid; they used to raise a ValueError
+    # in ravel_multi_index although the warning says they are left out.
+    atoms = bulk("Si", cubic=True)
+    small = StructureFactor(atoms, g_max=3.0, cutoff="hard").build(lazy=False)
+    large = StructureFactor(atoms, g_max=6.0, cutoff="hard").build(lazy=False)
+    with pytest.warns(UserWarning, match="not included"):
+        bloch_waves = BlochWaves(small, energy=200e3, sg_max=0.2, g_max=2.5)
+    hkl = bloch_waves.hkl
+
+    A = structure_factor_coupling_matrix(small.array, small.hkl, hkl, small.gpts)
+    full = structure_factor_coupling_matrix(large.array, large.hkl, hkl, large.gpts)
+
+    differences = calculate_g_vec(hkl[None] - hkl[:, None], atoms.cell)
+    beyond = np.linalg.norm(differences, axis=-1) > 3.0
+    assert beyond.any()
+    np.testing.assert_array_equal(A[beyond], 0.0)
+    np.testing.assert_allclose(A[~beyond], full[~beyond], rtol=1e-5)
+    bloch_waves.calculate_diffraction_patterns(50.0, lazy=False)
+
+
+@pytest.mark.parametrize("shift", [(0.0, 0.0, 0.0), (0.37, 0.11, 0.52)])
+def test_find_inversion_center(shift):
+    atoms = _baddeleyite()
+    atoms.set_scaled_positions(atoms.get_scaled_positions() + shift)
+
+    center = find_inversion_center(atoms)
+
+    positions = atoms.get_scaled_positions()
+    assert center is not None
+    assert wrapped_is_close(2 * center - positions, positions).all(-1).any(0).all()
+
+
+def test_find_inversion_center_needs_matching_atoms():
+    assert find_inversion_center(bulk("GaN", "wurtzite", a=3.19, c=5.19)) is None
+
+    # diamond's centers are at bond midpoints, between two atoms of the same kind
+    silicon = bulk("Si", cubic=True)
+    assert np.allclose(find_inversion_center(silicon) % 0.5, 0.125)
+    sigmas = np.full(len(silicon), 0.1)
+    sigmas[0] = 0.2
+    assert find_inversion_center(silicon, thermal_sigma=sigmas) is None
+    occupancies = np.ones(len(silicon))
+    occupancies[0] = 0.5
+    assert find_inversion_center(silicon, occupancy=occupancies) is None
+    # a second atom on one site doubles its occupancy, which its partner lacks
+    assert find_inversion_center(silicon + silicon[:1]) is None
+
+
+def test_structure_factor_carries_its_inversion_center():
+    atoms = _baddeleyite()
+    structure_factor = StructureFactor(atoms, g_max=2.0)
+    built = structure_factor.build(lazy=False)
+
+    np.testing.assert_allclose(
+        structure_factor.inversion_center, find_inversion_center(atoms)
+    )
+    np.testing.assert_array_equal(
+        built.inversion_center, structure_factor.inversion_center
+    )
+    assert built.centering == structure_factor.centering
+    without = StructureFactor(atoms, g_max=2.0, inversion_center=None)
+    assert without.inversion_center is None
+    with pytest.raises(ValueError, match="inversion_center"):
+        StructureFactor(atoms, g_max=2.0, inversion_center="yes")
+
+
+def test_centrosymmetric_structure_matrix_is_real():
+    atoms = _baddeleyite()
+    atoms.set_scaled_positions(atoms.get_scaled_positions() + (0.37, 0.11, 0.52))
+    structure_factor = StructureFactor(atoms, g_max=3.0).build(lazy=False)
+    bloch_waves = BlochWaves(structure_factor, energy=200e3, sg_max=0.1)
+    center = structure_factor.inversion_center
+    kwargs = dict(
+        structure_factor=structure_factor.array,
+        hkl=structure_factor.hkl,
+        hkl_selected=bloch_waves.hkl,
+        cell=bloch_waves.cell,
+        energy=bloch_waves.energy,
+        gpts=structure_factor.gpts,
+    )
+
+    real = calculate_structure_matrix(**kwargs, inversion_center=center)
+    A = calculate_structure_matrix(**kwargs)
+
+    assert real.dtype == A.real.dtype
+    d = np.exp(2j * np.pi * bloch_waves.hkl @ center)
+    np.testing.assert_allclose(
+        real, d[:, None] * A * d.conj()[None], atol=1e-5 * np.abs(A).max()
+    )
+
+
+@pytest.mark.parametrize("use_wave_eq", ["exact", True, False])
+@pytest.mark.parametrize("device", ["cpu", gpu])
+def test_centrosymmetric_solve_matches_complex_solve(device, use_wave_eq):
+    atoms = _baddeleyite()
+    atoms.set_scaled_positions(atoms.get_scaled_positions() + (0.37, 0.11, 0.52))
+    thicknesses = [50.0, 300.0]
+
+    # Metal is single precision only
+    precision, tol = ("float32", 1e-4) if device == "mps" else ("float64", 1e-10)
+    results = {}
+    with abtem.config.set({"precision": precision}):
+        for inversion_center in ("auto", None):
+            structure_factor = StructureFactor(
+                atoms, g_max=3.0, inversion_center=inversion_center, device=device
+            )
+            bloch_waves = BlochWaves(
+                structure_factor,
+                energy=200e3,
+                sg_max=0.1,
+                use_wave_eq=use_wave_eq,
+                device=device,
+            )
+            patterns = bloch_waves.calculate_diffraction_patterns(
+                thicknesses, return_complex=True, lazy=False
+            )
+            results[inversion_center] = asnumpy(patterns.array)
+
+    assert structure_factor.inversion_center is None
+    reference = results[None]
+    np.testing.assert_allclose(
+        results["auto"], reference, atol=tol * np.abs(reference).max()
+    )
+
+
+@pytest.mark.parametrize(
+    "dtype", [np.float32, np.float64, np.complex64, np.complex128]
+)
+@pytest.mark.parametrize("device", ["cpu", gpu])
+def test_eigh_factorizes_a_fortran_matrix_in_place(device, dtype):
+    if device == "mps":
+        pytest.skip("torch has no in-place eigh")
+    xp = get_array_module(device)
+    rng = np.random.default_rng(0)
+    matrix = rng.normal(size=(40, 40))
+    if np.issubdtype(dtype, np.complexfloating):
+        matrix = matrix + 1j * rng.normal(size=(40, 40))
+    matrix = (matrix + matrix.conj().T).astype(dtype)
+    a = xp.asarray(np.asfortranarray(matrix))
+
+    w, v = _eigh(a, overwrite_a=True)
+
+    # on the CPU single precision is copied, to keep numpy's double-precision solve;
+    # checked before asnumpy, which with CuPy installed copies a host array to C order
+    single = dtype in (np.float32, np.complex64)
+    in_place = device != "cpu" or not single
+    # ZHEEVR, used for complex matrices where ZHEEVD's workspace query fails (see
+    # _COMPLEX_EIGH_NEEDS_EVR), writes the eigenvectors to an array of their own
+    if device == "cpu" and _COMPLEX_EIGH_NEEDS_EVR and np.iscomplexobj(matrix):
+        in_place = False
+    if device == "cpu":
+        assert np.shares_memory(v, a) == in_place
+    elif xp.cuda.runtime.is_hip:  # ROCm has no in-place syevd, see _eigh
+        assert v.data.ptr != a.data.ptr
+    else:
+        assert v.data.ptr == a.data.ptr
+    w, v = asnumpy(w), asnumpy(v)
+    tol = 40 * (1e-4 if single else 1e-12)
+    np.testing.assert_allclose(w, np.linalg.eigvalsh(matrix.astype(complex)), atol=tol)
+    np.testing.assert_allclose(matrix @ v, v * w, atol=tol)
+
+
+def test_rocm_eigh_warns_once_from_a_thousand_beams(monkeypatch):
+    monkeypatch.setattr("abtem.bloch.dynamical._rocm_eigh_warned", False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _warn_if_rocm_eigh_is_slow(999)
+    with pytest.warns(UserWarning, match="1000 beams on a ROCm GPU is slower"):
+        _warn_if_rocm_eigh_is_slow(1000)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _warn_if_rocm_eigh_is_slow(3000)
+
+
+@pytest.mark.parametrize("blas", [True, False])
+@pytest.mark.parametrize("complex_", [True, False])
+@pytest.mark.parametrize("bandwidth", [None, 5, 24])
+def test_band_solver_on_the_cpu_matches_the_eigendecomposition(
+    bandwidth, complex_, blas, monkeypatch
+):
+    """The band solver of a double-precision matrix on the host: the Hermitian BLAS3
+    reduction (reading the lower triangle only, through SciPy's BLAS) or the general
+    products, and the compiled recurrence."""
+    from abtem.bloch import band_chebyshev
+
+    if not blas:
+        monkeypatch.setattr(band_chebyshev, "_host_blas", lambda dtype_char: None)
+    n, direct = 120, 5
+    rng = np.random.default_rng(3)
+    coupling = rng.normal(size=(n, n)) + (
+        1j * rng.normal(size=(n, n)) if complex_ else 0.0
+    )
+    A = np.asfortranarray(
+        0.1 * (coupling + coupling.conj().T) / np.sqrt(n)
+        + np.diag(rng.uniform(-9.0, 9.0, size=n))
+    )
+    scales = np.array([0.5, 6.0, 30.0])
+    w, v = np.linalg.eigh(A)
+    reference = v @ (np.exp(1j * scales[None] * w[:, None]) * v[direct].conj()[:, None])
+
+    original = A.copy()
+    amplitudes = band_chebyshev.propagate_incident_beam(
+        A, scales, direct=direct, bandwidth=bandwidth
+    )
+
+    np.testing.assert_array_equal(A, original)
+    assert amplitudes.dtype == np.complex128
+    np.testing.assert_allclose(amplitudes, reference, rtol=0, atol=1e-11)
+
+
+def _hermitian(n, dtype, seed=0):
+    rng = np.random.default_rng(seed)
+    matrix = rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n))
+    return (matrix + matrix.conj().T).astype(dtype)
+
+
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+@pytest.mark.parametrize("overwrite_a", [False, True])
+def test_eigh_by_evr_agrees_with_the_default_solver(monkeypatch, dtype, overwrite_a):
+    """The complex solver that stands in for ZHEEVD on macOS (see
+    `_COMPLEX_EIGH_NEEDS_EVR`) gives the decomposition of NumPy's, in the precision
+    of the matrix, and leaves the matrix alone unless it may be overwritten."""
+    matrix = _hermitian(60, dtype)
+    reference_w, _ = np.linalg.eigh(matrix)
+
+    monkeypatch.setattr(dynamical, "_COMPLEX_EIGH_NEEDS_EVR", True)
+    a = np.asfortranarray(matrix.copy())
+    w, v = _eigh(a, overwrite_a=overwrite_a)
+
+    assert w.dtype == matrix.real.dtype and v.dtype == dtype
+    tol = 60 * (1e-4 if dtype == np.complex64 else 1e-12)
+    np.testing.assert_allclose(w, reference_w, atol=tol)
+    np.testing.assert_allclose(matrix @ v, v * w, atol=tol)
+    np.testing.assert_allclose(v.conj().T @ v, np.eye(60), atol=tol)
+    if not overwrite_a or dtype == np.complex64:
+        np.testing.assert_array_equal(a, matrix)
+
+
+def test_bloch_diffraction_patterns_do_not_depend_on_the_eigh_solver(monkeypatch):
+    """Eigenvectors differ in phase and, for the degenerate eigenvalues of a zone
+    axis, within their subspace between solvers; the patterns do not."""
+    thicknesses = [50.0, 400.0, 1500.0]
+    results = []
+    for evr in (False, True):
+        monkeypatch.setattr(dynamical, "_COMPLEX_EIGH_NEEDS_EVR", evr)
+        with abtem.config.set({"precision": "float64"}):
+            patterns = _silicon_bloch_waves("cpu").calculate_diffraction_patterns(
+                thicknesses, lazy=False
+            )
+        results.append(asnumpy(patterns.array))
+    np.testing.assert_allclose(
+        results[1], results[0], atol=1e-10 * np.abs(results[0]).max()
+    )
+
+
+@pytest.mark.slow
+def test_eigh_of_a_complex_matrix_of_an_even_size_above_3000():
+    """Accelerate's ZHEEVD refused these (see `_COMPLEX_EIGH_NEEDS_EVR`): the
+    workspace it asks for, 1 + 5n + 2n^2, is odd for an even n and rounded down in
+    single precision above 2**24."""
+    n = 3000
+    matrix = np.asfortranarray(_hermitian(n, np.complex128))
+    w, v = _eigh(matrix, overwrite_a=False)
+    probe = np.random.default_rng(1).normal(size=n)
+    np.testing.assert_allclose(
+        matrix @ (v @ probe), v @ (w * probe), atol=1e-9 * np.abs(w).max()
+    )
+
+
+def test_dynamical_scattering_keeps_the_structure_matrix_by_default():
+    with abtem.config.set({"precision": "float64"}):
+        bloch_waves = _silicon_bloch_waves("cpu")
+        A = bloch_waves.calculate_structure_matrix(lazy=False)
+        copy = A.copy()
+        kwargs = dict(
+            hkl=bloch_waves.hkl,
+            cell=bloch_waves.cell,
+            energy=bloch_waves.energy,
+            thicknesses=[50.0, 100.0],
+        )
+
+        kept = calculate_dynamical_scattering(A, **kwargs)
+        np.testing.assert_array_equal(A, copy)
+        overwritten = calculate_dynamical_scattering(
+            A, **kwargs, overwrite_structure_matrix=True
+        )
+
+    np.testing.assert_allclose(overwritten, kept, atol=1e-12)
+
+
+@pytest.mark.parametrize("lazy", [True, False])
+@pytest.mark.parametrize(
+    "method, kwargs",
+    [
+        ("calculate_diffraction_patterns", {}),
+        ("calculate_exit_waves", {"gpts": (16, 16)}),
+    ],
+)
+def test_rotation_series_builds_the_structure_factors_once(
+    monkeypatch, method, kwargs, lazy
+):
+    builds = []
+    build = StructureFactor.build
+
+    def counting_build(self, lazy=True):
+        builds.append(lazy)
+        return build(self, lazy=lazy)
+
+    monkeypatch.setattr(StructureFactor, "build", counting_build)
+    ensemble = _silicon_bloch_waves("cpu").rotate(
+        "x", abtem.distributions.uniform(0.0, 0.02, 3)
+    )
+
+    result = getattr(ensemble, method)([50.0], lazy=lazy, **kwargs)
+    if lazy:
+        result.compute(scheduler="synchronous")
+
+    assert builds == [False]
+
+
+def _hermitian(n, dtype, seed=0, spread=20.0):
+    # a Bloch-like matrix: a spread diagonal and weaker couplings
+    rng = np.random.default_rng(seed)
+    a = rng.normal(size=(n, n))
+    if np.issubdtype(dtype, np.complexfloating):
+        a = a + 1j * rng.normal(size=(n, n))
+    a = (a + a.conj().T) / 4 + np.diag(rng.uniform(-spread, spread, n))
+    return a.astype(dtype)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+@pytest.mark.parametrize(
+    "n, bandwidth, direct",
+    [(1, 8, 0), (5, 8, 3), (60, 8, 0), (60, 8, 17), (97, 16, 96)],
+)
+def test_band_propagation_matches_the_matrix_exponential(n, bandwidth, direct, dtype):
+    A = _hermitian(n, dtype)
+    scales = np.array([0.0, 0.1, 0.7])
+
+    result = propagate_incident_beam(A, scales, direct=direct, bandwidth=bandwidth)
+
+    expected = np.stack(
+        [scipy.linalg.expm(1j * s * A.astype(complex))[:, direct] for s in scales], 1
+    )
+    np.testing.assert_allclose(result, expected, atol=1e-11)
+
+
+def test_band_propagation_with_identity_reflectors():
+    # decoupled blocks leave panels that are already zero below the band: the QR
+    # gives tau = 0, reflectors that are the identity
+    blocks = (_hermitian(20, np.float64), _hermitian(20, np.float64, seed=1))
+    A = scipy.linalg.block_diag(*blocks)
+    scales = np.array([0.3, 1.0])
+
+    result = propagate_incident_beam(A, scales, direct=25, bandwidth=8)
+
+    expected = np.stack([scipy.linalg.expm(1j * s * A)[:, 25] for s in scales], 1)
+    np.testing.assert_allclose(result, expected, atol=1e-11)
+
+
+def test_band_propagation_keeps_the_matrix_unless_overwritten():
+    A = _hermitian(40, np.float64)
+    copy = A.copy()
+    kept = propagate_incident_beam(A, [0.5], bandwidth=8)
+    np.testing.assert_array_equal(A, copy)
+    overwritten = propagate_incident_beam(
+        np.asfortranarray(A), [0.5], bandwidth=8, overwrite_a=True
+    )
+    np.testing.assert_allclose(overwritten, kept, atol=1e-13)
+
+
+def test_gershgorin_bounds_contain_the_spectrum():
+    A = _hermitian(70, np.complex128)
+    low, high = gershgorin_bounds(A, block=16)
+    eigenvalues = np.linalg.eigvalsh(A)
+    assert low <= eigenvalues[0] and eigenvalues[-1] <= high
+
+
+def test_band_solver_is_chosen_for_large_problems_on_a_gpu_only():
+    # the eigendecomposition grows as N**3, the expansion as the thickness
+    assert band_is_faster(20000, 8000)
+    assert not band_is_faster(2000, 8000)
+    assert not band_is_faster(14000, 10**6)
+
+
+@pytest.mark.parametrize("use_wave_eq", ["exact", True, False])
+@pytest.mark.parametrize("centrosymmetric", [True, False], ids=["real", "complex"])
+@pytest.mark.parametrize("device", ["cpu", gpu])
+def test_band_solver_matches_eigh(device, centrosymmetric, use_wave_eq):
+    # Metal is single precision only, and has no eigh
+    if device == "mps":
+        pytest.skip("Metal has no eigh to compare with")
+    atoms = _baddeleyite()
+    atoms.set_scaled_positions(atoms.get_scaled_positions() + (0.37, 0.11, 0.52))
+    thicknesses = [50.0, 500.0]
+
+    results = {}
+    with abtem.config.set({"precision": "float64"}):
+        structure_factor = StructureFactor(
+            atoms,
+            g_max=3.0,
+            inversion_center="auto" if centrosymmetric else None,
+            device=device,
+        )
+        bloch_waves = BlochWaves(
+            structure_factor,
+            energy=200e3,
+            sg_max=0.2,
+            use_wave_eq=use_wave_eq,
+            device=device,
+        )
+        for solver in ("eigh", "band"):
+            with abtem.config.set({"bloch.solver": solver}):
+                patterns = bloch_waves.calculate_diffraction_patterns(
+                    thicknesses, return_complex=True, lazy=False
+                )
+            results[solver] = asnumpy(patterns.array)
+
+    assert len(bloch_waves) > 128  # several panels
+    reference = results["eigh"]
+    np.testing.assert_allclose(
+        results["band"], reference, atol=1e-10 * np.abs(reference).max()
+    )
+
+
+def test_band_solver_in_single_precision_is_as_accurate_as_eigh():
+    atoms = _baddeleyite()
+    kwargs = dict(energy=200e3, sg_max=0.5, use_wave_eq=True)
+    thicknesses = [100.0, 1000.0]
+
+    def amplitudes(precision, solver):
+        with abtem.config.set({"precision": precision, "bloch.solver": solver}):
+            bloch_waves = BlochWaves(StructureFactor(atoms, g_max=3.0), **kwargs)
+            return bloch_waves.calculate_diffraction_patterns(
+                thicknesses, return_complex=True, lazy=False
+            ).array
+
+    reference = amplitudes("float64", "eigh")
+    single = amplitudes("float32", "band")
+    # numpy solves a single-precision eigh in double precision, so the error of the
+    # GPU's single-precision eigh (~3e-5 at these sizes) is the yardstick
+    assert np.abs(single - reference).max() < 3e-5 * np.abs(reference).max()
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64])
+@pytest.mark.parametrize("threads", [1, 4])
+def test_band_solver_of_a_single_precision_host_matrix_is_solved_in_double(
+    dtype, threads
+):
+    # reduced in single precision, the band form of a 960-beam matrix was off by
+    # 1e-5 to 3e-5 of the largest amplitude, by an amount that depended on how the
+    # BLAS split its products between threads; the rounding of the matrix itself
+    # (the floor, taken out here by solving the rounded matrix exactly) is 1e-6
+    from threadpoolctl import threadpool_limits
+
+    rng = np.random.default_rng(3)
+    n = 400
+    couplings = rng.normal(size=(n, n)) * 0.002
+    if dtype == np.complex64:
+        couplings = couplings + 1j * rng.normal(size=(n, n)) * 0.002
+    diagonal = np.diag(np.sort(rng.uniform(-2.0, 2.0, n)))
+    A = (diagonal + (couplings + couplings.conj().T) / 2).astype(dtype)
+    scales = np.array([8.0, 80.0])
+
+    values, vectors = np.linalg.eigh(A.astype(np.complex128))
+    phases = np.exp(1j * np.outer(values, scales))
+    exact = vectors @ (phases * vectors[0].conj()[:, None])
+
+    with threadpool_limits(threads):
+        result = propagate_incident_beam(A, scales)
+
+    assert result.dtype == np.complex64
+    # beyond the rounding of the result to single precision: the solve was in double
+    assert np.abs(result - exact).max() < 2e-7 * np.abs(exact).max()
+
+
+def test_band_solver_through_lazy_rotation_series():
+    ensemble = _silicon_bloch_waves("cpu", g_max=6.0, sg_max=0.3).rotate(
+        "x", np.array([0.0, 0.02])
+    )
+    with abtem.config.set({"precision": "float64", "bloch.solver": "eigh"}):
+        expected = ensemble.calculate_diffraction_patterns([50.0]).compute().array
+    with abtem.config.set({"precision": "float64", "bloch.solver": "band"}):
+        result = ensemble.calculate_diffraction_patterns([50.0]).compute().array
+    np.testing.assert_allclose(result, expected, atol=1e-10 * expected.max())
+
+
+def test_invalid_bloch_solver_is_rejected():
+    bloch_waves = _silicon_bloch_waves("cpu")
+    with abtem.config.set({"bloch.solver": "lanczos"}):
+        with pytest.raises(ValueError, match="solver must be one of"):
+            bloch_waves.calculate_diffraction_patterns(50.0, lazy=False)
+
+
+@requires_gpu
+def test_fused_band_propagation_matches_plain():
+    import cupy as cp
+
+    for dtype in (np.float32, np.complex64, np.float64, np.complex128):
+        A = cp.asarray(_hermitian(300, dtype))
+        scales = np.array([0.2, 0.9])
+        fused = propagate_incident_beam(A, scales, direct=7, bandwidth=32, fused=True)
+        plain = propagate_incident_beam(A, scales, direct=7, bandwidth=32, fused=False)
+        tolerance = 1e-4 if dtype in (np.float32, np.complex64) else 1e-11
+        np.testing.assert_allclose(asnumpy(fused), asnumpy(plain), atol=tolerance)
+
+
+@requires_gpu
+def test_auto_solver_chooses_eigh_for_small_problems_on_a_gpu():
+    import cupy as cp
+
+    from abtem.bloch.dynamical import _select_solver
+
+    A = cp.asarray(_hermitian(100, np.float32))
+    assert _select_solver("auto", A, np.array([50.0]))[0] == "eigh"
+    assert _select_solver("auto", np.asarray(A.get()), np.array([50.0]))[0] == "eigh"
+
+
+def test_structure_factor_scattering_factors_follow_the_occupancy():
+    # calculate_scattering_factors left the occupancy out, whatever it was set to
+    atoms = bulk("Si", cubic=True)
+
+    def factors(occupancy):
+        return StructureFactor(
+            atoms,
+            g_max=2.0,
+            parametrization="lobato",
+            thermal_sigma=0.0,
+            occupancy=occupancy,
+        ).calculate_scattering_factors()
+
+    np.testing.assert_allclose(factors(0.5), 0.5 * factors(1.0))
+
+
+def test_beam_selection_for_one_orientation_matches_the_plain_selection():
+    # An orientation selects with the same `<= sg_max` as no orientation: with an
+    # sg_max equal to a beam's excitation error the two disagreed, and the eager
+    # ensemble then wrote more beams than the mask it had made.
+    from ase.cell import Cell
+
+    from abtem.bloch.utils import (
+        excitation_errors,
+        filter_reciprocal_space_vectors,
+        reciprocal_cell,
+    )
+
+    cell = Cell(np.diag([5.43, 5.43, 5.43]))
+    hkl = np.array(
+        [[h, k, l] for h in range(-3, 4) for k in range(-3, 4) for l in range(-3, 4)]
+    )
+    errors = np.abs(
+        excitation_errors(hkl @ reciprocal_cell(cell), 200e3, use_wave_eq=False)
+    )
+    sg_max = np.sort(errors)[40]  # the excitation error of a beam, exactly
+    assert (errors == sg_max).any()
+
+    plain = filter_reciprocal_space_vectors(hkl, cell, 200e3, sg_max, 100.0)
+    oriented = filter_reciprocal_space_vectors(
+        hkl, cell, 200e3, sg_max, 100.0, orientation_matrices=np.eye(3)
+    )
+
+    np.testing.assert_array_equal(oriented, plain)
+    assert plain[errors == sg_max].all()
+
+
+def test_rotating_a_rotation_continues_it():
+    # rotate() rebuilt the Bloch waves from the structure factor, so the rotation
+    # of an already rotated object replaced the first rotation
+    bloch_waves = _silicon_bloch_waves("cpu")
+    assert np.allclose(bloch_waves.orientation_matrix, np.eye(3))
+
+    once = bloch_waves.rotate("x", 0.02, "y", 0.015)
+    chained = bloch_waves.rotate("x", 0.02).rotate("y", 0.015)
+    only_the_last = bloch_waves.rotate("y", 0.015)
+
+    np.testing.assert_allclose(chained.orientation_matrix, once.orientation_matrix)
+    assert not np.allclose(chained.orientation_matrix, only_the_last.orientation_matrix)
+    np.testing.assert_allclose(
+        chained.calculate_diffraction_patterns([50.0], lazy=False).array,
+        once.calculate_diffraction_patterns([50.0], lazy=False).array,
+    )
+
+
+def test_rotations_are_about_fixed_axes_in_the_order_given():
+    # the rotations of one call or of a chain compose as R_n ... R_1
+    from scipy.spatial.transform import Rotation
+
+    bloch_waves = _silicon_bloch_waves("cpu")
+    first = Rotation.from_euler("x", 0.3).as_matrix()
+    second = Rotation.from_euler("y", 0.2).as_matrix()
+
+    rotated = bloch_waves.rotate("x", 0.3).rotate("y", 0.2)
+
+    np.testing.assert_allclose(rotated.orientation_matrix, second @ first)
+
+
+def test_rotating_a_rotation_with_a_distribution_continues_it():
+    bloch_waves = _silicon_bloch_waves("cpu")
+    y_angles = np.array([0.0, 0.3, 0.5])
+    ensemble = bloch_waves.rotate("x", 0.4, degrees=True).rotate(
+        "y", abtem.distributions.from_values(y_angles), degrees=True
+    )
+
+    patterns = ensemble.calculate_diffraction_patterns([50.0]).compute()
+
+    for i, y in enumerate(y_angles):
+        single = bloch_waves.rotate("x", 0.4, "y", y, degrees=True)
+        _assert_matches_single_orientation(
+            patterns[i], single.calculate_diffraction_patterns([50.0])
+        )
+
+
+def test_orientation_matrix_must_be_three_by_three():
+    structure_factor = _silicon_bloch_waves("cpu").structure_factor
+    with pytest.raises(ValueError, match="shape"):
+        BlochWaves(
+            structure_factor=structure_factor,
+            energy=200e3,
+            sg_max=0.1,
+            orientation_matrix=np.eye(2),
+        )
+
+
+def _exit_wave_calculators(device="cpu"):
+    bloch_waves = _silicon_bloch_waves(device)
+    ensemble = bloch_waves.rotate(
+        "x", abtem.distributions.from_values(np.array([0.0, 0.2])), degrees=True
+    )
+    return {"BlochWaves": bloch_waves, "BlochwaveEnsemble": ensemble}
+
+
+@devices
+@pytest.mark.parametrize("calculator", ["BlochWaves", "BlochwaveEnsemble"])
+@pytest.mark.parametrize("lazy", [False, True], ids=["eager", "lazy"])
+def test_exit_waves_are_normalized_as_the_builders_of_waves_are(
+    calculator, lazy, device
+):
+    # the argument only wrote a label to the metadata, and the exit waves did not
+    # change: normalize=False is the incident wave of PlaneWave() (one in every pixel),
+    # normalize=True that of PlaneWave(normalize=True)
+    source = _exit_wave_calculators(device)[calculator]
+    gpts = (16, 20)
+
+    def exit_waves(normalize, thickness=(50.0, 200.0)):
+        waves = source.calculate_exit_waves(
+            thickness, gpts=gpts, extent=(5.43, 5.43), normalize=normalize, lazy=lazy
+        )
+        return waves.compute() if lazy else waves
+
+    plain, normalized = exit_waves(False), exit_waves(True)
+
+    assert plain.metadata["normalization"] == "values"
+    assert normalized.metadata["normalization"] == "reciprocal_space"
+    np.testing.assert_allclose(
+        asnumpy(normalized.array), asnumpy(plain.array) / np.prod(gpts)
+    )
+    # a thin crystal leaves the incident wave: one in every pixel, or one over N
+    np.testing.assert_allclose(
+        np.abs(asnumpy(exit_waves(False, thickness=0.001).array)), 1.0, atol=1e-3
+    )
+    np.testing.assert_allclose(
+        np.abs(asnumpy(exit_waves(True, thickness=0.001).array)),
+        1.0 / np.prod(gpts),
+        atol=1e-3 / np.prod(gpts),
+    )
+    # either way the diffraction patterns are those of the same wave
+    np.testing.assert_allclose(
+        asnumpy(plain.diffraction_patterns(max_angle=None).array),
+        asnumpy(normalized.diffraction_patterns(max_angle=None).array),
+        atol=1e-6,
+    )
+
+
+@pytest.mark.parametrize("calculator", ["BlochWaves", "BlochwaveEnsemble"])
+@pytest.mark.parametrize("label", ["values", "amplitude", "intensity"])
+@pytest.mark.parametrize("positional", [False, True], ids=["keyword", "positional"])
+def test_exit_waves_normalization_label_is_deprecated(calculator, label, positional):
+    # the label only wrote metadata and left the exit waves as they are: it warns,
+    # still works as a keyword and in the old fourth position, and changes nothing
+    source = _exit_wave_calculators()[calculator]
+    kwargs = dict(gpts=(16, 16), extent=(5.43, 5.43), lazy=False)
+    reference = source.calculate_exit_waves([50.0], **kwargs)
+
+    with pytest.warns(FutureWarning, match="normalization.*deprecated") as record:
+        if positional:
+            waves = source.calculate_exit_waves(
+                [50.0], (16, 16), (5.43, 5.43), label, lazy=False
+            )
+        else:
+            waves = source.calculate_exit_waves([50.0], normalization=label, **kwargs)
+
+    # the warning points at the call above, not into abtem
+    assert [w.filename for w in record] == [__file__]
+
+    np.testing.assert_array_equal(np.asarray(waves.array), np.asarray(reference.array))
+    assert waves.metadata["normalization"] == "values"
+
+
+def test_exit_waves_unknown_normalization_label_raises():
+    with pytest.warns(FutureWarning), pytest.raises(ValueError, match="not recognized"):
+        _silicon_bloch_waves("cpu").calculate_exit_waves(
+            [50.0], gpts=(16, 16), normalization="nonsense"
+        )
+
+
+def test_exit_waves_without_the_label_do_not_warn():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        _silicon_bloch_waves("cpu").calculate_exit_waves(
+            [50.0], gpts=(16, 16), normalize=True, lazy=False
+        )
+
+
+def test_ensemble_beams_contain_those_of_every_rotated_member_on_the_boundary():
+    # The ensemble took the excitation errors from the unrotated cell and each member
+    # from its rotated cell; they differ in the last bits, so with an sg_max equal to
+    # an excitation error of a member that member had a beam the ensemble did not,
+    # and writing the member's beams into the ensemble's raised a ValueError.
+    from ase.cell import Cell
+
+    from abtem.bloch.utils import excitation_errors, reciprocal_cell
+
+    structure_factor = StructureFactor(
+        bulk("Si", "diamond", a=5.43, cubic=True),
+        g_max=4.0,
+        parametrization="lobato",
+        thermal_sigma=0.0,
+    )
+    rotations = abtem.distributions.from_values(np.array([0.37, 0.1]))
+    cell = structure_factor.cell
+
+    def ensemble(sg_max):
+        return BlochWaves(
+            structure_factor=structure_factor, energy=200e3, sg_max=sg_max
+        ).rotate("x", rotations, degrees=True)
+
+    reference = ensemble(0.1)
+    errors = []
+    for R in reference.get_orientation_matrices().reshape(-1, 3, 3):
+        g = structure_factor.hkl @ reciprocal_cell(Cell(np.dot(cell, R.T)))
+        errors.append(np.abs(excitation_errors(g, 200e3, use_wave_eq=False)))
+    # excitation errors of beams of either member, in the range of the beams selected
+    boundary = np.unique(np.concatenate(errors))
+    boundary = boundary[(boundary > 0.02) & (boundary < 0.2)]
+    boundary = boundary[:: max(1, len(boundary) // 60)]
+    assert len(boundary) > 30
+
+    for sg_max in boundary:
+        ensemble_mask = ensemble(sg_max).get_ensemble_hkl_mask()
+        for R in reference.get_orientation_matrices().reshape(-1, 3, 3):
+            member = BlochWaves(
+                structure_factor=structure_factor,
+                energy=200e3,
+                sg_max=sg_max,
+                orientation_matrix=R,
+            )
+            assert not (member.hkl_mask & ~ensemble_mask).any(), sg_max
+
+    # and the ensemble then writes the beams of every member
+    for sg_max in boundary[:3]:
+        patterns = ensemble(sg_max).calculate_diffraction_patterns([50.0], lazy=False)
+        assert np.isfinite(patterns.array).all()

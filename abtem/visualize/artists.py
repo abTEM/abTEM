@@ -11,6 +11,7 @@ from matplotlib.axes import Axes
 from matplotlib.collections import Collection, mpath, transforms
 from matplotlib.colors import Colormap
 from matplotlib.patches import Rectangle
+from matplotlib.text import Annotation
 from matplotlib.ticker import ScalarFormatter
 from mpl_toolkits.axes_grid1.anchored_artists import AnchoredSizeBar
 
@@ -20,8 +21,6 @@ from abtem.core.colors import hsluv_cmap
 from abtem.core.units import get_conversion_factor
 
 if TYPE_CHECKING:
-    from matplotlib.text import Annotation
-
     from abtem.measurements import (
         DiffractionPatterns,
         Images,
@@ -158,7 +157,7 @@ class Artist(metaclass=ABCMeta):
     def set_power(self, power=1.0):
         pass
 
-    def set_logscale(self):
+    def set_logscale(self, logscale: bool = False):
         pass
 
     @abstractmethod
@@ -201,20 +200,35 @@ class LinesArtist(Artist1D):
     ):
         super().__init__(ax=ax, measurement=measurement)
 
+        is_complex = np.iscomplexobj(measurement.array)
         y = self._reshape_data(measurement.array)
 
-        x = measurement.axes_metadata[-1].coordinates(measurement.shape[-1])
+        # The x axis is converted as well as relabelled, as the extent of an image is.
+        self._x_conversion = get_conversion_factor(
+            units,
+            measurement.axes_metadata[-1].units,
+            energy=measurement.metadata.get("energy", None),
+        )
+        x = self._convert_x(
+            measurement.axes_metadata[-1].coordinates(measurement.shape[-1])
+        )
 
-        if label is None and measurement.ensemble_shape:
+        # One line per index of the axes before the last one, which is the x axis of
+        # the plot. These are the ensemble axes of a line profile, but also all axes
+        # but the last of a measurement without base axes (an ensemble that is plotted
+        # along its last axis). Matplotlib refuses a number of labels that differs
+        # from the number of lines.
+        if label is None and len(measurement.shape) > 1:
             labels = []
-            for n, axis in zip(measurement.shape, measurement.ensemble_axes_metadata):
+            for n, axis in zip(measurement.shape[:-1], measurement.axes_metadata[:-1]):
                 axis = axis.to_ordinal_axis(n)
                 labels.append([l.format_title(".3g") for l in axis])
 
             labels = list(itertools.product(*labels))
             label = [", ".join(l) for l in labels]
 
-        if np.iscomplexobj(y):
+        # y is real by now (_reshape_data puts the imaginary parts after the real parts)
+        if is_complex:
             if label is not None:
                 label = [l + "(real)" for l in label] + [l + "(imag)" for l in label]
             else:
@@ -236,6 +250,13 @@ class LinesArtist(Artist1D):
         formatter = ScalarFormatter(useMathText=True)
         formatter.set_powerlimits((-2, 2))
         ax.yaxis.set_major_formatter(formatter)
+
+    def _convert_x(self, x):
+        # Coordinates of an axis that is not numeric are not units to convert.
+        if self._x_conversion == 1.0:
+            return x
+
+        return np.asarray(x, dtype=float) * self._x_conversion
 
     def remove(self):
         for line in self._lines:
@@ -280,7 +301,7 @@ class LinesArtist(Artist1D):
 
     def set_data(self, data):
         y = self._reshape_data(data.array)
-        x = data.base_axes_metadata[-1].coordinates(data.shape[-1])
+        x = self._convert_x(data.base_axes_metadata[-1].coordinates(data.shape[-1]))
 
         if len(y.shape) == 1:
             y = y[..., None]
@@ -289,10 +310,10 @@ class LinesArtist(Artist1D):
             line.set_data(x, y[..., i])
 
     def get_logscale(self):
-        return self._ax.set_yscale("log")
+        return self._ax.get_yscale() == "log"
 
-    def set_logscale(self):
-        self._ax.set_yscale("log")
+    def set_logscale(self, logscale: bool = False):
+        self._ax.set_yscale("log" if logscale else "linear")
 
     def get_power(self):
         return 1.0
@@ -348,7 +369,7 @@ class Artist2D(Artist):
     def set_cbars(self, cmap):
         pass
 
-    def set_logscale(self):
+    def set_logscale(self, logscale: bool = False):
         pass
 
     @staticmethod
@@ -359,9 +380,22 @@ class Artist2D(Artist):
         if vmax is None and array is not None:
             vmax = array.max()
 
+        # a LogNorm takes no limit of 0 or below: as in `_get_norm`, leave it to the
+        # norm's autoscaling, which skips non-positive values; with no positive upper
+        # limit there is nothing to autoscale to
+        if (
+            isinstance(norm, colors.LogNorm)
+            and vmin is not None
+            and vmin <= 0
+            and (vmax is None or vmax > 0)
+        ):
+            vmin = None
+
+        # one change signal for both limits, also when only one of them changes
         with norm.callbacks.blocked():
             norm.vmin = vmin
-        norm.vmax = vmax
+            norm.vmax = vmax
+        norm._changed()
 
     @staticmethod
     def _update_norm(old_norm, power, artist, logscale=False):
@@ -440,7 +474,7 @@ def get_extent(measurement, units=None):
         units, measurement.base_axes_metadata[0].units, energy=energy
     )
     conversion_y = get_conversion_factor(
-        units, measurement.base_axes_metadata[0].units, energy=energy
+        units, measurement.base_axes_metadata[1].units, energy=energy
     )
 
     left = (
@@ -721,6 +755,7 @@ class CircleAnnotations:
         self._circle_collection = circle_collection
         self._placement = placement
         self._threshold = threshold
+        self._visible = True
 
         ax = circle_collection.axes
         positions = self._get_positions()
@@ -749,10 +784,10 @@ class CircleAnnotations:
         )
 
     def __getattr__(self, name):
-        try:
-            super(self.__class__).__getattr__(name)
-        except AttributeError:
-            pass
+        if name.startswith("_") or not callable(getattr(Annotation, name, None)):
+            raise AttributeError(
+                f"{self.__class__.__name__} object has no attribute {name}"
+            )
 
         def method(*args, **kwargs):
             return tuple(
@@ -973,6 +1008,13 @@ class ScatterArtist(Artist2D):
         self._update_norm(self.norm, power, self._circles, logscale=logscale)
 
 
+def _domain_coloring_alpha(norm, abs_array):
+    # Pixels the norm masks are transparent: NaN and inf, which do not enter the
+    # autoscaled limits, and zero amplitude on a log scale.
+    alpha = np.clip(norm(np.ma.masked_invalid(abs_array)), a_min=0.0, a_max=1.0)
+    return np.ma.filled(alpha, 0.0)
+
+
 class DomainColoringArtist(Artist2D):
     num_cbars = 2
 
@@ -994,7 +1036,7 @@ class DomainColoringArtist(Artist2D):
         norm = _get_norm(vmin, vmax, power, logscale)
 
         abs_array = np.abs(measurement.array)
-        alpha = np.clip(norm(abs_array), a_min=0.0, a_max=1.0)
+        alpha = _domain_coloring_alpha(norm, abs_array)
 
         extent = get_extent(measurement, units=units)
 
@@ -1065,8 +1107,7 @@ class DomainColoringArtist(Artist2D):
 
     def _update_alpha(self):
         data = self.amplitude_axes_image.get_array().data
-        alpha = self.amplitude_axes_image.norm(np.abs(data))
-        alpha = np.clip(alpha, a_min=0, a_max=1)
+        alpha = _domain_coloring_alpha(self.amplitude_axes_image.norm, np.abs(data))
         self.phase_axes_image.set_alpha(alpha)
 
     def set_value_limits(self, value_limits: tuple[float, float] = (None, None)):
@@ -1092,14 +1133,24 @@ class DomainColoringArtist(Artist2D):
         self._update_norm(self.amplitude_norm, power, self.amplitude_axes_image)
         self._update_alpha()
 
+    def set_logscale(self, logscale: bool = False):
+        # the amplitude norm decides the logarithmic scale and the opacity of the
+        # phase image, as at construction
+        self._update_norm(
+            self.amplitude_norm,
+            self.get_power(),
+            self.amplitude_axes_image,
+            logscale=logscale,
+        )
+        self._update_alpha()
+
     def set_extent(self, extent):
         self.phase_axes_image.set_extent(extent)
         self.amplitude_axes_image.set_extent(extent)
 
     def set_data(self, data):
         abs_array = np.abs(data._array)
-        alpha = self.amplitude_norm(abs_array)
-        alpha = np.clip(alpha, a_min=0, a_max=1)
+        alpha = _domain_coloring_alpha(self.amplitude_norm, abs_array)
 
         self.phase_axes_image.set_alpha(alpha.T)
         self.phase_axes_image.set_data(np.angle(data._array).T)

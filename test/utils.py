@@ -1,3 +1,4 @@
+import types
 from fractions import Fraction
 from typing import Iterable
 
@@ -143,6 +144,47 @@ def _gpu_count() -> int:
         return 0
 
 
+class CUDARuntimeErrorStandIn(RuntimeError):
+    """Stand-in for CuPy's ``CUDARuntimeError``, which carries the CUDA status code
+    as ``status``."""
+
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+NO_DEVICE_ERROR = (100, "cudaErrorNoDevice: no CUDA-capable device is detected")
+INSUFFICIENT_DRIVER_ERROR = (
+    35,
+    "cudaErrorInsufficientDriver: CUDA driver version is insufficient",
+)
+
+
+def cupy_cuda_stand_in(get_device_count):
+    """A stand-in for ``cupy.cuda`` whose device count comes from
+    ``get_device_count``, which may raise ``CUDARuntimeErrorStandIn``.
+
+    ``is_available`` follows CuPy 13.5.1: it queries once, treats only the no-device
+    error as "no device", and keeps a failed query cached as False.
+    """
+    cache = []
+
+    def is_available():
+        if not cache:
+            cache.append(False)
+            try:
+                cache[0] = get_device_count() > 0
+            except Exception as e:
+                if "NoDevice" not in e.args[0]:
+                    raise
+        return cache[0]
+
+    runtime = types.SimpleNamespace(
+        getDeviceCount=get_device_count, CUDARuntimeError=CUDARuntimeErrorStandIn
+    )
+    return types.SimpleNamespace(is_available=is_available, runtime=runtime)
+
+
 # Gated on a usable DEVICE, not on cupy being importable. cupy imports fine with
 # no GPU present -- a hidden device (HIP_VISIBLE_DEVICES=""), a container without
 # /dev/kfd, a CI image that pip-installs cupy on a CPU runner -- and the failure
@@ -179,6 +221,29 @@ def _accelerator_device():
 
 
 _ACCELERATOR = _accelerator_device()
+
+
+def _metal_kernels_are_usable() -> bool:
+    """Whether the emulated double precision can run here: abTEM's Metal kernels
+    need the real Metal device, not the torch CPU device that CI stands in for it."""
+    if _ACCELERATOR != "mps":
+        return False
+    from abtem.core import backend
+
+    try:
+        backend.check_metal_kernels_are_available()
+    except RuntimeError:
+        return False
+    return True
+
+
+_METAL_KERNELS = _metal_kernels_are_usable()
+_NO_KERNELS_REASON = (
+    "emulated float64 needs the Metal kernels, which torch's CPU device cannot run"
+)
+requires_metal_kernels = pytest.mark.skipif(
+    not _METAL_KERNELS, reason=_NO_KERNELS_REASON
+)
 
 # The accelerator half of every ["cpu", gpu] device parametrization. It used to
 # be the literal "gpu" (CuPy/CUDA); it now resolves to whichever accelerator the
@@ -254,11 +319,21 @@ devices = pytest.mark.parametrize("device", [gpu, "cpu"])
 lazy_params = pytest.mark.parametrize("lazy", [True, False])
 
 
+def skip_float64_on_single_precision_arrays(device, reason="float64 arrays"):
+    """Skip a test that needs ``reason`` on the arrays of ``device`` when those are
+    the single-precision arrays of the Metal backend: it holds no float64, which
+    only the emulation of `float64_devices` (float64 on the host) gets around."""
+    if device == gpu.values[0] and _ACCELERATOR == "mps":
+        pytest.skip(f"the float32 arrays of the Metal backend cannot be {reason}")
+
+
 def float64_devices(function):
     """Parametrize a test over `device` and run it in double precision with the
     numpy FFT, which the comparisons at 1e-10 of the maximum need (the
-    `float64_config` fixture of conftest.py). The `float64` marker makes the
-    collection hook of conftest.py skip the Metal case."""
+    `float64_config` fixture of conftest.py). On Metal that is the emulated double
+    precision of abtem.core._double_float, at the same tolerances as elsewhere; the
+    `float64` marker lets the collection hook of conftest.py skip its 'mps' case
+    where the Metal kernels cannot run (torch's CPU device)."""
     function = pytest.mark.usefixtures("float64_config")(function)
     return devices(pytest.mark.float64(function))
 
@@ -419,13 +494,11 @@ def assert_array_objects_equal(
 ):
     """Assert two ArrayObjects (Waves, measurements, ...) are equal in value.
 
-    ``a == b`` cannot be used for this: ``safe_equality`` skips any attribute
-    whose comparison is a dask value, so for lazy objects only the metadata
-    is ever compared and e.g. ``Images(da.zeros(...)) == Images(da.ones(...))``
-    is True (abTEM issue #413). This computes both sides, moves them to the
-    host and checks, in turn: type, shape, dtype, base and ensemble axes
-    metadata, the ``metadata`` dict, every other constructor attribute
-    (sampling, energy, ...) and finally the array values.
+    ``a == b`` cannot be used for this: it has no verdict for a lazy object
+    (it raises ``TypeError``), and tolerances need ``np.testing``. This
+    computes both sides, moves them to the host and checks, in turn: type, shape,
+    dtype, base and ensemble axes metadata, the ``metadata`` dict, every other
+    constructor attribute (sampling, energy, ...) and finally the array values.
 
     The default tolerance is exact, for comparing two objects that went
     through the same code path (a round trip, a copy, a stack slice). For a

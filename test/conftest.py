@@ -1,6 +1,5 @@
 import os
 import sys
-import zlib
 
 # A non-interactive backend, before anything imports matplotlib (abtem does): on
 # macOS the default (TkAgg) runs figure cleanup off the main thread under
@@ -8,11 +7,13 @@ import zlib
 # MPLBACKEND that is already set wins.
 os.environ.setdefault("MPLBACKEND", "Agg")
 
+import numpy as np  # noqa: E402
 import pytest  # noqa: E402
 from hypothesis import HealthCheck, Phase, settings
 
 from abtem import config
-from utils import _ACCELERATOR
+from gpu_groups import assign_gpu_groups
+from utils import _ACCELERATOR, _METAL_KERNELS, _NO_KERNELS_REASON
 from utils import gpu as _gpu_param
 from utils import requires_gpu as _requires_gpu
 from utils import requires_multigpu as _requires_multigpu
@@ -46,15 +47,6 @@ _SERIALIZE_GPU_TESTS = _ACCELERATOR == "gpu" or (
 _GPU_WORKERS = max(int(os.environ.get("ABTEM_TEST_GPU_WORKERS", "1")), 1)
 
 
-def _gpu_group(item) -> str:
-    """The xdist group of a GPU test: one of _GPU_WORKERS, chosen by its test
-    function, so the cases of one function (and their fixtures) stay on one
-    worker. Multi-GPU tests share a group of their own."""
-    if _GPU_WORKERS == 1 or "multigpu" in item.keywords:
-        return "gpu"
-    function = item.nodeid.split("[")[0]
-    return f"gpu{zlib.crc32(function.encode()) % _GPU_WORKERS}"
-
 # requires_gpu/requires_multigpu both apply a dedicated `gpu` marker
 # alongside their skipif (see their definitions in test/utils.py) -- that
 # marker's mere presence is what the check below prefers, since it
@@ -85,6 +77,41 @@ settings.register_profile(
 settings.load_profile("dev")
 
 
+def _restore_numpy():
+    """Undo the NumPy patches of GPAW's debug mode, if they are in place.
+
+    GPAW 25 and older (checked back to 22.8) switch their debug mode on whenever
+    they are imported with pytest in `sys.modules` or under `python -d`, GPAW
+    26.7 only with `GPAW_DEBUG` set. The mode patches NumPy for the whole
+    process: `np.empty` and `np.empty_like` fill every new array with NaN (an
+    object array too, which then holds nan instead of None), and `np.seterr`
+    raises on overflow, division by zero and invalid values. Once any module
+    imports GPAW, every later test in that process runs against the patched
+    NumPy; matplotlib's `subplots(..., sharey=True)`, for one, shares the axes
+    with the None it expects in a fresh `np.empty` object array, and fails on
+    nan. GPAW can be imported before this file is (GPAW 26.7 is an ASE io
+    plugin, so `import abtem` imports it, and pytest imports abtem for the
+    `filterwarnings` setting), so the originals are taken from the copies GPAW
+    keeps rather than captured here, and the error state is reset to NumPy's
+    default.
+    """
+    gpaw = sys.modules.get("gpaw")
+    if (
+        gpaw is not None
+        and getattr(gpaw, "debug", False)
+        and np.empty is not gpaw.oldempty
+    ):
+        np.empty = gpaw.oldempty
+        np.empty_like = gpaw.oldempty_like
+        np.seterr(divide="warn", over="warn", invalid="warn", under="ignore")
+
+
+def pytest_runtest_setup(item):
+    # before every test rather than only after collection: a test that imports
+    # GPAW in its body patches NumPy for the tests after it
+    _restore_numpy()
+
+
 @pytest.fixture(autouse=True)
 def _close_figures():
     # Warnings are errors here, and matplotlib warns once more than 20 pyplot
@@ -100,9 +127,9 @@ def _close_figures():
 
 @pytest.fixture
 def float64_config(device):
-    # Its 'mps' case never gets here: `float64_devices` in test/utils.py also
-    # applies the `float64` marker, which pytest_collection_modifyitems below
-    # skips on Metal.
+    # On 'mps' double precision is the emulation of abtem.core._double_float:
+    # float64 on the host with the heavy loops on the Metal GPU, at the same
+    # tolerances as on every other device.
     with config.set({"device": device, "precision": "float64", "fft": "numpy"}):
         yield
 
@@ -122,8 +149,8 @@ def _cap_threads_per_worker(config):
     so they inherit the environment before importing numba, dask or BLAS.
     Variables already set are left alone.
 
-    BLAS/OpenMP get one thread per worker: the arrays in the tests are small,
-    and GPAW warns (an error here) when OMP_NUM_THREADS > 1 in PW mode. Numba
+    BLAS/OpenMP get one thread per worker: the arrays in the tests are small, and
+    one thread each keeps the workers from oversubscribing the cores. Numba
     and dask share the cores, keeping at least 2 threads, so tests on the
     threaded scheduler still run concurrently.
     """
@@ -173,32 +200,30 @@ def pytest_configure(config):
         )
     config.addinivalue_line(
         "markers",
-        "quantem: runs against the real quantem package (which needs torch) and "
-        "is skipped without it; the CI job `quantem` installs it.",
+        "float64: the test runs in double precision, set in its body or by a "
+        "fixture rather than by a parameter; on Metal that is the emulated double "
+        "precision, so its 'mps' case is skipped where the Metal kernels cannot "
+        "run (torch's CPU device).",
     )
     config.addinivalue_line(
         "markers",
-        "float64: the test runs in double precision, set in its body or by a "
-        "fixture rather than by a parameter; its 'mps' case is skipped.",
+        "quantem: runs against the real quantem package (which needs torch) and "
+        "is skipped without it; the CI job `quantem` installs it.",
     )
 
 
-# Metal is a single-precision backend -- torch refuses a float64 tensor on the
-# MPS device outright -- so a test parametrized on both the 'mps' device and
-# double precision is asking for something the hardware cannot do. Skipping is
-# the honest outcome; letting it fail would bury real Metal regressions under
-# noise that no amount of backend work can clear. Double precision is seen in
-# the test's parameters, or declared with the `float64` marker by a test that
-# sets it in its body or a fixture, which no parameter shows.
+# Double precision on 'mps' is the emulation, which runs abTEM's Metal kernels. On
+# torch's CPU device (ABTEM_TORCH__DEVICE=cpu, the CI job of the torch backend)
+# those cannot run, so a test parametrized on both the 'mps' device and double
+# precision has nothing to run there; skipping is the honest outcome. Double
+# precision is seen in the test's parameters, or declared with the `float64`
+# marker by a test that sets it in its body or a fixture, which no parameter shows.
 _DOUBLE_PRECISION_PARAMS = frozenset({"float64", "complex128"})
-_METAL_DOUBLE_SKIP_REASON = (
-    "Metal (MPS) is single precision; float64 cannot run on this device"
-)
 
 
-def _is_double_precision_on_metal(item) -> bool:
+def _is_double_precision_without_metal_kernels(item) -> bool:
     callspec = getattr(item, "callspec", None)
-    if callspec is None:
+    if callspec is None or _METAL_KERNELS:
         return False
 
     # Only string parameters are of interest, and restricting to them also
@@ -230,7 +255,7 @@ def pytest_collection_modifyitems(config, items):
     Routing every such test into one ``xdist_group`` makes xdist schedule
     them onto the same worker, so at most one runs at a time regardless of
     ``-n`` -- while CPU-only tests still fan out across every worker
-    (ABTEM_TEST_GPU_WORKERS spreads them over more groups, see _gpu_group). This
+    (ABTEM_TEST_GPU_WORKERS spreads them over more groups, see gpu_groups.py). This
     only takes effect together with ``--dist=loadgroup`` (see pyproject.toml);
     without it, xdist's default scheduler ignores ``xdist_group`` entirely.
     A test is "GPU-touching" if any of its parametrized values -- direct or
@@ -241,15 +266,16 @@ def pytest_collection_modifyitems(config, items):
     access even more, not less).
     """
     skip_slow = pytest.mark.skip(reason="need --runslow option to run")
-    skip_metal_double = pytest.mark.skip(reason=_METAL_DOUBLE_SKIP_REASON)
+    skip_no_kernels = pytest.mark.skip(reason=_NO_KERNELS_REASON)
     runslow = config.getoption("--runslow")
+    gpu_items = []
 
     for item in items:
         if not runslow and "slow" in item.keywords:
             item.add_marker(skip_slow)
 
-        if _is_double_precision_on_metal(item):
-            item.add_marker(skip_metal_double)
+        if _is_double_precision_without_metal_kernels(item):
+            item.add_marker(skip_no_kernels)
 
         callspec = getattr(item, "callspec", None)
         is_gpu_param = callspec is not None and any(
@@ -266,4 +292,9 @@ def pytest_collection_modifyitems(config, items):
         if _SERIALIZE_GPU_TESTS and (
             is_gpu_param or is_gpu_marked or "multigpu" in item.keywords
         ):
-            item.add_marker(pytest.mark.xdist_group(_gpu_group(item)))
+            gpu_items.append(item)
+
+    # after the loop: the placement of one function depends on all the others
+    groups = assign_gpu_groups(gpu_items, _GPU_WORKERS)
+    for item in gpu_items:
+        item.add_marker(pytest.mark.xdist_group(groups[item.nodeid]))

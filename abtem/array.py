@@ -17,6 +17,7 @@ from typing import (
     Any,
     Callable,
     Generator,
+    Iterator,
     Optional,
     Self,
     Sequence,
@@ -40,6 +41,7 @@ from abtem.core.axes import (
     LinearAxis,
     OrdinalAxis,
     UnknownAxis,
+    _index_ensemble_axis,
     _normalized_axis_weights,
     axis_from_dict,
     axis_to_dict,
@@ -60,11 +62,13 @@ from abtem.core.ensemble import Ensemble, _wrap_with_array, unpack_blockwise_arg
 from abtem.core.utils import (
     CopyMixin,
     EqualityMixin,
+    _TooManyIndicesError,
     get_dtype,
     interleave,
     itemset,
     normalize_axes,
     number_to_tuple,
+    safe_equality,
     tuple_range,
 )
 from abtem.transform import TransformFromFunc
@@ -102,6 +106,12 @@ ArrayObjectTypeAlt = TypeVar("ArrayObjectTypeAlt", bound="ArrayObject")
 ArrayItemType = Union[int, slice, list, np.ndarray, None]
 
 
+def _auto_ensemble_chunks(n_ensemble: int, n_base: int) -> tuple:
+    """Chunks that let dask choose the size of the ensemble chunks and keep each
+    base array (the grid of a wave function or an image) in one chunk."""
+    return ("auto",) * n_ensemble + (-1,) * n_base
+
+
 def _to_hyperspy_axes_metadata(
     axes_metadata: list[AxisMetadata], shape: int | tuple[int, ...]
 ):
@@ -137,6 +147,17 @@ def _to_hyperspy_axes_metadata(
         hyperspy_axes.append(hyperspy_axis)
 
     return hyperspy_axes
+
+
+def _chunk_axes_metadata(
+    axes_metadata: list[AxisMetadata], slices: Sequence[slice]
+) -> list[AxisMetadata]:
+    """The axes metadata of the chunk that `slices` selects along the leading axes;
+    the axes after them are kept whole."""
+    return [
+        axis[slic] if hasattr(axis, "__getitem__") else axis.copy()
+        for axis, slic in zip(axes_metadata, slices)
+    ] + list(axes_metadata[len(slices) :])
 
 
 def _extract_blockwise_multi_output(arr: np.ndarray, index: int) -> np.ndarray:
@@ -305,6 +326,11 @@ def multi_output_blockwise(
     assert all(
         base_axis.numblocks[0] == len(c) for base_axis, c in zip(array_axes, old_chunks)
     )
+
+    # Pin the positional layout the task function has to reproduce: one axis
+    # arg per array dimension, then one arg per new_axes entry.
+    kwargs.setdefault("num_array_axes", base_ndim)
+    kwargs.setdefault("num_transform_args", len(new_axes))
 
     out_symbols = tuple(range(out_ndim))
     array_symbols = tuple(range(new_ndim, out_ndim))
@@ -680,6 +706,9 @@ class ComputableList(list):
             write_func = write_to_directory
 
         if not compute:
+            # The arrays are computed later, inside a task on the client's
+            # workers, which must then hold the configuration of this call.
+            _push_config_to_active_client()
             delayed_arrays = [
                 (i, dask.delayed(array.compute)()) for i, array in arrays_to_write
             ]
@@ -792,20 +821,64 @@ def _compute_context(
         yield progress_bar_ctx1, profiler_ctx1, resource_profiler_ctx1
 
 
-def _is_gpu_array_object(obj) -> bool:
-    """Return True if obj's computation involves GPU (CuPy) arrays.
+def _mark_device_work(array, device: str):
+    """Record on the layer that produced a dask array that its tasks run their
+    computation on ``device``.
 
-    Detects GPU even when the output array has numpy meta, e.g. when a detector
-    with to_cpu=True produces CPU-resident results from GPU wave computations.
-    ArrayObject.device checks _device first (set in apply_transform when the source
-    was GPU), so this correctly handles the to_cpu=True case.
+    A task that returns host objects (the measurements of a whole S-matrix
+    ensemble member) has a NumPy ``chunk_type`` although it does the work on the
+    device. The mark is in the layer's ``collection_annotations``, so the graph
+    of every array derived from this one keeps it. The S-matrix scans mark their
+    assembled arrays once, in ``_finalize_lazy_measurements``. Any other producer
+    of device-held lazy results whose graph carries no typed layer (object or
+    host-NumPy meta) must call this on each such array. A device of ``None`` (the
+    producer follows the global configuration) marks nothing that a computation
+    reads: the scheduler choice then comes from ``config["device"]``.
     """
-    return hasattr(obj, "device") and obj.device == "gpu"
+    array.dask.layers[array.name].collection_annotations["device"] = device
+
+
+def _graph_holds_work_on(obj, device: str, array_type) -> bool:
+    """Whether the graph of a lazy array object has a layer of ``array_type``
+    chunks or a layer marked as running on ``device``.
+
+    dask records the chunk type of every array layer it creates in the layer's
+    ``collection_annotations``, and the graph of an array derived from another
+    keeps the other's layers. Device work upstream therefore stays visible in a
+    result held on the CPU (a detector's ``to_cpu=True``), whichever method
+    rebuilt that result.
+    """
+    if not getattr(obj, "is_lazy", False):
+        return False
+    chunk_type = None if array_type is None else dask.utils.typename(array_type)
+    layers = getattr(obj.array.__dask_graph__(), "layers", {})
+    annotations = (
+        getattr(layer, "collection_annotations", None) or {}
+        for layer in layers.values()
+    )
+    return any(
+        annotation.get("device") == device
+        or (chunk_type is not None and annotation.get("chunk_type") == chunk_type)
+        for annotation in annotations
+    )
+
+
+def _is_gpu_array_object(obj) -> bool:
+    """Return True if obj's computation involves GPU (CuPy) arrays: obj is
+    labelled or stored on the GPU, or its graph has CuPy chunks or tasks marked
+    as running on the GPU."""
+    return (hasattr(obj, "device") and obj.device == "gpu") or _graph_holds_work_on(
+        obj, "gpu", None if cp is None else cp.ndarray
+    )
 
 
 def _is_mps_array_object(obj) -> bool:
-    """Return True if obj's computation involves Metal (MPS) arrays."""
-    return hasattr(obj, "device") and obj.device == "mps"
+    """Return True if obj's computation involves Metal (MPS) arrays: obj is
+    labelled or stored on Metal, or its graph has Metal chunks or tasks marked as
+    running on Metal."""
+    return (hasattr(obj, "device") and obj.device == "mps") or _graph_holds_work_on(
+        obj, "mps", backend.TorchNDArray
+    )
 
 
 def _resolve_mps_scheduler(kwargs: dict) -> dict:
@@ -1057,7 +1130,7 @@ def _compute(
         arrays = dask.compute(arrays, **kwargs)[0]
 
     for array, wrapper in zip(arrays, array_objects):
-        wrapper._array = array
+        wrapper._replace_array(array)
 
     profilers = tuple(p for p in (profiler, resource_profiler) if p is not None)
 
@@ -1103,18 +1176,31 @@ def _validate_array_items(
             )
         )
 
-    if keepdims:
-        items = tuple(
-            slice(item, item + 1) if isinstance(item, int) else item for item in items
-        )
-
     if any(isinstance(item, (type(...),)) for item in items):
         raise NotImplementedError
 
     if len(tuple(item for item in items if item is not None)) > len(shape):
-        raise RuntimeError("too many indices for array")
+        raise _TooManyIndicesError("too many indices for array")
+
+    if keepdims:
+        lengths = iter(shape)
+        items = tuple(_keep_dimension(item, lengths) for item in items)
 
     return items
+
+
+def _keep_dimension(item: ArrayItemType, lengths: Iterator[int]) -> ArrayItemType:
+    """The slice of length one selecting the integer `item` of the axis whose length
+    `lengths` yields next. `None` indexes no axis."""
+    if item is None:
+        return item
+
+    length = next(lengths)
+    if isinstance(item, (int, np.integer)):
+        i = range(length)[item]
+        return slice(i, i + 1)
+
+    return item
 
 
 class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
@@ -1249,21 +1335,26 @@ class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
         return len(set(axis).intersection(base_axes)) > 0
 
     def apply_func(self, func: Callable, **kwargs) -> Self:
-        """Apply a function to the array object. The function must take an array as its
-        first argument, only the array is modified, the metadata is not changed. The
-        function is applied lazily if the array object is lazy.
+        """Apply a function to the array of the array object; the metadata is not
+        changed.
+
+        The function is called with the array object as its first argument and returns
+        the new array, of the same shape and dtype. For a lazy array object it is
+        applied lazily, block by block: each call then receives an eager array object
+        that holds one block, with the ensemble axes metadata of that block.
 
         Parameters
         ----------
         func : callable
-            Function to apply to the array object.
+            Function taking the array object as its first argument and returning the
+            new array.
         kwargs :
             Additional keyword arguments passed to the function.
 
         Returns
         -------
         array_object : ArrayObject or subclass of ArrayObject
-            The array object with the function applied.
+            The array object with the new array.
         """
         transform = TransformFromFunc(func, func_kwargs=kwargs)
         return transform.apply(self)
@@ -1307,6 +1398,10 @@ class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
         metadata: dict,
     ) -> Self:
         """Creates array object from a given array and metadata.
+
+        A class that cannot rebuild itself from the array, the axes metadata and
+        the metadata raises `NotImplementedError`; `from_zarr` then rebuilds it
+        from its stored constructor kwargs.
 
         Parameters
         ----------
@@ -1371,6 +1466,12 @@ class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
         if self.is_lazy != isinstance(array, da.core.Array):
             raise ValueError("Type of array must match type of object.")
 
+        self._replace_array(array)
+
+    def _replace_array(self, array: np.ndarray | da.core.Array):
+        """Replace the array in place; `compute` and the `array` setter go through
+        here. A subclass that derives state from the array in `__init__` overrides
+        this to derive it again from the new array."""
         self._array = array
 
     @property
@@ -1880,14 +1981,18 @@ class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
         expanded_axes_metadatas = [
             axis_metadata.copy() for axis_metadata in self.ensemble_axes_metadata
         ]
+        expanded_shape = list(self.ensemble_shape)
         for i, item in enumerate(items):
             if item is None:
                 expanded_axes_metadatas.insert(i, UnknownAxis())
+                expanded_shape.insert(i, 1)
 
         metadata = {}
         axes_metadata = []
         last_indexed = 0
-        for item, expanded_axes_metadata in zip(items, expanded_axes_metadatas):
+        for item, expanded_axes_metadata, n in zip(
+            items, expanded_axes_metadatas, expanded_shape
+        ):
             last_indexed += 1
             if isinstance(item, Number):
                 metadata = {
@@ -1895,10 +2000,7 @@ class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
                     **expanded_axes_metadata.item_metadata(item, self.metadata),
                 }
             else:
-                try:
-                    axes_metadata += [expanded_axes_metadata[item].copy()]
-                except TypeError:
-                    axes_metadata += [expanded_axes_metadata.copy()]
+                axes_metadata += [_index_ensemble_axis(expanded_axes_metadata, item, n)]
 
         axes_metadata += expanded_axes_metadatas[last_indexed:]
         return axes_metadata, metadata
@@ -1921,8 +2023,8 @@ class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
 
         Returns
         -------
-        indexed_array : ArrayObject or subclass of ArrayObject
-            The indexed array object.
+        kwargs : dict
+            The keyword arguments of the constructor of the indexed array object.
         """
         items = _validate_array_items(
             items, shape=self.ensemble_shape, keepdims=keepdims
@@ -2049,7 +2151,9 @@ class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
             return self
 
         if chunks == "auto":
-            chunks = ("auto",) * len(self.ensemble_shape) + (-1,) * len(self.base_shape)
+            chunks = _auto_ensemble_chunks(
+                len(self.ensemble_shape), len(self.base_shape)
+            )
 
         array = da.from_array(self.array, chunks=chunks)
 
@@ -2238,6 +2342,7 @@ class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
         array = self.array
         if self.is_lazy:
             warnings.warn("Lazy arrays are computed in memory before writing to tiff.")
+            _push_config_to_active_client()
             array = self._lazy_array.compute()
 
         return tifffile.imwrite(
@@ -2271,15 +2376,18 @@ class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
         return any(len(c) > 1 for c in base_chunks)
 
     def no_base_chunks(self):
-        """Rechunk to remove chunks across the base dimensions."""
+        """Rechunk to remove chunks across the base dimensions.
+
+        An array whose base dimensions are in one chunk is returned as it is.
+        Otherwise dask chooses the chunks of the ensemble dimensions again, so that
+        a block holds the whole base array of as many members as fit dask's
+        `array.chunk-size`.
+        """
         if not self._has_base_chunks:
             return self
-        # See the comment in _has_base_chunks: -0 is 0, not "the end".
-        n_ensemble_dims = len(self.array.chunks) - len(self.base_shape)
-        chunks = self.array.chunks[:n_ensemble_dims] + (-1,) * len(
-            self.base_shape
+        return self.rechunk(
+            _auto_ensemble_chunks(len(self.ensemble_shape), len(self.base_shape))
         )
-        return self.rechunk(chunks)
 
     @staticmethod
     def _apply_transform(
@@ -2289,15 +2397,45 @@ class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
         array_object_partial: Callable,
         base_ndims: int,
         out_ndim: int,
+        num_array_axes: Optional[int] = None,
+        num_transform_args: Optional[int] = None,
     ) -> np.ndarray:
         axes = unpack_blockwise_args(args)
 
-        array_axes = axes[: len(array.shape)]
+        # How many of the positional args are the ARRAY's axes is decided when
+        # the graph is built -- it is the dask array's ndim, and
+        # multi_output_blockwise passes exactly that many axis args ahead of
+        # the transform's own partitioned args. Recovering it here from
+        # len(array.shape), a property of whichever chunk actually turned up,
+        # silently mis-splits `axes` the moment the two disagree: the tail of
+        # the array's own axes is then fed to the transform's reconstruction
+        # chain, which unwraps one level per stage and eventually tries to
+        # build an object out of an AxisMetadata, raising an error that points
+        # nowhere near here. Split on the graph-time counts instead, and if a
+        # chunk contradicts them, say which side broke.
+        if num_array_axes is None:
+            num_array_axes = len(array.shape)
+        elif num_array_axes != len(array.shape) or (
+            num_transform_args is not None
+            and len(axes) != num_array_axes + num_transform_args
+        ):
+            raise RuntimeError(
+                "blockwise argument layout does not match the graph: it was "
+                f"built for an array of ndim {num_array_axes} followed by "
+                f"{num_transform_args} transform arg(s), but this task got a "
+                f"chunk of shape {getattr(array, 'shape', None)} "
+                f"(ndim {len(array.shape)}, type {type(array).__name__}) and "
+                f"{len(axes)} axis arg(s) of types "
+                f"{tuple(type(a).__name__ for a in axes)} "
+                f"(base_ndims={base_ndims})."
+            )
+
+        array_axes = axes[:num_array_axes]
         # Not `array_axes[:-base_ndims]`: -0 is 0, not "the end" -- see the
         # comment in ArrayObject.squeeze for a base-less array_object.
         n_ensemble_axes = len(array_axes) - base_ndims
         ensemble_axes = array_axes[:n_ensemble_axes]
-        transform_axes = axes[len(array.shape) :]
+        transform_axes = axes[num_array_axes:]
 
         array_object = array_object_partial((array, list(ensemble_axes))).item()
         transform = transform_partial(*transform_axes).item()
@@ -2307,6 +2445,8 @@ class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
         if not isinstance(out_arrays, tuple):
             out_arrays = (out_arrays,)
 
+        # one dimension per blockwise axis, from the graph (a transform
+        # argument can span several, e.g. configurations x exit planes)
         packing = np.zeros((1,) * out_ndim, dtype=object)
         itemset(packing, 0, out_arrays)
         return packing
@@ -2331,6 +2471,11 @@ class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
         transformed_array_object : ArrayObject
             The transformed array object.
         """
+
+        if self._has_base_chunks and not transform._allow_base_chunks:
+            # Each lazy block is transformed on its own, so it must hold the
+            # whole base array (the grid of a wave function or an image).
+            return self.no_base_chunks().apply_transform(transform, max_batch)
 
         # A transform whose output size depends on the ensemble (a pixelated
         # detector's crop of a multi-energy ensemble) is fixed against the whole
@@ -2496,7 +2641,8 @@ class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
     def set_ensemble_axes_metadata(
         self, axes_metadata: AxisMetadata, axis: int
     ) -> Self:
-        """Sets the axes metadata of an ensemble axis.
+        """Sets the axes metadata of an ensemble axis. The axes metadata are left
+        unchanged when the new axis is refused.
 
         Parameters
         ----------
@@ -2504,16 +2650,26 @@ class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
             The new axis metadata.
         axis : int
             The axis to set.
+
+        Raises
+        ------
+        RuntimeError
+            If the axis metadata does not fit the dimension, for example an ordinal
+            axis with a different number of values.
+        ValueError
+            If an `EnergyAxis` contradicts the energy of the object.
         """
 
-        old_axes_metadata = copy.deepcopy(self.ensemble_axes_metadata)
-
-        self.ensemble_axes_metadata[axis] = axes_metadata
+        old_axes_metadata = self._ensemble_axes_metadata
+        self._ensemble_axes_metadata = list(old_axes_metadata)
+        self._ensemble_axes_metadata[axis] = axes_metadata
 
         try:
             self._check_axes_metadata()
-        except RuntimeError:
+            self._check_energy_matches_energy_axes()
+        except (RuntimeError, ValueError):
             self._ensemble_axes_metadata = old_axes_metadata
+            raise
 
         return self
 
@@ -2588,6 +2744,8 @@ class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
         destination = ensemble_axes + axes_base_indices[::-1]
 
         if transpose:
+            # HyperSpy takes the axes in the order of the array's dimensions.
+            axes_base = axes_base[::-1]
             if self.is_lazy:
                 array = da.moveaxis(self.array, source=source, destination=destination)
             else:
@@ -2599,7 +2757,7 @@ class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
             # HyperSpy holds NumPy, dask or CuPy data, not torch backend arrays.
             array = asnumpy(array)
 
-        s = signal_type(array, axes=ensemble_axes_metadata[::-1] + axes_base[::-1])
+        s = signal_type(array, axes=ensemble_axes_metadata + axes_base)
 
         if self.is_lazy:
             s = s.as_lazy()
@@ -2785,12 +2943,11 @@ class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
 
             ensemble_axes_metadata = np.zeros(chunk_shape, dtype=object)
             for index, slic in iterate_chunk_ranges(chunks):
-                new_ensemble_axes_metadata = [
-                    axis[slic[i]] if hasattr(axis, "__getitem__") else axis.copy()
-                    for i, axis in enumerate(self.ensemble_axes_metadata)
-                ]
-
-                itemset(ensemble_axes_metadata, index, new_ensemble_axes_metadata)
+                itemset(
+                    ensemble_axes_metadata,
+                    index,
+                    _chunk_axes_metadata(self.ensemble_axes_metadata, slic),
+                )
 
         if lazy:
             ensemble_axes_metadata = da.from_array(ensemble_axes_metadata, chunks=1)
@@ -2992,7 +3149,7 @@ def _from_zarr_canonical(root, chunks, decode_types, url):
             # actually wrote, which itself never splits base axes -- this
             # branch only matters if a caller explicitly opts into "auto".
             num_ensemble_axes = zarr_array.ndim - cls._base_dims
-            array_chunks = ("auto",) * num_ensemble_axes + (-1,) * cls._base_dims
+            array_chunks = _auto_ensemble_chunks(num_ensemble_axes, cls._base_dims)
         elif chunks is None:
             array_chunks = zarr_array.chunks
         else:
@@ -3012,7 +3169,9 @@ def _from_zarr_canonical(root, chunks, decode_types, url):
                 axes_metadata=axes_list,
                 metadata=metadata,
             )
-        except Exception:
+        except NotImplementedError:
+            # The class rebuilds only from its constructor kwargs, which every
+            # canonical file since abTEM 1.0.10 stores.
             if kwargs is None:
                 raise
 
@@ -3061,7 +3220,7 @@ def _from_zarr_legacy(root, chunks, decode_types, url):
         zarr_array = root[f"array{i}"]
 
         if chunks == "auto":
-            array_chunks = ("auto",) * num_ensemble_axes + (-1,) * cls._base_dims
+            array_chunks = _auto_ensemble_chunks(num_ensemble_axes, cls._base_dims)
         elif chunks is None:
             array_chunks = zarr_array.chunks
         else:
@@ -3113,6 +3272,71 @@ def validate_axis_metadata(
     return validated_axis_metadata
 
 
+def _short(value: Any, width: int = 40) -> str:
+    text = str(value)
+    return text if len(text) <= width else text[: width - 3] + "..."
+
+
+def _describe_field(key: str, a: Any, b: Any) -> str:
+    """A field with its two differing values. Sequences are described by their length
+    or by their first differing element, which a shortened printout would cut off."""
+    sequences = (tuple, list, np.ndarray)
+    if (
+        isinstance(a, sequences)
+        and isinstance(b, sequences)
+        and np.ndim(a) > 0
+        and np.ndim(b) > 0
+    ):
+        if len(a) != len(b):
+            return f"{key} of length {len(a)} vs {len(b)}"
+
+        for i, (x, y) in enumerate(zip(a, b)):
+            try:
+                differs = not np.allclose(x, y)
+            except TypeError:  # elements that are not numbers
+                differs = bool(x != y)
+            if differs:
+                x, y = (v.item() if isinstance(v, np.generic) else v for v in (x, y))
+                return f"{key}[{i}] {_short(x)} vs {_short(y)}"
+
+    return f"{key} {_short(a)} vs {_short(b)}"
+
+
+def _differing_fields(a: AxisMetadata, b: AxisMetadata) -> str:
+    """The fields in which two axes differ, each with both values. A field differs by
+    the rule of the axes' equality."""
+    if type(a) is not type(b):
+        return f"type {type(a).__name__} vs {type(b).__name__}"
+
+    return ", ".join(
+        _describe_field(key, a.__dict__[key], b.__dict__[key])
+        for key in a.__dict__
+        if not safe_equality(a, b, exclude=tuple(k for k in a.__dict__ if k != key))
+    )
+
+
+def _check_same_axes(
+    array_objects: Sequence[ArrayObject], joined: Optional[int] = None
+) -> None:
+    """Raise a ValueError when an array object has a number of axes, or axis metadata
+    along an axis other than `joined`, different from the first one's. It names the
+    first axis that differs and the fields in which it does."""
+    first = array_objects[0].axes_metadata
+    for i, other in enumerate(array_objects[1:], start=1):
+        other_axes = other.axes_metadata
+        if len(first) != len(other_axes):
+            raise ValueError(
+                f"array objects 0 and {i} have different numbers of axes: "
+                f"{len(first)} and {len(other_axes)} axes"
+            )
+        for j, (a, b) in enumerate(zip(first, other_axes)):
+            if j != joined and a != b:
+                raise ValueError(
+                    f"array objects 0 and {i} have different axes along axis {j} "
+                    f"'{a.label}': {_differing_fields(a, b)}"
+                )
+
+
 def stack(
     arrays: Sequence[ArrayObjectType],
     axis_metadata: Optional[AxisMetadata | Sequence[str] | dict] = None,
@@ -3135,6 +3359,12 @@ def stack(
     -------
     array_object : ArrayObject
         The stacked array object of the same type as the input.
+
+    Raises
+    ------
+    ValueError
+        If the axes of the array objects differ, since the stacked array object has
+        one set of axes for all of them.
     """
 
     # if not all(isinstance(array, ArrayObject) for array in arrays):
@@ -3144,6 +3374,7 @@ def stack(
     assert axis >= 0
 
     axis_metadata = validate_axis_metadata(axis_metadata)
+    _check_same_axes(arrays)
 
     return arrays[0]._stack(arrays, axis_metadata, axis)
 
@@ -3156,7 +3387,8 @@ def concatenate(arrays: Sequence[ArrayObject], axis: int = 0) -> ArrayObject:
     arrays : sequence of array objects
         Each abTEM array object must have the same type and shape, except in the
         dimension corresponding to axis. The axis metadata along the concatenated
-        axis must be compatible for concatenation.
+        axis must be compatible for concatenation, and that along every other axis
+        must be equal.
     axis : int, optional
         The axis along which the arrays will be joined. Default is 0.
 
@@ -3164,7 +3396,16 @@ def concatenate(arrays: Sequence[ArrayObject], axis: int = 0) -> ArrayObject:
     -------
     array_object : ArrayObject
         The concatenated array object of the same type as the input.
+
+    Raises
+    ------
+    ValueError
+        If the axes other than the concatenated one differ between the array objects.
+    RuntimeError
+        If the axis metadata along the concatenated axis cannot be concatenated.
     """
+
+    _check_same_axes(arrays, joined=axis % len(arrays[0].axes_metadata))
 
     xp = get_array_module(arrays[0].array)
 

@@ -1,22 +1,29 @@
 import warnings
 
+import ase.build
 import dask.array as da
 import hypothesis.strategies as st
 import numpy as np
 import pytest
 import strategies as abtem_st
 from hypothesis import assume, given, settings
+from test_detect import _FULL, _REVERSED, _REVERSED_SCANS, _scanned_waves
 from test_grid import check_grid_consistent
 from utils import (
     assert_array_matches_device,
     assert_array_matches_laziness,
     devices,
     gpu,
+    lazy_params,
 )
 
 import abtem
+from abtem.array import ArrayObject
+from abtem.core.axes import LinearAxis, OrdinalAxis, ScanAxis
 from abtem.core.backend import asnumpy
 from abtem.core.energy import energy2wavelength
+from abtem.distributions import uniform
+from abtem.inelastic.core_loss import TransitionPotentialArray
 from abtem.prism.s_matrix import BaseSMatrix
 from abtem.waves import Waves
 
@@ -167,6 +174,141 @@ def test_lazy_normalize_matches_eager(chunks, reciprocal_space):
     lazy_result = lazy.copy().compute()
     assert lazy_result.reciprocal_space == reciprocal_space
     assert np.allclose(lazy_result.array, eager.array)
+
+
+_GRID_SPLIT_OPERATIONS = {
+    "apply_ctf": lambda waves, kernel, potential: waves.apply_ctf(
+        defocus=50, semiangle_cutoff=30
+    ),
+    "normalize": lambda waves, kernel, potential: waves.normalize(),
+    "ensure_reciprocal_space": lambda waves, kernel, potential: (
+        waves.ensure_reciprocal_space()
+    ),
+    "ensure_real_space": lambda waves, kernel, potential: waves.ensure_real_space(),
+    "convolve": lambda waves, kernel, potential: waves.convolve(kernel),
+    "downsample": lambda waves, kernel, potential: waves.downsample(max_angle=20),
+    "diffraction_patterns": lambda waves, kernel, potential: (
+        waves.diffraction_patterns(max_angle=None)
+    ),
+    "diffraction_patterns_block_direct": lambda waves, kernel, potential: (
+        waves.diffraction_patterns(block_direct=True)
+    ),
+    "multislice": lambda waves, kernel, potential: waves.multislice(potential),
+}
+
+
+@pytest.mark.parametrize("operation", list(_GRID_SPLIT_OPERATIONS))
+@pytest.mark.parametrize("reciprocal_space", [False, True])
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        (3, 16, 20),
+        (3, 8, 20),
+        (3, 16, 7),
+        (1, (10, 6), (5, 5, 10)),
+    ],
+    ids=["unsplit", "split_first_axis", "split_second_axis", "split_both"],
+)
+@devices
+def test_lazy_waves_split_along_the_grid_match_eager(
+    device, chunks, reciprocal_space, operation
+):
+    """A lazy operation on waves whose grid is in several dask chunks gives the
+    eager result: the grid is gathered into one chunk before the operation."""
+    from ase import Atoms
+
+    from abtem.core.axes import OrdinalAxis
+    from abtem.core.backend import copy_to_device
+    from abtem.potentials.iam import Potential
+
+    rng = np.random.default_rng(0)
+    shape = (3, 16, 20)
+    array = (rng.normal(size=shape) + 1j * rng.normal(size=shape)).astype(np.complex64)
+    kernel = (rng.normal(size=shape[1:]) + 1j * rng.normal(size=shape[1:])).astype(
+        np.complex64
+    )
+    potential = Potential(
+        Atoms("C", positions=[(0.8, 1.0, 1.0)], cell=(1.6, 2.0, 2.0)),
+        gpts=(16, 20),
+        slice_thickness=1,
+        device=device,
+    )
+    kwargs = dict(
+        energy=100e3,
+        sampling=0.1,
+        reciprocal_space=reciprocal_space,
+        ensemble_axes_metadata=[OrdinalAxis(values=(0, 1, 2))],
+    )
+    eager = Waves(copy_to_device(array, device), **kwargs)
+    lazy = Waves(copy_to_device(da.from_array(array, chunks=chunks), device), **kwargs)
+    apply = _GRID_SPLIT_OPERATIONS[operation]
+
+    with abtem.config.set({"fft": "numpy"}):
+        expected = apply(eager, kernel, potential)
+        result = apply(lazy, kernel, potential)
+        assert result.is_lazy
+        computed = result.copy().compute(progress_bar=False)
+
+    assert computed.array.shape == expected.array.shape
+    expected_array = asnumpy(expected.array)
+    np.testing.assert_allclose(
+        asnumpy(computed.array),
+        expected_array,
+        rtol=0,
+        atol=1e-5 * np.abs(expected_array).max(),
+    )
+
+
+@pytest.mark.parametrize(
+    "operation", ["apply_ctf", "diffraction_patterns"], ids=lambda name: name
+)
+@devices
+def test_lazy_waves_split_along_the_grid_by_auto_chunks_keep_several_blocks(
+    device, operation
+):
+    """Gathering the grid of a stack that dask chunked automatically leaves the
+    ensemble axes in several blocks, so the result is not one block that holds
+    the whole stack."""
+    import dask
+
+    from abtem.core.axes import OrdinalAxis
+    from abtem.core.backend import copy_to_device
+
+    rng = np.random.default_rng(0)
+    shape = (4, 3, 256, 256)
+    array = (rng.normal(size=shape) + 1j * rng.normal(size=shape)).astype(np.complex64)
+    kwargs = dict(
+        energy=100e3,
+        sampling=0.1,
+        ensemble_axes_metadata=[
+            OrdinalAxis(values=(0, 1, 2, 3)),
+            OrdinalAxis(values=(0, 1, 2)),
+        ],
+    )
+    apply = {
+        "apply_ctf": lambda waves: waves.apply_ctf(defocus=50, semiangle_cutoff=30),
+        "diffraction_patterns": lambda waves: waves.diffraction_patterns(
+            max_angle=None
+        ),
+    }[operation]
+    eager = Waves(copy_to_device(array, device), **kwargs)
+
+    with dask.config.set({"array.chunk-size": "1MiB"}):
+        lazy = Waves(
+            copy_to_device(da.from_array(array, chunks="auto"), device), **kwargs
+        )
+        assert lazy.array.numblocks[:2] == (1, 1)
+        assert lazy.array.numblocks[2:] != (1, 1)
+        result = apply(lazy)
+
+    assert result.array.numblocks[2:] == (1, 1)
+    assert all(n > 1 for n in result.array.numblocks[:2])
+    with abtem.config.set({"fft": "numpy"}):
+        expected = asnumpy(apply(eager).array)
+        computed = asnumpy(result.copy().compute(progress_bar=False).array)
+    np.testing.assert_allclose(
+        computed, expected, rtol=0, atol=1e-5 * np.abs(expected).max()
+    )
 
 
 @given(data=st.data(), potential=abtem_st.potential())
@@ -330,23 +472,17 @@ def test_images(data, lazy, device):
     max_angle=st.just("valid")
     | st.just("cutoff")
     | st.floats(min_value=10, max_value=100),
-    normalization=st.sampled_from(["intensity", "values"]),
 )
 @pytest.mark.parametrize("lazy", [True, False])
 @devices
-def test_downsample(data, max_angle, normalization, lazy, device):
+def test_downsample(data, max_angle, lazy, device):
     probe = data.draw(abtem_st.probe(device=device, allow_distribution=False))
     waves = probe.build(lazy=lazy)
     old_gpts = waves.gpts
     valid_gpts = waves.antialias_valid_gpts
     cutoff_gpts = waves.antialias_cutoff_gpts
-    old_mean_intensity = asnumpy(
-        waves.intensity().compute().array.mean(axis=(-2, -1))
-    )
 
-    downsampled_waves = waves.downsample(
-        max_angle=max_angle, normalization=normalization
-    )
+    downsampled_waves = waves.downsample(max_angle=max_angle)
 
     if isinstance(max_angle, float):
         assume(max_angle < 0.8 * max(downsampled_waves.cutoff_angles))
@@ -369,17 +505,152 @@ def test_downsample(data, max_angle, normalization, lazy, device):
     elif max_angle == "cutoff":
         assert downsampled_waves.gpts == cutoff_gpts
 
-    if normalization == "intensity":
-        assert_is_normalized(downsampled_waves)
-    elif normalization == "values":
-        # 'values' keeps the wave function's point values. The probe is band
-        # limited well inside the kept frequencies (assumed above), so by
-        # Parseval the cell-averaged intensity mean(|psi|^2) is independent of
-        # the sampling and must be unchanged.
-        new_mean_intensity = asnumpy(
-            downsampled_waves.intensity().compute().array.mean(axis=(-2, -1))
+    # a probe is normalized, and downsampling keeps it so
+    assert_is_normalized(downsampled_waves)
+
+
+@pytest.mark.parametrize("gpts", [None, (45, 45), (39, 41)])
+@devices
+def test_downsample_keeps_the_antialias_cutoff(gpts, device):
+    # a grid sampled differently along x and y: the pixel count within the
+    # antialias cutoff of the resampled waves still means the same angles when
+    # the new grid holds them, and is capped at its own grid otherwise
+    waves = abtem.Probe(
+        energy=100e3, semiangle_cutoff=20, gpts=(56, 64), extent=(10, 12), device=device
+    ).build(lazy=False)
+
+    downsampled = waves.downsample(gpts=gpts) if gpts else waves.downsample("cutoff")
+
+    assert downsampled.gpts != waves.gpts
+    expected = [
+        min(angle, nyquist)
+        for angle, nyquist in zip(
+            waves.cutoff_angles,
+            np.array(downsampled.gpts) // 2 * downsampled.angular_sampling,
         )
-        np.testing.assert_allclose(new_mean_intensity, old_mean_intensity, rtol=1e-4)
+    ]
+    assert downsampled.cutoff_angles == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("gpts", [(45, 45), (45, 50)])
+@devices
+def test_downsample_to_gpts_of_the_other_parity_keeps_the_cutoff_count(gpts, device):
+    # the pixel count within the antialias cutoff takes the parity of the grid
+    # the waves come from; (45, 45) and (45, 50) are not the parity of the (56, 64)
+    # grid, and the angles, the "cutoff" pattern and the bins of a
+    # FlexibleAnnularDetector keep the values that these calls have always given
+    waves = abtem.Probe(
+        energy=100e3, semiangle_cutoff=20, gpts=(56, 64), extent=(10, 12), device=device
+    ).build(lazy=False)
+
+    downsampled = waves.downsample(gpts=gpts)
+
+    assert downsampled.cutoff_angles == pytest.approx([66.62585871, 64.77514041])
+    assert downsampled.diffraction_patterns("cutoff").shape[-2:] == (37, 43)
+    assert abtem.FlexibleAnnularDetector().detect(downsampled).shape == (64, 1)
+
+
+@pytest.mark.parametrize("route", ["downsample", "detector"])
+@devices
+def test_resampling_onto_a_finer_grid_keeps_the_cap_of_the_coarser_grid(route, device):
+    # the content of waves resampled to (30, 40) ends at the edge of that grid, and
+    # resampling them onto the finer (45, 50) grid does not extend it
+    waves = abtem.Probe(
+        energy=100e3, semiangle_cutoff=20, gpts=(56, 64), extent=(10, 12), device=device
+    ).build(lazy=False)
+
+    if route == "downsample":
+        coarse = waves.downsample(gpts=(30, 40))
+    else:
+        coarse = abtem.WavesDetector(gpts=(30, 40)).detect(waves)
+    fine = coarse.downsample(gpts=(45, 50))
+
+    assert fine.antialias_cutoff_gpts == (30, 40)
+    assert fine.cutoff_angles == pytest.approx([55.52154893, 61.69060992])
+    assert fine.diffraction_patterns("cutoff").shape[-2:] == (31, 41)
+    assert fine.diffraction_patterns("valid").shape[-2:] == (21, 29)
+    assert abtem.FlexibleAnnularDetector().detect(fine).shape == (55, 1)
+
+
+@devices
+def test_resampled_waves_with_a_changed_extent_are_capped_at_their_grid(device):
+    # the pixels stay when the extent changes, and the cutoff stays within them
+    waves = abtem.Probe(
+        energy=100e3, semiangle_cutoff=20, gpts=(56, 64), extent=(10, 12), device=device
+    ).build(lazy=False)
+    fine = waves.downsample(gpts=(30, 40)).downsample(gpts=(45, 50))
+
+    fine.extent = (20, 24)
+
+    assert fine.antialias_cutoff_gpts == (45, 50)
+    assert fine.diffraction_patterns("cutoff").shape[-2:] == (45, 51)
+
+
+@devices
+def test_downsample_twice_keeps_the_antialias_cutoff(device):
+    waves = abtem.Probe(
+        energy=100e3, semiangle_cutoff=20, gpts=(56, 64), extent=(10, 12), device=device
+    ).build(lazy=False)
+
+    downsampled = waves.downsample("cutoff").downsample("cutoff")
+
+    assert downsampled.cutoff_angles == pytest.approx(waves.cutoff_angles)
+
+
+def _assert_cutoff_survives_tiling(source, resampled, repetitions):
+    # tiling changes the extent at fixed sampling, so the angles within the antialias
+    # cutoff stay those of the waves the resampled waves come from, up to the
+    # Nyquist angle of their own grid and the parity of the pixel count
+    tiled = resampled.tile(repetitions)
+
+    assert "adjusted_antialias_cutoff_gpts" not in tiled.metadata
+    expected = np.minimum(
+        source.cutoff_angles, np.array(tiled.gpts) // 2 * tiled.angular_sampling
+    )
+    assert tiled.cutoff_angles == pytest.approx(
+        expected, abs=max(tiled.angular_sampling)
+    )
+
+
+@pytest.mark.parametrize("repetitions", [(2, 2), (3, 1)])
+@pytest.mark.parametrize("gpts", [None, (45, 45), (39, 41)])
+@devices
+def test_tiling_downsampled_waves_keeps_the_antialias_cutoff(gpts, repetitions, device):
+    waves = abtem.Probe(
+        energy=100e3, semiangle_cutoff=20, gpts=(56, 64), extent=(10, 12), device=device
+    ).build(lazy=False)
+
+    downsampled = waves.downsample(gpts=gpts) if gpts else waves.downsample("cutoff")
+
+    _assert_cutoff_survives_tiling(waves, downsampled, repetitions)
+
+
+@pytest.mark.parametrize("repetitions", [(2, 3), (3, 1)])
+@devices
+def test_tiling_resampled_waves_of_a_detector_keeps_the_antialias_cutoff(
+    repetitions, device
+):
+    waves = abtem.Probe(
+        energy=100e3, semiangle_cutoff=20, gpts=(56, 64), extent=(10, 12), device=device
+    ).build(lazy=False)
+
+    resampled = abtem.WavesDetector(gpts=(20, 24)).detect(waves)
+
+    _assert_cutoff_survives_tiling(waves, resampled, repetitions)
+
+
+def test_waves_read_a_stored_adjusted_antialias_cutoff():
+    """Metadata stored by earlier versions holds the pixel count itself. The code
+    under test is device-independent metadata, so the test is not parametrised over
+    devices."""
+    waves = abtem.Waves(
+        np.zeros((38, 38), np.complex64),
+        energy=100e3,
+        extent=(5.43, 5.43),
+        metadata={"adjusted_antialias_cutoff_gpts": (26, 22)},
+    )
+
+    assert waves.antialias_cutoff_gpts == (26, 22)
 
 
 @given(
@@ -568,6 +839,215 @@ def test_tile(data, repetitions, renormalize, lazy, device):
             .array.sum((-2, -1))
         )
         assert np.allclose(old_sum, new_sum)
+
+
+@given(data=st.data())
+@lazy_params
+@devices
+def test_crop(data, lazy, device):
+    waves = data.draw(abtem_st.waves(lazy=lazy, device=device))
+    old_extent = waves.extent
+    old_energy = waves.energy
+    old_dtype = waves.array.dtype
+
+    half_extent = (old_extent[0] / 2, old_extent[1] / 2)
+    cropped = waves.crop(half_extent, centered=True)
+
+    assert np.allclose(cropped.extent, half_extent, atol=max(waves.sampling))
+    assert cropped.energy == old_energy
+    assert cropped.array.dtype == old_dtype
+    assert cropped.sampling == waves.sampling
+    assert_array_matches_laziness(cropped.array, lazy=lazy)
+    assert_array_matches_device(cropped.array, device=device)
+
+    # cropping to the full extent is a no-op on the array contents
+    full = waves.crop(old_extent, centered=True)
+    np.testing.assert_array_equal(
+        asnumpy(full.compute().array), asnumpy(waves.compute().array)
+    )
+
+
+def test_crop_raises_for_larger_extent():
+    import abtem
+
+    waves = abtem.Waves(
+        np.ones((16, 16), dtype=np.complex64), energy=200e3, sampling=(0.1, 0.1)
+    )
+    with pytest.raises(ValueError):
+        waves.crop((100.0, 100.0))
+
+
+def test_crop_raises_in_reciprocal_space():
+    import abtem
+
+    waves = abtem.Waves(
+        np.ones((16, 16), dtype=np.complex64), energy=200e3, sampling=(0.1, 0.1)
+    ).ensure_reciprocal_space()
+    with pytest.raises(NotImplementedError):
+        waves.crop((1.0, 1.0))
+
+
+def test_crop_centered_rejects_explicit_offset():
+    import abtem
+
+    waves = abtem.Waves(
+        np.ones((16, 16), dtype=np.complex64), energy=200e3, sampling=(0.1, 0.1)
+    )
+    with pytest.raises(ValueError):
+        waves.crop((1.0, 1.0), offset=(0.1, 0.1), centered=True)
+
+
+@given(data=st.data())
+@lazy_params
+@devices
+def test_window_boxcar_is_a_no_op(data, lazy, device):
+    waves = data.draw(abtem_st.waves(lazy=lazy, device=device))
+    windowed = waves.window("boxcar")
+    np.testing.assert_array_equal(
+        asnumpy(windowed.compute().array), asnumpy(waves.compute().array)
+    )
+
+
+@given(data=st.data())
+@lazy_params
+@devices
+def test_window_hann_tapers_to_the_edges(data, lazy, device):
+    waves = data.draw(abtem_st.waves(lazy=lazy, device=device, min_base_side=16))
+    windowed = waves.window("hann")
+    assert_array_matches_laziness(windowed.array, lazy=lazy)
+    assert windowed.array.dtype == waves.array.dtype
+    array = asnumpy(windowed.compute().array)
+    assert windowed.energy == waves.energy
+    # a Hann window is exactly zero at its first and last sample
+    np.testing.assert_allclose(array[..., 0, :], 0.0, atol=1e-6)
+    np.testing.assert_allclose(array[..., :, 0], 0.0, atol=1e-6)
+
+
+@given(data=st.data())
+@lazy_params
+def test_window_with_margin_matches_explicit_crop_then_window(data, lazy):
+    waves = data.draw(abtem_st.waves(lazy=lazy, device="cpu"))
+    margin = (waves.extent[0] / 4, waves.extent[1] / 4)
+
+    combined = waves.window("hann", margin=margin)
+    separate = waves.crop(
+        (waves.extent[0] - 2 * margin[0], waves.extent[1] - 2 * margin[1]),
+        centered=True,
+    ).window("hann")
+
+    np.testing.assert_allclose(
+        asnumpy(combined.compute().array), asnumpy(separate.compute().array)
+    )
+
+
+@devices
+def test_window_taper_is_kept_but_not_served_across_grids_or_precisions(
+    device, monkeypatch
+):
+    """Every exit plane of a thickness series is windowed with the same taper."""
+    from scipy.signal import windows
+
+    import abtem.waves as waves_module
+    from abtem.core.backend import get_array_module
+
+    monkeypatch.setattr(waves_module, "_window_tapers", None)
+    requested = []
+    get_window = windows.get_window
+
+    def counting(window, n, *args, **kwargs):
+        requested.append((window, n))
+        return get_window(window, n, *args, **kwargs)
+
+    monkeypatch.setattr(windows, "get_window", counting)
+    xp = get_array_module(device)
+
+    def waves(shape, dtype):
+        rng = np.random.default_rng(1)
+        array = (rng.random(shape) + 1j * rng.random(shape)).astype(dtype)
+        return abtem.Waves(xp.asarray(array), energy=200e3, sampling=(0.1, 0.1))
+
+    def reference(waves, window="hann"):
+        taper = np.outer(
+            get_window(window, waves.shape[0]), get_window(window, waves.shape[1])
+        )
+        return asnumpy(waves.array) * taper.astype(waves.array.real.dtype)
+
+    single = waves((24, 20), np.complex64)
+    first = single.window("hann")
+    count = len(requested)
+    again = single.window("hann")
+    assert len(requested) == count  # the second call took the kept taper
+    assert np.array_equal(asnumpy(first.array), asnumpy(again.array))
+    assert np.array_equal(asnumpy(first.array), reference(single))
+
+    # another grid, precision and window each get a taper of their own
+    for other in (waves((24, 22), np.complex64), waves((24, 20), np.complex128)):
+        windowed = other.window("hann")
+        assert windowed.array.dtype == other.array.dtype
+        assert np.array_equal(asnumpy(windowed.array), reference(other))
+    windowed = single.window("hamming")
+    assert np.array_equal(asnumpy(windowed.array), reference(single, "hamming"))
+
+    # the kept taper is not changed by the products
+    assert np.array_equal(asnumpy(single.window("hann").array), reference(single))
+
+
+def test_window_raises_in_reciprocal_space():
+    """A real-space taper multiplied into reciprocal-space waves would be wrong
+    without notice, so window refuses them, as crop does; a no-op window does not."""
+    waves = abtem.Waves(
+        np.ones((16, 16), dtype=np.complex64), energy=200e3, sampling=(0.1, 0.1)
+    ).ensure_reciprocal_space()
+    with pytest.raises(NotImplementedError):
+        waves.window("hann")
+    with pytest.raises(NotImplementedError):
+        waves.window("hann", margin=0.2)
+    assert waves.window(None) is waves
+
+
+def test_crop_raises_for_a_region_without_pixels_or_outside_the_waves():
+    waves = abtem.Waves(
+        np.ones((16, 16), dtype=np.complex64), energy=200e3, sampling=(0.1, 0.1)
+    )
+    with pytest.raises(ValueError, match="smaller than one grid point"):
+        waves.crop((0.01, 0.01))
+    with pytest.raises(ValueError, match="not within the waves"):
+        waves.crop((1.0, 1.0), offset=(-0.5, 0.0))
+    with pytest.raises(ValueError, match="not within the waves"):
+        waves.crop((1.0, 1.0), offset=(0.8, 0.0))
+
+
+def test_window_raises_for_a_margin_that_leaves_nothing():
+    waves = abtem.Waves(
+        np.ones((16, 16), dtype=np.complex64), energy=200e3, sampling=(0.1, 0.1)
+    )
+    for margin in (0.8, 1.0, -0.1):
+        with pytest.raises(ValueError):
+            waves.window("hann", margin=margin)
+
+
+@pytest.mark.parametrize("window", ["hann", ("tukey", 0.3), ("kaiser", 8.0)])
+def test_window_accepts_a_tuple_with_parameters(window):
+    from scipy.signal import windows
+
+    waves = abtem.Waves(
+        np.ones((16, 12), dtype=np.complex64), energy=200e3, sampling=(0.1, 0.1)
+    )
+    expected = np.outer(
+        windows.get_window(window, 16), windows.get_window(window, 12)
+    )
+    np.testing.assert_allclose(waves.window(window).array.real, expected, rtol=1e-6)
+
+
+def test_window_none_only_crops():
+    import abtem
+
+    waves = abtem.Waves(
+        np.ones((16, 16), dtype=np.complex64), energy=200e3, sampling=(0.1, 0.1)
+    )
+    windowed = waves.window(None, margin=0.4)
+    np.testing.assert_array_equal(asnumpy(windowed.array), 1.0)
+    assert windowed.array.shape == (8, 8)
 
 
 def _build_exit_plane_waves(device="cpu", exit_planes=1):
@@ -762,3 +1242,619 @@ def test_phase_shift_keeps_the_space_of_the_waves(
     atol = 100 * np.finfo(dtype).eps * np.abs(psi).max()
     for lazy, result in results.items():
         assert np.allclose(result, expected, rtol=0, atol=atol), f"lazy={lazy}"
+
+
+# automatic batches are sized by the chunk size; with 48 x 48 probes (18432 bytes
+# each), 6 slices and exit_planes=2 (the entrance and 3 more planes), a 12 x 20
+# scan and 4 planes: every axis of the output has a different length
+_BATCH_CHUNK_SIZE = 400_000
+_BATCH_SCAN = dict(gpts=(12, 20), start=(0, 0), end=(1, 1), fractional=True)
+
+
+_BATCH_ATOMS = ase.build.bulk("Si", cubic=True) * (1, 1, 2)
+
+
+def _batch_probe_and_potential(exit_planes):
+    potential = abtem.Potential(
+        _BATCH_ATOMS, gpts=48, slice_thickness=2, exit_planes=exit_planes
+    )
+    probe = abtem.Probe(energy=100e3, semiangle_cutoff=20)
+    probe.grid.match(potential)
+    return probe, potential
+
+
+def _largest_chunk_bytes(measurement):
+    chunk = tuple(max(c) for c in measurement.array.chunks)
+    return int(np.prod(chunk)) * measurement.array.dtype.itemsize
+
+
+@pytest.mark.parametrize(
+    "detector",
+    [abtem.WavesDetector(), abtem.PixelatedDetector(max_angle="full")],
+    ids=["waves", "pixelated"],
+)
+def test_auto_multislice_batch_holds_every_exit_plane(detector):
+    """CPU only: the automatic GPU batch is sized from the free memory, not from
+    dask.chunk-size."""
+    probe, potential = _batch_probe_and_potential(exit_planes=2)
+    assert potential.num_exit_planes == 4
+
+    with abtem.config.set({"dask.chunk-size": f"{_BATCH_CHUNK_SIZE} B"}):
+        scan = abtem.GridScan(**_BATCH_SCAN, potential=potential)
+        measurement = probe.scan(potential, scan=scan, detectors=detector, lazy=True)
+
+    assert measurement.array.shape[0] == 4
+    assert _largest_chunk_bytes(measurement) <= _BATCH_CHUNK_SIZE
+
+
+def test_auto_multislice_batch_holds_the_summed_output_of_several_detectors():
+    """CPU only: the automatic GPU batch is sized from the free memory, not from
+    dask.chunk-size.
+
+    With a single exit plane, detectors whose outputs together exceed one wave
+    (here 1.5 waves per position) also shrink the automatic batch.
+    """
+    probe, potential = _batch_probe_and_potential(exit_planes=None)
+    assert potential.num_exit_planes == 1
+    detectors = [abtem.WavesDetector(), abtem.PixelatedDetector(max_angle="full")]
+
+    with abtem.config.set({"dask.chunk-size": f"{_BATCH_CHUNK_SIZE} B"}):
+        scan = abtem.GridScan(**_BATCH_SCAN, potential=potential)
+        measurements = probe.scan(potential, scan=scan, detectors=detectors, lazy=True)
+
+    assert sum(_largest_chunk_bytes(m) for m in measurements) <= _BATCH_CHUNK_SIZE
+
+
+def test_auto_multislice_batch_holds_every_exit_plane_of_every_energy():
+    """CPU only: the automatic GPU batch is sized from the free memory, not from
+    dask.chunk-size.
+
+    The pixels of a multi-energy ensemble are those of its highest energy.
+    """
+    probe, potential = _batch_probe_and_potential(exit_planes=2)
+    probe.energy = [80e3, 200e3]
+    assert potential.num_exit_planes == 4
+
+    with abtem.config.set({"dask.chunk-size": f"{_BATCH_CHUNK_SIZE} B"}):
+        scan = abtem.GridScan(**_BATCH_SCAN, potential=potential)
+        measurement = probe.scan(
+            potential,
+            scan=scan,
+            detectors=abtem.PixelatedDetector(max_angle=200),
+            lazy=True,
+        )
+
+    assert measurement.array.shape[:3] == (4, 12, 20)
+    assert _largest_chunk_bytes(measurement) <= _BATCH_CHUNK_SIZE
+
+
+@pytest.mark.parametrize(
+    "detector",
+    [abtem.WavesDetector(), abtem.AnnularDetector(30, 90)],
+    ids=["waves", "annular"],
+)
+def test_auto_multislice_batch_does_not_change_the_values(detector):
+    probe, potential = _batch_probe_and_potential(exit_planes=2)
+    scan = abtem.GridScan(**_BATCH_SCAN, potential=potential)
+
+    expected = probe.scan(
+        potential, scan=scan, detectors=detector, max_batch=len(scan), lazy=True
+    )
+    with abtem.config.set({"dask.chunk-size": f"{_BATCH_CHUNK_SIZE} B"}):
+        measured = probe.scan(potential, scan=scan, detectors=detector, lazy=True)
+
+    assert measured.array.numblocks != expected.array.numblocks
+    np.testing.assert_allclose(
+        asnumpy(measured.compute().array),
+        asnumpy(expected.compute().array),
+        rtol=1e-5,
+        atol=1e-5 * float(np.abs(asnumpy(expected.array)).max()),
+    )
+
+
+@pytest.mark.parametrize("exit_planes, max_batch", [(2, 5), (None, 5), (None, "auto")])
+def test_multislice_batch_without_the_auto_exit_plane_rule_is_unchanged(
+    exit_planes, max_batch
+):
+    """The output blocks follow the probe blocks of the same ``max_batch`` when it
+    is explicit or when there is a single exit plane.
+
+    CPU only: the automatic GPU batch is sized from the free memory, not from
+    dask.chunk-size.
+    """
+    probe, potential = _batch_probe_and_potential(exit_planes=exit_planes)
+
+    with abtem.config.set({"dask.chunk-size": f"{_BATCH_CHUNK_SIZE} B"}):
+        scan = abtem.GridScan(**_BATCH_SCAN, potential=potential)
+        probes = probe.build(scan=scan, lazy=True, max_batch=max_batch)
+        measurement = probe.scan(
+            potential,
+            scan=scan,
+            detectors=abtem.WavesDetector(),
+            max_batch=max_batch,
+            lazy=True,
+        )
+
+    assert measurement.array.chunks[-4:-2] == probes.array.chunks[:2]
+
+
+def _synthetic_transition_potential(potential, num_transitions=1):
+    # a synthetic transition potential stands in for GPAW
+    rng = np.random.default_rng(0)
+    shape = (num_transitions,) + potential.gpts
+    array = rng.standard_normal(shape) + 1j * rng.standard_normal(shape)
+    return TransitionPotentialArray(
+        Z=14,
+        array=array.astype(np.complex64),
+        energy=100e3,
+        extent=potential.extent,
+        ensemble_axes_metadata=[OrdinalAxis(values=tuple(range(num_transitions)))],
+        metadata={"Z": 14, "n": 1, "l": 0},
+    )
+
+
+def test_auto_transition_potential_scan_batch_holds_every_exit_plane():
+    """CPU only: the automatic GPU batch is sized from the free memory, not from
+    dask.chunk-size."""
+    probe, potential = _batch_probe_and_potential(exit_planes=2)
+    assert potential.num_exit_planes == 4
+
+    with abtem.config.set({"dask.chunk-size": f"{_BATCH_CHUNK_SIZE} B"}):
+        scan = abtem.GridScan(**_BATCH_SCAN, potential=potential)
+        measurement = probe.transition_potential_scan(
+            potential,
+            _synthetic_transition_potential(potential),
+            scan=scan,
+            detectors=abtem.WavesDetector(),
+            sites=_BATCH_ATOMS[:2],
+            lazy=True,
+        )
+
+    assert 4 in measurement.array.shape
+    assert _largest_chunk_bytes(measurement) <= _BATCH_CHUNK_SIZE
+
+
+def test_auto_plane_wave_ensemble_batch_holds_every_exit_plane():
+    """CPU only: the automatic GPU batch is sized from the free memory, not from
+    dask.chunk-size."""
+    _, potential = _batch_probe_and_potential(exit_planes=2)
+    # 7 tilts, the exit planes and the 48 x 48 grid differ in length
+    plane_wave = abtem.PlaneWave(energy=100e3, tilt=(uniform(0, 5, 7), 0))
+
+    with abtem.config.set({"dask.chunk-size": f"{_BATCH_CHUNK_SIZE} B"}):
+        measurement = plane_wave.multislice(potential, lazy=True)
+
+    assert measurement.array.shape[:2] == (4, 7)
+    assert _largest_chunk_bytes(measurement) <= _BATCH_CHUNK_SIZE
+
+
+@pytest.mark.parametrize(
+    "detector",
+    [abtem.AnnularDetector(30, 90), abtem.FlexibleAnnularDetector()],
+    ids=["annular", "flexible"],
+)
+def test_auto_multislice_batch_of_an_integrating_detector_ignores_the_exit_planes(
+    detector,
+):
+    """The output of an integrating detector is a few numbers per plane, so the
+    probe blocks are those of a potential without exit planes.
+
+    CPU only: the automatic GPU batch is sized from the free memory, not from
+    dask.chunk-size.
+    """
+    probe, potential = _batch_probe_and_potential(exit_planes=2)
+    assert potential.num_exit_planes == 4
+
+    with abtem.config.set({"dask.chunk-size": f"{_BATCH_CHUNK_SIZE} B"}):
+        scan = abtem.GridScan(**_BATCH_SCAN, potential=potential)
+        probes = probe.build(scan=scan, lazy=True)
+        measurement = probe.scan(potential, scan=scan, detectors=detector, lazy=True)
+
+    assert measurement.array.shape[0] == 4
+    assert measurement.array.chunks[1:3] == probes.array.chunks[:2]
+
+
+@lazy_params
+@devices
+@pytest.mark.parametrize(
+    "transform",
+    [
+        lambda waves: waves.apply_ctf(defocus=50, semiangle_cutoff=30),
+        lambda waves: waves.normalize(),
+    ],
+    ids=["apply_ctf", "normalize"],
+)
+@pytest.mark.parametrize("item, increasing", _REVERSED_SCANS)
+def test_a_transform_of_reversed_waves_keeps_their_order_and_axes(
+    transform, item, increasing, lazy, device
+):
+    waves = _scanned_waves(device, lazy)
+
+    result = transform(waves[item])
+    expected = transform(waves)[item]
+
+    assert type(result) is Waves
+    assert [type(axis) for axis in result.ensemble_axes_metadata] == [ScanAxis] * 2
+    assert result.ensemble_axes_metadata == expected.ensemble_axes_metadata
+    expected_array = asnumpy(expected.copy().compute().array)
+    np.testing.assert_allclose(
+        asnumpy(result.copy().compute().array),
+        expected_array,
+        rtol=0,
+        atol=1e-6 * np.ptp(np.abs(expected_array)),
+    )
+
+
+def _scan_setup(device, lazy, frozen_phonons=False, exit_planes=None, line=False):
+    """A probe scan over a potential of two Si cells, and the scanned waves: the
+    scan of 7 by 5 positions (unequal, so a swapped axis fails) in lazy chunks of 3
+    and 2 positions, which a reversed axis crosses."""
+    atoms = ase.build.bulk("Si", cubic=True) * (1, 1, 2)
+    if frozen_phonons:
+        atoms = abtem.FrozenPhonons(
+            atoms, num_configs=2, sigmas=0.05, seed=1, ensemble_mean=False
+        )
+    potential = abtem.Potential(
+        atoms,
+        gpts=(48, 40),
+        slice_thickness=2.7,
+        exit_planes=exit_planes,
+        device=device,
+    )
+    probe = abtem.Probe(energy=100e3, semiangle_cutoff=20, device=device)
+    probe.grid.match(potential)
+    if line:
+        scan = abtem.LineScan(
+            start=(0, 0), end=(potential.extent[0], 0), gpts=7, endpoint=False
+        )
+    else:
+        scan = abtem.GridScan(
+            start=(0, 0), end=potential.extent, gpts=(7, 5), endpoint=False
+        )
+    waves = probe.build(scan, lazy=lazy)
+    if lazy:
+        waves = waves.rechunk((3, 2, -1, -1)[: len(scan.shape)] + (-1, -1))
+    return potential, waves
+
+
+# (index of a reversed scan of 7 by 5 positions, index of the same positions in
+# increasing order)
+_SCAN_7_BY_5 = [
+    ((_REVERSED,), (_FULL,)),
+    ((_FULL, _REVERSED), (_FULL, _FULL)),
+    ((_REVERSED, _REVERSED), (_FULL, _FULL)),
+    ((np.arange(7)[::-1],), (_FULL,)),
+    ((slice(None, None, -3), _FULL), (slice(0, None, 3), _FULL)),
+    ((_FULL, [3, 1]), (_FULL, slice(1, None, 2))),
+]
+
+_DETECTOR_MIXES = {
+    "annular": lambda: [abtem.AnnularDetector(30, 60)],
+    "annular+pixelated": lambda: [
+        abtem.AnnularDetector(30, 60),
+        abtem.PixelatedDetector(max_angle=60),
+    ],
+    "pixelated+annular": lambda: [
+        abtem.PixelatedDetector(max_angle=60),
+        abtem.AnnularDetector(30, 60),
+    ],
+    "pixelated": lambda: [abtem.PixelatedDetector(max_angle=60)],
+    "waves": lambda: [abtem.WavesDetector()],
+    "flexible": lambda: [abtem.FlexibleAnnularDetector(step_size=10, outer=60)],
+    "segmented+annular": lambda: [
+        abtem.SegmentedDetector(nbins_radial=2, nbins_azimuthal=4, inner=30, outer=60),
+        abtem.AnnularDetector(30, 60),
+    ],
+}
+
+
+def _multislice(waves, potential, detectors):
+    outputs = waves.multislice(potential, detectors=detectors)
+    return outputs if isinstance(outputs, list) else [outputs]
+
+
+def _assert_outputs_match(outputs, expected_outputs):
+    for output, expected in zip(outputs, expected_outputs, strict=True):
+        assert type(output) is type(expected)
+        assert output.shape == expected.shape
+        for axis, expected_axis in zip(
+            output.axes_metadata, expected.axes_metadata, strict=True
+        ):
+            assert type(axis) is type(expected_axis)
+            if isinstance(axis, LinearAxis):
+                assert axis.sampling == pytest.approx(expected_axis.sampling)
+                assert axis.offset == pytest.approx(expected_axis.offset)
+            else:
+                assert axis == expected_axis
+        expected_array = asnumpy(expected.copy().compute().array)
+        np.testing.assert_allclose(
+            asnumpy(output.copy().compute().array),
+            expected_array,
+            rtol=0,
+            atol=1e-6 * np.ptp(np.abs(expected_array)),
+        )
+
+
+def _assert_multislice_of_reversed_waves(setup, detectors, item, increasing):
+    """Each output of a multislice of reversed waves that reduces the scan to the
+    axes of images or line profiles is that of the waves in increasing order; every
+    other output keeps the order of the indexed waves, whatever else the detector
+    list holds."""
+    potential, waves = setup
+
+    outputs = _multislice(waves[item], potential, detectors)
+
+    expected = [
+        (
+            reduced
+            if isinstance(d, abtem.AnnularDetector)
+            # the multislice puts its own ensemble axes before those of the waves
+            else kept[
+                (_FULL,) * (len(kept.ensemble_shape) - len(waves.ensemble_shape)) + item
+            ]
+        )
+        for d, reduced, kept in zip(
+            detectors,
+            _multislice(waves[increasing], potential, detectors),
+            _multislice(waves, potential, detectors),
+            strict=True,
+        )
+    ]
+    _assert_outputs_match(outputs, expected)
+
+
+@lazy_params
+@devices
+@pytest.mark.parametrize("mix", _DETECTOR_MIXES)
+@pytest.mark.parametrize("item, increasing", _SCAN_7_BY_5[:2])
+def test_multislice_of_reversed_waves_follows_the_detector_mix(
+    mix, item, increasing, lazy, device
+):
+    setup = _scan_setup(device, lazy)
+
+    _assert_multislice_of_reversed_waves(
+        setup, _DETECTOR_MIXES[mix](), item, increasing
+    )
+
+
+@lazy_params
+@devices
+@pytest.mark.parametrize("item, increasing", _SCAN_7_BY_5)
+def test_multislice_of_reversed_waves_follows_the_indexing(
+    item, increasing, lazy, device
+):
+    setup = _scan_setup(device, lazy)
+
+    _assert_multislice_of_reversed_waves(
+        setup, _DETECTOR_MIXES["annular+pixelated"](), item, increasing
+    )
+
+
+@lazy_params
+@devices
+@pytest.mark.parametrize(
+    "frozen_phonons, exit_planes",
+    [(True, None), (False, 1), (True, 1)],
+    ids=["frozen_phonons", "exit_planes", "frozen_phonons+exit_planes"],
+)
+def test_multislice_of_reversed_waves_with_ensemble_axes_before_the_scan(
+    frozen_phonons, exit_planes, lazy, device
+):
+    setup = _scan_setup(device, lazy, frozen_phonons, exit_planes)
+    item, increasing = _SCAN_7_BY_5[2]
+
+    _assert_multislice_of_reversed_waves(
+        setup, _DETECTOR_MIXES["annular+pixelated"](), item, increasing
+    )
+
+
+@lazy_params
+@devices
+@pytest.mark.parametrize("mix", ["annular", "annular+pixelated", "pixelated"])
+def test_multislice_of_a_reversed_line_scan(mix, lazy, device):
+    setup = _scan_setup(device, lazy, line=True)
+
+    _assert_multislice_of_reversed_waves(
+        setup, _DETECTOR_MIXES[mix](), (_REVERSED,), (_FULL,)
+    )
+
+
+@lazy_params
+@devices
+def test_multislice_of_reversed_waves_returns_the_list_type_of_increasing_waves(
+    lazy, device
+):
+    potential, waves = _scan_setup(device, lazy)
+    detectors = _DETECTOR_MIXES["annular+pixelated"]()
+
+    outputs = waves[_REVERSED].multislice(potential, detectors=detectors)
+
+    assert type(outputs) is type(waves.multislice(potential, detectors=detectors))
+    if lazy:
+        outputs.compute()
+
+
+# (selection of a single scan position through a reversal, the same position
+# selected in increasing order)
+_SINGLE_POSITIONS = {
+    "reversed_then_first": (lambda w: w[::-1][:1], lambda w: w[-1:]),
+    "reversed_slice": (lambda w: w[3:2:-1], lambda w: w[3:4]),
+    "reversed_then_index_array": (lambda w: w[::-1][[0]], lambda w: w[-1:]),
+}
+
+
+@lazy_params
+@devices
+@pytest.mark.parametrize(
+    "transform",
+    [
+        lambda waves: abtem.PixelatedDetector(max_angle=60).detect(waves),
+        lambda waves: abtem.AnnularDetector(30, 60).detect(waves),
+        lambda waves: waves.apply_ctf(defocus=50, semiangle_cutoff=30),
+    ],
+    ids=["pixelated", "annular", "apply_ctf"],
+)
+@pytest.mark.parametrize("selection", _SINGLE_POSITIONS)
+def test_a_single_position_selected_through_a_reversal_is_not_reversed(
+    selection, transform, lazy, device
+):
+    select, increasing = _SINGLE_POSITIONS[selection]
+    waves = _scanned_waves(device, lazy)
+
+    selected = select(waves)
+
+    assert selected.ensemble_axes_metadata[0].sampling > 0
+    _assert_outputs_match([transform(selected)], [transform(increasing(waves))])
+
+
+@lazy_params
+@devices
+@pytest.mark.parametrize(
+    "detectors, kept",
+    [
+        # without a potential, the scan shifts the waves and puts its own axes
+        # before those of the waves
+        (None, (_FULL, _FULL, _REVERSED)),
+        (lambda: abtem.PixelatedDetector(max_angle=60), (_FULL, _FULL, _REVERSED)),
+        # the detector reduces the axes of the scan, the first scan axes, and
+        # leaves those of the waves as ensemble axes
+        (lambda: abtem.AnnularDetector(30, 60), (_REVERSED,)),
+    ],
+    ids=["shifted", "pixelated", "annular"],
+)
+def test_a_scan_of_reversed_waves_keeps_their_order(detectors, kept, lazy, device):
+    potential, waves = _scan_setup(device, lazy)
+    scan = abtem.GridScan(start=(0, 0), end=(1, 1), gpts=(2, 3), endpoint=False)
+
+    def scanned(waves):
+        if detectors is None:
+            return waves.scan(scan)
+        return waves.scan(scan, potential=potential, detectors=detectors())
+
+    _assert_outputs_match([scanned(waves[_REVERSED])], [scanned(waves)[kept]])
+
+
+@lazy_params
+@devices
+@pytest.mark.parametrize(
+    "detector, expected",
+    [
+        (lambda: abtem.PixelatedDetector(max_angle=60), lambda m: m[_REVERSED]),
+        # the detector reduces the reversed scan, the first one, to images in
+        # increasing order and leaves the second scan as it is
+        (lambda: abtem.AnnularDetector(30, 60), lambda m: m),
+    ],
+    ids=["pixelated", "annular"],
+)
+def test_detecting_reversed_waves_of_two_nested_scans(detector, expected, lazy, device):
+    _, waves = _scan_setup(device, lazy)
+    nested = waves.scan(
+        abtem.GridScan(start=(0, 0), end=(1, 1), gpts=(2, 3), endpoint=False)
+    )
+
+    _assert_outputs_match(
+        [detector().detect(nested[_REVERSED])], [expected(detector().detect(nested))]
+    )
+
+
+@lazy_params
+@devices
+@pytest.mark.parametrize("item", [_FULL, slice(1, 4), slice(None, None, 2)])
+def test_multislice_of_waves_in_increasing_order_is_unchanged_by_the_reversal_hook(
+    item, lazy, device, monkeypatch
+):
+    potential, waves = _scan_setup(device, lazy)
+    detectors = _DETECTOR_MIXES["annular+pixelated"]()
+
+    outputs = _multislice(waves[item], potential, detectors)
+    monkeypatch.setattr(Waves, "apply_transform", ArrayObject.apply_transform)
+    expected = _multislice(waves[item], potential, detectors)
+
+    for output, expected_output in zip(outputs, expected, strict=True):
+        assert output.axes_metadata == expected_output.axes_metadata
+        np.testing.assert_array_equal(
+            asnumpy(output.copy().compute().array),
+            asnumpy(expected_output.copy().compute().array),
+        )
+
+
+@pytest.mark.parametrize("normalize", [False, True], ids=["values", "normalized"])
+@pytest.mark.parametrize("lazy", [False, True], ids=["eager", "lazy"])
+def test_downsample_keeps_the_normalization_of_the_waves(normalize, lazy):
+    # Downsampling used to preserve the pixel values of every wave, so the diffraction
+    # patterns of a downsampled probe or normalized plane wave summed to
+    # (N_new / N_old)^2 instead of one.
+    old_gpts, new_gpts = (64, 64), (32, 32)
+    waves = abtem.PlaneWave(
+        energy=100e3, gpts=old_gpts, extent=10.0, normalize=normalize
+    ).build(lazy=lazy)
+
+    downsampled = waves.downsample(gpts=new_gpts)
+    detected = abtem.WavesDetector(gpts=new_gpts).detect(waves)
+
+    for result in (downsampled, detected):
+        result = result.compute() if lazy else result
+        assert result.metadata["normalization"] == waves.metadata["normalization"]
+        assert_is_normalized(result)
+        # the wave still has the normalization of its builder, on the new grid
+        expected = 1 / np.prod(new_gpts) if normalize else 1.0
+        np.testing.assert_allclose(np.abs(result.array), expected, rtol=1e-4)
+
+
+@pytest.mark.parametrize("lazy", [False, True], ids=["eager", "lazy"])
+def test_downsample_normalization_is_deprecated_but_honoured(lazy):
+    # downsample(normalization=...) is in v1.0.11: it warns and still decides what
+    # is preserved, so 'values' keeps the pixel values of a normalized probe-like wave
+    # and 'amplitude' its total amplitude
+    waves = abtem.PlaneWave(
+        energy=100e3, gpts=(64, 64), extent=10.0, normalize=True
+    ).build(lazy=lazy)
+
+    def downsampled(**kwargs):
+        result = waves.downsample(gpts=(32, 32), **kwargs)
+        return np.abs(np.asarray(result.compute().array if lazy else result.array))
+
+    default = downsampled()
+    with pytest.warns(FutureWarning, match="normalization.*deprecated") as record:
+        values = downsampled(normalization="values")
+    # the warning points at the caller of downsample
+    assert [w.filename for w in record] == [__file__]
+    with pytest.warns(FutureWarning, match="normalization.*deprecated"):
+        amplitude = downsampled(normalization="amplitude")
+
+    np.testing.assert_allclose(amplitude, default, rtol=1e-5)
+    # 'values' keeps the pixel values of the 64 x 64 wave, 'amplitude' scales them
+    np.testing.assert_allclose(values, 1 / 64**2, rtol=1e-4)
+    np.testing.assert_allclose(amplitude, 1 / 32**2, rtol=1e-4)
+
+    # v1.0.11 also took 'intensity', which fft_interpolate treats as 'amplitude'
+    with pytest.warns(FutureWarning, match="normalization.*deprecated"):
+        intensity = downsampled(normalization="intensity")
+    np.testing.assert_allclose(intensity, amplitude, rtol=1e-12)
+
+    with pytest.warns(FutureWarning), pytest.raises(ValueError, match="not recognized"):
+        waves.downsample(gpts=(32, 32), normalization="nonsense")
+
+
+def test_downsample_without_the_normalization_argument_does_not_warn():
+    waves = abtem.PlaneWave(energy=100e3, gpts=(64, 64), extent=10.0).build(lazy=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        waves.downsample(gpts=(32, 32))
+
+
+def test_normalize_labels_the_waves_as_a_normalized_builder_does():
+    # normalize() left the label 'values', so diffraction_patterns() divided by the
+    # number of pixels once more and its intensity summed to 1 / N^2
+    waves = abtem.PlaneWave(energy=100e3, gpts=32, extent=10.0).build(lazy=False)
+    assert waves.metadata["normalization"] == "values"
+
+    normalized = waves.normalize()
+
+    assert normalized.metadata["normalization"] == "reciprocal_space"
+    assert_is_normalized(normalized)
+    np.testing.assert_allclose(
+        normalized.diffraction_patterns(max_angle=None).array,
+        waves.diffraction_patterns(max_angle=None).array,
+        atol=1e-6,
+    )

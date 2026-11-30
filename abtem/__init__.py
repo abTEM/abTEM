@@ -18,10 +18,19 @@ from abtem.detectors import (
     AnnularDetector,
     FlexibleAnnularDetector,
     PixelatedDetector,
+    RadialSensitivity,
     SegmentedDetector,
     SpectralAnnularDetector,
     SpectralSlitDetector,
     WavesDetector,
+    WindowedPixelatedDetector,
+)
+from abtem.ebsd import (
+    EBSD,
+    BackscatterDetector,
+    EBSDPatternImages,
+    EBSDReferencePattern,
+    ReferencePatternImages,
 )
 from abtem.inelastic.core_loss import TransitionPotentialArray
 from abtem.inelastic.phonons import (
@@ -79,7 +88,9 @@ __all__ = [
     "SegmentedDetector",
     "FlexibleAnnularDetector",
     "PixelatedDetector",
+    "WindowedPixelatedDetector",
     "WavesDetector",
+    "RadialSensitivity",
     "Images",
     "DiffractionPatterns",
     "RealSpaceLineProfiles",
@@ -118,5 +129,10 @@ __all__ = [
     "transfer",
     "BlochWaves",
     "StructureFactor",
+    "EBSD",
+    "EBSDReferencePattern",
+    "BackscatterDetector",
+    "EBSDPatternImages",
+    "ReferencePatternImages",
     "StructureFactorArray",
 ]

@@ -18,6 +18,8 @@ where GPAW is not installed (CI). The last test needs GPAW.
 
 import gc
 import os
+import subprocess
+import sys
 import weakref
 from types import SimpleNamespace
 
@@ -163,6 +165,117 @@ def test_a_single_path_builds_eagerly(fake_gpaw):
     _assert_equal(
         potential.build(lazy=False), potential.build().compute(scheduler="synchronous")
     )
+
+
+def test_an_attribute_error_from_reading_a_single_path_is_raised(
+    fake_gpaw, monkeypatch
+):
+    """``generate_slices`` reads a path without an ensemble axis; an
+    ``AttributeError`` from that read reaches the caller unchanged."""
+    fake = gpaw_module.GPAW
+
+    def without_charge_coefficients(*args, **kwargs):
+        calculator = fake(*args, **kwargs)
+        del calculator.density.Q_aL
+        return calculator
+
+    monkeypatch.setattr(gpaw_module, "GPAW", without_charge_coefficients)
+    potential = GPAWPotential("a.gpw", gpts=GPTS)
+
+    with pytest.raises(AttributeError, match="compensation charge coefficients"):
+        potential.build(lazy=False)
+
+
+def test_lazy_reads_compare_by_path_without_reading(fake_gpaw, monkeypatch):
+    """A path is held as a delayed read keyed by the resolved path, so `==`
+    decides without reading the file: equal for the same file however it is
+    spelled (and for a copy), and undecided for different files."""
+    from abtem.core.utils import LazyComparisonError
+
+    reads = []
+    read = gpaw_module.GPAW
+    monkeypatch.setattr(
+        gpaw_module,
+        "GPAW",
+        lambda *args, **kwargs: reads.append(args) or read(*args, **kwargs),
+    )
+    potential = GPAWPotential("a.gpw", gpts=GPTS)
+
+    assert potential == potential.copy()
+    assert potential == GPAWPotential("a.gpw", gpts=GPTS)
+    assert potential == GPAWPotential("./a.gpw", gpts=GPTS)
+    with pytest.raises(LazyComparisonError):
+        potential == GPAWPotential("b.gpw", gpts=GPTS)
+    assert reads == []
+
+
+def test_a_path_list_equals_itself_without_reading(fake_gpaw, monkeypatch):
+    """A list of paths is held as a list of delayed reads. The potential, and a
+    crystal of it, equal themselves without reading a file."""
+    reads = []
+    read = gpaw_module.GPAW
+    monkeypatch.setattr(
+        gpaw_module,
+        "GPAW",
+        lambda *args, **kwargs: reads.append(args) or read(*args, **kwargs),
+    )
+    potential = GPAWPotential(["a.gpw", "b.gpw"], gpts=GPTS)
+    crystal = CrystalPotential(potential, repetitions=(2, 1, 1))
+
+    assert potential == potential
+    assert not potential != potential
+    assert crystal == crystal
+    assert reads == []
+
+
+def test_a_path_list_equals_its_copy_without_reading(fake_gpaw, monkeypatch):
+    """A list of paths is held as a list of delayed reads, which are compared by
+    key: the potential, and a crystal of it, equal their copies and one built
+    alike, and differ undecidedly from another list, without reading a file."""
+    from abtem.core.utils import LazyComparisonError
+
+    reads = []
+    read = gpaw_module.GPAW
+    monkeypatch.setattr(
+        gpaw_module,
+        "GPAW",
+        lambda *args, **kwargs: reads.append(args) or read(*args, **kwargs),
+    )
+    potential = GPAWPotential(["a.gpw", "b.gpw"], gpts=GPTS)
+    crystal = CrystalPotential(potential, repetitions=(2, 1, 1))
+
+    assert potential == potential.copy()
+    assert potential == GPAWPotential(["a.gpw", "b.gpw"], gpts=GPTS)
+    assert crystal == crystal.copy()
+    with pytest.raises(LazyComparisonError):
+        potential == GPAWPotential(["a.gpw", "c.gpw"], gpts=GPTS)
+    assert reads == []
+
+
+@pytest.mark.parametrize("paths", [["a.gpw"], ["a.gpw", "b.gpw"]])
+def test_loaded_calculators_compare_by_value(fake_gpaw, paths):
+    """A potential from loaded calculators (one, or a list) equals its copy and
+    one built from the same calculators; calculators with another valence
+    potential or another xc differ, and a list mixing a path and a calculator
+    equals its copy."""
+    import dataclasses
+
+    def potential(calculators):
+        return GPAWPotential(calculators, gpts=GPTS)
+
+    calculators = [_loaded(path) for path in paths]
+    held = calculators[0] if len(calculators) == 1 else calculators
+    reference = potential(held)
+
+    assert reference == reference.copy()
+    assert reference == potential(held)
+    assert calculators[0] == _loaded(paths[0])
+    assert calculators[0] != dataclasses.replace(calculators[0], setup_xc="LDA")
+    if len(paths) == 2:
+        assert reference != potential([calculators[0], _loaded("c.gpw")])
+
+    mixed = potential(["a.gpw", _loaded("b.gpw")])
+    assert mixed == mixed.copy()
 
 
 def _single_calculator(kind):
@@ -584,3 +697,35 @@ def test_a_crystal_of_a_frozen_phonon_gpaw_unit_simulates_as_it_builds(
     result = result.compute(scheduler="synchronous") if lazy else result
 
     _assert_equal(result, expected)
+
+
+def test_a_broken_gpaw_install_is_reported_with_its_import_error(tmp_path):
+    # the import guard runs once per process: a stand-in `gpaw` that fails to
+    # import a missing module, in a fresh one
+    (tmp_path / "gpaw").mkdir()
+    (tmp_path / "gpaw" / "__init__.py").write_text("import _missing_dependency\n")
+    code = (
+        "from abtem.potentials.gpaw import GPAWPotential\n"
+        "try:\n"
+        "    GPAWPotential('a.gpw')\n"
+        "except RuntimeError as error:\n"
+        "    print(type(error.__cause__).__name__, error.__cause__.name)\n"
+    )
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(
+            [str(tmp_path)] + [p for p in [os.environ.get("PYTHONPATH")] if p]
+        ),
+    }
+    result = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, timeout=120
+    )
+    assert result.returncode == 0, result.stderr.decode()
+    assert result.stdout.decode().strip() == "ModuleNotFoundError _missing_dependency"
+
+
+def test_a_missing_gpaw_is_reported_when_paths_are_read_as_atoms(monkeypatch):
+    monkeypatch.setitem(sys.modules, "gpaw", None)
+    monkeypatch.setitem(sys.modules, "gpaw.io", None)
+    with pytest.raises(ImportError, match="gpaw"):
+        AtomsEnsemble(["a.gpw", "b.gpw"])
