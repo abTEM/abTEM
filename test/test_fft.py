@@ -382,10 +382,6 @@ class _FakeCupy:
     class ndarray:
         shape = (8, 8)
 
-    class empty_ndarray(ndarray):
-        shape = (0, 8, 8)
-        dtype = np.dtype(np.float32)
-
     def __init__(self):
         self._local = threading.local()
         self.calls = []
@@ -524,12 +520,31 @@ def test_cupy_fft_dispatch_bounds_the_cache_in_the_thread_that_transforms(fake_c
     assert fake_cupy.calls == [("MainThread", bound), ("worker", bound)]
 
 
-def test_cupy_fft_of_an_empty_array_is_empty_without_calling_cupy(fake_cupy):
-    # CuPy raises "Invalid number of FFT data points (0)" for any axis of length 0
-    result = abtem_fft.fft2(fake_cupy.empty_ndarray())
+@pytest.mark.parametrize(
+    "dtype, expected",
+    [
+        (np.bool_, np.complex128),
+        (np.int8, np.complex128),
+        (np.int16, np.complex128),
+        (np.float16, np.complex64),
+        (np.float32, np.complex64),
+        (np.float64, np.complex128),
+        (np.complex64, np.complex64),
+        (np.complex128, np.complex128),
+    ],
+)
+def test_cupy_fft_of_an_empty_array_is_empty_without_calling_cupy(
+    fake_cupy, dtype, expected
+):
+    # CuPy raises "Invalid number of FFT data points (0)" for any axis of length 0;
+    # the dtype is the one CuPy gives a non-empty array of the dtype
+    x = type("empty_ndarray", (fake_cupy.ndarray,), {"shape": (0, 8, 8)})()
+    x.dtype = np.dtype(dtype)
+
+    result = abtem_fft.fft2(x)
 
     assert result.shape == (0, 8, 8)
-    assert result.dtype == np.complex64
+    assert result.dtype == expected
     assert fake_cupy.calls == []
 
 
@@ -616,17 +631,19 @@ def test_lazy_fft_of_an_array_split_along_the_transformed_axes(
 
 @pytest.mark.parametrize("shape", [(0, 16, 16), (0, 1, 16, 16), (3, 0, 16, 16)])
 @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
-def test_fftw_transform_of_an_empty_array(shape, dtype):
-    # NumPy flags every empty array c_contiguous whatever its strides, while FFTW
-    # plans are made for the strides of a C-ordered buffer of the shape
-    base = abtem_fft.pyfftw.zeros_aligned((1,) + shape[1:], dtype=dtype)
-    empty = np.lib.stride_tricks.as_strided(base, shape=shape)
+@pytest.mark.parametrize("overwrite_x", [False, True])
+def test_fftw_transform_of_an_empty_array(shape, dtype, overwrite_x):
+    # NumPy flags every empty array c_contiguous whatever its strides, and gives
+    # np.empty zero strides, while FFTW plans are made for the strides of a
+    # C-ordered buffer of the shape; the copy of overwrite_x=False hides it
+    empty = np.empty(shape, dtype=dtype)
     assert empty.flags.c_contiguous
+    assert empty.strides == (0,) * len(shape)
 
     # a plan exists for the shape
     abtem_fft.fft2(np.zeros(tuple(max(n, 1) for n in shape), dtype=dtype))
 
-    assert abtem_fft.fft2(empty).shape == shape
+    assert abtem_fft.fft2(empty, overwrite_x=overwrite_x).shape == shape
 
 
 def test_fftw_aligned_passes_only_the_strides_of_a_c_ordered_buffer():
