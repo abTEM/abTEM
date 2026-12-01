@@ -301,6 +301,9 @@ Dependencies:
   an axis before the last four (such as `gaussian_source_size` of a scan with a further ensemble axis) aborts the
   process. Selecting the `mps` device with an older torch already installed now raises a `RuntimeError` asking for
   an upgrade, instead of aborting later; upgrade with `pip install -U torch`
+- A new `cuda12` extra installs CuPy for NVIDIA GPUs with CUDA 12: `pip install abtem[cuda12]` gives
+  `cupy-cuda12x>=13.3.0`. CuPy 13.2.0, the oldest `cupy-cuda12x` that installs next to NumPy 2.1.2, fails under NumPy 2;
+  from 13.3.0 the GPU tests pass
 
 Bugfixes:
 
