@@ -62,6 +62,11 @@ gpaw = [
 mps = [
     "torch>=2.14; platform_system == 'Darwin' and platform_machine == 'arm64'",
 ]
+# CuPy for NVIDIA GPUs with CUDA 12. CuPy 13.3.0 is the floor: 13.2.0 fails under
+# NumPy 2 (it calls the removed `np.compat` and relies on NumPy 1 casting rules).
+cuda12 = [
+    "cupy-cuda12x>=13.3.0",
+]
 # EBSD: spglib finds a crystal's symmetry, and h5py writes EMsoft master
 # patterns.
 ebsd = [
@@ -71,7 +76,8 @@ ebsd = [
 # Install every optional runtime extra at once. GPU packages (cupy, dask-cuda,
 # torch) are intentionally excluded: their wheels are CUDA/RAPIDS-version or
 # platform specific and must be installed to match the local machine (see the
-# multi-GPU docs, and the 'mps' extra above for Apple silicon).
+# multi-GPU docs, and the 'cuda12' and 'mps' extras above for CUDA 12 and Apple
+# silicon).
 all = [
     "abtem[extra]",
     "abtem[gpaw]",
