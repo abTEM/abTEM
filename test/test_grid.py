@@ -4,10 +4,11 @@ import hypothesis.strategies as st
 import numpy as np
 import pytest
 import strategies as abtem_st
-from hypothesis import assume, given
+from hypothesis import assume, example, given
 from utils import ensure_is_tuple
 
 from abtem.core.grid import Grid, GridUndefinedError
+from abtem.core.utils import safe_ceiling_int
 
 
 def grid_data(allow_none=False, allow_overdefined=True):
@@ -38,6 +39,8 @@ def check_grid_consistent(extent, gpts, sampling):
 
 
 @given(grid_data=grid_data())
+# 1.0000000000000002 / 0.05 is 20.000000000000004 in floats; the grid has 20 points.
+@example(grid_data={"gpts": None, "extent": 1.0000000000000002, "sampling": 0.05})
 def test_create_grid(grid_data):
     grid = Grid(**grid_data)
 
@@ -53,7 +56,12 @@ def test_create_grid(grid_data):
         if extent is None:
             assert np.allclose(grid.sampling, ensure_is_tuple(sampling, 2))
         elif gpts is None:
-            adjusted_sampling = extent / np.ceil(np.array(extent) / np.array(sampling))
+            adjusted_sampling = tuple(
+                e / safe_ceiling_int(e / d)
+                for e, d in zip(
+                    ensure_is_tuple(extent, 2), ensure_is_tuple(sampling, 2)
+                )
+            )
             assert np.allclose(grid.sampling, adjusted_sampling)
 
 
@@ -100,6 +108,8 @@ def test_gpts_change(grid_data, new_extent):
 
 
 @given(grid_data=grid_data(), new_sampling=abtem_st.sampling())
+# 1.8 / 0.06 is 30.000000000000004 in floats; the grid has 30 points.
+@example(grid_data={"gpts": 32, "extent": 1.8}, new_sampling=0.06)
 def test_sampling_change(grid_data, new_sampling):
     grid = Grid(**grid_data)
 
@@ -111,8 +121,9 @@ def test_sampling_change(grid_data, new_sampling):
             else new_sampling
         )
     else:
-        adjusted_sampling = grid.extent / np.ceil(
-            np.array(grid.extent) / np.array(new_sampling)
+        adjusted_sampling = tuple(
+            e / safe_ceiling_int(e / d)
+            for e, d in zip(grid.extent, ensure_is_tuple(new_sampling, 2))
         )
         assert np.allclose(grid.sampling, adjusted_sampling)
 

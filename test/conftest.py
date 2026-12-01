@@ -18,7 +18,8 @@ settings.register_profile(
     print_blob=True,
     deadline=None,
     suppress_health_check=(HealthCheck.too_slow, HealthCheck.data_too_large),
-    phases=[Phase.generate],
+    # Not just Phase.generate: without `explicit` every @example is silently skipped.
+    phases=[Phase.explicit, Phase.generate],
 )
 settings.load_profile("dev")
 
