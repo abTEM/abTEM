@@ -25,13 +25,13 @@ license = "GPL-3.0-or-later"
 license-files = ["LICENSE"]
 
 dependencies = [
-    "numpy >= 2.0.0",
+    "numpy >= 2.0.0,!=2.1.0,!=2.1.1",  # 2.1.0 and 2.1.1 promote by value in dask threads
     "pandas",
-    "matplotlib>=3.6",
+    "matplotlib>=3.8.4",  # the first with NumPy 2 support
     "pyfftw",
     "scipy",
-    "numba",
-    "dask>=2022.12.1,!=2025.12.*,!=2026.1.0,!=2026.1.1",
+    "numba>=0.63.1",  # 0.61.0 to 0.62.1 crash building a potential on a GPU
+    "dask>=2025.1.0,!=2025.12.*,!=2026.1.0,!=2026.1.1",  # defers to ArrayObject via __array_priority__
     "distributed",
     "zarr>=3.1",  # create_array(data=...) requires the 3.1 API
     "ase",
