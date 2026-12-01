@@ -629,6 +629,7 @@ def test_lazy_fft_of_an_array_split_along_the_transformed_axes(
         )
 
 
+@requires_pyfftw
 @pytest.mark.parametrize("shape", [(0, 16, 16), (0, 1, 16, 16), (3, 0, 16, 16)])
 @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
 @pytest.mark.parametrize("overwrite_x", [False, True])
@@ -651,6 +652,7 @@ def test_fftw_transform_of_an_empty_array(shape, dtype, overwrite_x):
     assert abtem_fft.fft2(empty, overwrite_x=overwrite_x).shape == shape
 
 
+@requires_pyfftw
 def test_fftw_aligned_passes_only_the_strides_of_a_c_ordered_buffer():
     x = abtem_fft.pyfftw.zeros_aligned((16, 16), dtype=np.complex128)
     c_ordered = x.reshape(1, 16, 16)
