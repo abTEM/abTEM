@@ -1,3 +1,6 @@
+import os
+from pathlib import Path
+
 import ase
 import numpy as np
 import pytest
@@ -1018,6 +1021,65 @@ class TestStencilNumericalAccuracy:
         )
         with pytest.raises(TypeError, match="complex64 or complex128"):
             stencil(cp.ones((8, 8), dtype=cp.float32))
+
+    def test_cpu_stencil_survives_concurrent_launches_from_threads(self):
+        """dask's threaded scheduler calls the stencil from several threads at once.
+        Numba's workqueue threading layer, the only one on many macOS installations,
+        aborts the process on concurrent launches of a parallel kernel, so the
+        launches take turns."""
+        import subprocess
+        import sys
+
+        code = (
+            "import threading\n"
+            "import numpy as np\n"
+            "from abtem.finite_difference import _laplace_operator_stencil\n"
+            "stencil = _laplace_operator_stencil(\n"
+            "    4, 1.0 + 0.5j, mode='wrap', dtype=np.complex64\n"
+            ")\n"
+            "a = np.ones((4, 128, 128), np.complex64)\n"
+            "stencil(a)\n"
+            "barrier = threading.Barrier(8)\n"
+            "def work():\n"
+            "    barrier.wait()\n"
+            "    for _ in range(40):\n"
+            "        stencil(a)\n"
+            "threads = [threading.Thread(target=work) for _ in range(8)]\n"
+            "[t.start() for t in threads]\n"
+            "[t.join() for t in threads]\n"
+        )
+        env = {**os.environ, "NUMBA_THREADING_LAYER": "workqueue"}
+        env["PYTHONPATH"] = os.pathsep.join(
+            [str(Path(abtem.__file__).parents[1])]
+            + [p for p in [env.get("PYTHONPATH")] if p]
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        assert result.returncode == 0, result.stderr[-1000:]
+
+    @pytest.mark.parametrize(
+        "layer, needs_lock", [("workqueue", True), ("omp", False), ("tbb", False)]
+    )
+    def test_cpu_stencil_takes_turns_only_under_the_workqueue_layer(
+        self, layer, needs_lock, monkeypatch
+    ):
+        """The threadsafe layers keep their concurrent launches."""
+        import numba
+
+        import abtem.finite_difference as finite_difference
+
+        monkeypatch.setattr(finite_difference, "_cpu_stencil_needs_lock", None)
+        monkeypatch.setattr(numba, "threading_layer", lambda: layer)
+        stencil = finite_difference._laplace_operator_stencil(
+            4, 1.0, mode="wrap", dtype=np.complex64
+        )
+        stencil(np.ones((2, 16, 16), np.complex64))
+        assert finite_difference._cpu_stencil_needs_lock is needs_lock
 
     def test_laplace_operator_follows_float64_precision(self):
         """LaplaceOperator must build its stencil in the configured precision,
