@@ -301,9 +301,12 @@ Dependencies:
   an axis before the last four (such as `gaussian_source_size` of a scan with a further ensemble axis) aborts the
   process. Selecting the `mps` device with an older torch already installed now raises a `RuntimeError` asking for
   an upgrade, instead of aborting later; upgrade with `pip install -U torch`
-- A new `cuda12` extra installs CuPy for NVIDIA GPUs with CUDA 12: `pip install abtem[cuda12]` gives
-  `cupy-cuda12x>=13.3.0`. CuPy 13.2.0, the oldest `cupy-cuda12x` that installs next to NumPy 2.1.2, fails under NumPy 2;
-  from 13.3.0 the GPU tests pass
+- New `cuda12` and `cuda13` extras install CuPy for NVIDIA GPUs together with the CUDA libraries as pip wheels, so
+  only a recent enough NVIDIA driver is needed, no CUDA toolkit: `pip install abtem[cuda12]` gives
+  `cupy-cuda12x[ctk]>=14.2.0`, and `pip install abtem[cuda13]` gives `cupy-cuda13x[ctk]>=14.2.0`. `cuda13` needs a
+  driver that supports CUDA 13 (`nvidia-smi` shows the highest CUDA version the driver supports). Install only one of
+  them; neither is part of `abtem[all]`. CuPy 14.2.0 is the first release that loads cuSOLVER from those wheels
+  ([PR #717](https://github.com/abTEM/abTEM/pull/717))
 
 Bugfixes:
 
