@@ -62,10 +62,17 @@ gpaw = [
 mps = [
     "torch>=2.14; platform_system == 'Darwin' and platform_machine == 'arm64'",
 ]
-# CuPy for NVIDIA GPUs with CUDA 12. CuPy 13.3.0 is the floor: 13.2.0 fails under
-# NumPy 2 (it calls the removed `np.compat` and relies on NumPy 1 casting rules).
+# CuPy for NVIDIA GPUs, one extra per CUDA major version: `cuda12` needs a driver
+# that supports CUDA 12, `cuda13` one that supports CUDA 13 (`nvidia-smi` shows the
+# highest). Install only one: two CuPy packages in one environment conflict. CuPy's
+# `ctk` extra installs the CUDA libraries as pip wheels, so no CUDA toolkit is
+# needed. CuPy 14.2.0 is the floor: before it, `cupyx.cusolver` does not load from
+# those wheels (cupy/cupy#10095).
 cuda12 = [
-    "cupy-cuda12x>=13.3.0",
+    "cupy-cuda12x[ctk]>=14.2.0",
+]
+cuda13 = [
+    "cupy-cuda13x[ctk]>=14.2.0",
 ]
 # EBSD: spglib finds a crystal's symmetry, and h5py writes EMsoft master
 # patterns.
@@ -76,8 +83,8 @@ ebsd = [
 # Install every optional runtime extra at once. GPU packages (cupy, dask-cuda,
 # torch) are intentionally excluded: their wheels are CUDA/RAPIDS-version or
 # platform specific and must be installed to match the local machine (see the
-# multi-GPU docs, and the 'cuda12' and 'mps' extras above for CUDA 12 and Apple
-# silicon).
+# multi-GPU docs, the 'cuda12' and 'cuda13' extras above for NVIDIA GPUs, and the
+# 'mps' extra for Apple silicon).
 all = [
     "abtem[extra]",
     "abtem[gpaw]",
