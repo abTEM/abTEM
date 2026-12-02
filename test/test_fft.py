@@ -249,6 +249,9 @@ _LAZY_CONVOLVE_CASES = [
     ((2, 3, 16, 20), (1, 3, 16, 20), (2, 1, 16, 20)),
     # x broadcasts against a longer kernel axis
     ((1, 16, 20), (1, 16, 20), (3, 16, 20)),
+    # x is split along the grid
+    ((3, 16, 20), (3, 8, 20), (16, 20)),
+    ((3, 16, 20), (1, (10, 6), (5, 5, 10)), (3, 16, 20)),
 ]
 
 
@@ -383,6 +386,7 @@ class _FakeCupy:
         self._local = threading.local()
         self.calls = []
         self.cuda = types.SimpleNamespace(Device=self._device)
+        self.empty = lambda shape, dtype: np.empty(shape, dtype=dtype)
         self.fft = types.SimpleNamespace(
             config=types.SimpleNamespace(get_plan_cache=self._plan_cache),
             fft2=self._fft2,
@@ -516,6 +520,34 @@ def test_cupy_fft_dispatch_bounds_the_cache_in_the_thread_that_transforms(fake_c
     assert fake_cupy.calls == [("MainThread", bound), ("worker", bound)]
 
 
+@pytest.mark.parametrize(
+    "dtype, expected",
+    [
+        (np.bool_, np.complex128),
+        (np.int8, np.complex128),
+        (np.int16, np.complex128),
+        (np.float16, np.complex64),
+        (np.float32, np.complex64),
+        (np.float64, np.complex128),
+        (np.complex64, np.complex64),
+        (np.complex128, np.complex128),
+    ],
+)
+def test_cupy_fft_of_an_empty_array_is_empty_without_calling_cupy(
+    fake_cupy, dtype, expected
+):
+    # CuPy raises "Invalid number of FFT data points (0)" for any axis of length 0;
+    # the dtype is the one CuPy gives a non-empty array of the dtype
+    x = type("empty_ndarray", (fake_cupy.ndarray,), {"shape": (0, 8, 8)})()
+    x.dtype = np.dtype(dtype)
+
+    result = abtem_fft.fft2(x)
+
+    assert result.shape == (0, 8, 8)
+    assert result.dtype == expected
+    assert fake_cupy.calls == []
+
+
 def test_oversized_plan_bypasses_the_cache(fake_cupy):
     cache = fake_cupy.fft.config.get_plan_cache()
     cache.set_memsize(10**9)
@@ -565,3 +597,68 @@ def test_cupy_fft_in_a_worker_thread_after_one_in_the_main_thread(gpts):
         return y
 
     assert np.allclose(_in_a_thread(transform).get(), np.fft.fft2(array), atol=1e-2)
+
+
+@pytest.mark.parametrize("device", ["cpu", gpu])
+@pytest.mark.parametrize("chunks", [(3, 8, 20), (3, 16, 7), (1, (10, 6), (5, 5, 10))])
+@pytest.mark.parametrize("func_name", ["fft2", "ifft2", "fftn"])
+def test_lazy_fft_of_an_array_split_along_the_transformed_axes(
+    func_name, chunks, device
+):
+    """A lazy transform gives the eager result, and one chunk along every
+    transformed axis, when its input is split along them."""
+    import dask.array as da
+
+    from abtem.core.backend import asnumpy, copy_to_device
+
+    func = getattr(abtem_fft, func_name)
+    rng = np.random.default_rng(0)
+    x = copy_to_device(_random_complex(rng, (3, 16, 20)), device)
+
+    with config.set({"fft": "numpy"}):
+        expected = asnumpy(func(x.copy()))
+        lazy = func(da.from_array(x, chunks=chunks))
+        result = asnumpy(lazy.compute(scheduler="synchronous"))
+
+    assert [len(c) for c in lazy.chunks[-2:]] == [1, 1]
+    if device == "cpu":
+        np.testing.assert_array_equal(result, expected)
+    else:
+        np.testing.assert_allclose(
+            result, expected, rtol=0, atol=1e-5 * np.abs(expected).max()
+        )
+
+
+@requires_pyfftw
+@pytest.mark.parametrize("shape", [(0, 16, 16), (0, 1, 16, 16), (3, 0, 16, 16)])
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+@pytest.mark.parametrize("overwrite_x", [False, True])
+def test_fftw_transform_of_an_empty_array(shape, dtype, overwrite_x):
+    # NumPy flags every empty array c_contiguous whatever its strides, and gives
+    # np.empty zero strides, while FFTW plans are made for the strides of a
+    # C-ordered buffer of the shape; the copy of overwrite_x=False hides it. The
+    # buffer is aligned: an unaligned one is copied whatever its strides
+    buffer = abtem_fft.pyfftw.empty_aligned(
+        64, np.uint8, n=abtem_fft.pyfftw.simd_alignment
+    )
+    empty = np.ndarray(shape, dtype, buffer=buffer, strides=(0,) * len(shape))
+    assert empty.flags.c_contiguous
+    assert abtem_fft.pyfftw.is_byte_aligned(empty)
+    assert empty.strides == (0,) * len(shape)
+
+    # a plan exists for the shape
+    abtem_fft.fft2(np.zeros(tuple(max(n, 1) for n in shape), dtype=dtype))
+
+    assert abtem_fft.fft2(empty, overwrite_x=overwrite_x).shape == shape
+
+
+@requires_pyfftw
+def test_fftw_aligned_passes_only_the_strides_of_a_c_ordered_buffer():
+    x = abtem_fft.pyfftw.zeros_aligned((16, 16), dtype=np.complex128)
+    c_ordered = x.reshape(1, 16, 16)
+    assert abtem_fft._fftw_aligned(c_ordered) is c_ordered
+
+    # `x[None]` has a stride of 0 along the new axis, which NumPy's flag ignores
+    odd = x[None]
+    assert odd.flags.c_contiguous
+    assert abtem_fft._fftw_aligned(odd) is not odd

@@ -1,9 +1,19 @@
+import os
+from pathlib import Path
+
 import ase
 import numpy as np
 import pytest
 from utils import gpu
 
 import abtem
+from abtem.core.backend import get_array_module
+from abtem.core.energy import energy2wavelength
+from abtem.finite_difference import (
+    _series_prefactor,
+    full_series,
+    propagator_taylor_series,
+)
 from abtem.multislice import FourierMultislice, RealSpaceMultislice
 
 # Suppress Numba performance warnings during tests
@@ -234,6 +244,99 @@ class TestRealSpaceMultislice:
             algorithm=RealSpaceMultislice(max_terms=100),
         )
         assert result is not None
+
+
+class TestOperatorSeries:
+    """The per-slice operator series on a plane-wave eigenstate.
+
+    The Laplacian of a plane wave is a number, so the series can be compared with
+    the exact forward wavenumber offset without a finite-difference stencil. The
+    functions are plain arithmetic on the arrays they are given, so the tests are
+    not parametrised over devices.
+    """
+
+    wavelength = energy2wavelength(30e3)
+    K = 2 * np.pi / wavelength
+    thickness = 0.2
+
+    def series_offset(self, function, order, laplacian, potential):
+        # per-slice phase rate (rad / Angstrom), the series divided by i * thickness
+        wave = np.ones(1, dtype=complex)
+        args = (wave, lambda w: laplacian * w, np.full(1, potential))
+        if function is full_series:
+            result = function(*args, order, self.wavelength, self.thickness)
+        else:
+            result = function(wave, order, *args[1:], self.wavelength, self.thickness)
+        return (result / (1j * self.thickness))[0].real
+
+    @pytest.mark.parametrize(
+        "function, sine_angle, potential",
+        [
+            (full_series, 0.3, 0.0),
+            (full_series, 0.3, 1.5),
+            (full_series, 0.0, 1.5),
+            (propagator_taylor_series, 0.3, 0.0),
+        ],
+    )
+    def test_error_falls_with_every_order_up_to_six(
+        self, function, sine_angle, potential
+    ):
+        # K (sqrt(1 + 2C / K) - 1) with C = Laplacian / (2K) + potential. The
+        # propagator scope expands only the Laplacian part. Measured relative
+        # errors for the 300 mrad vacuum case, orders 1 to 6: 2.2e-2, 9.9e-4,
+        # 5.4e-5, 3.3e-6, 2.2e-7, 1.5e-8; each order gains at least 14x, against
+        # the asserted 5x. Coefficients that are not the binomial ones stall the
+        # error, for example a geometric series at 1.2e-5 from order 4 on.
+        laplacian = -((self.K * np.sin(sine_angle)) ** 2)
+        c_laplacian = laplacian / (2 * self.K)
+        c_total = c_laplacian + potential
+        if function is full_series:
+            exact = self.K * (np.sqrt(1 + 2 * c_total / self.K) - 1)
+        else:
+            exact = self.K * (np.sqrt(1 + 2 * c_laplacian / self.K) - 1) + potential
+        errors = [
+            abs(self.series_offset(function, n, laplacian, potential) - exact)
+            for n in range(1, 7)
+        ]
+        for lower, higher in zip(errors[:-1], errors[1:]):
+            assert higher < lower / 5, errors
+        assert errors[-1] < 1e-7 * abs(exact), errors
+
+    @pytest.mark.parametrize("energy", [30e3, 200e3])
+    def test_coefficients_are_the_binomial_ones(self, energy):
+        # coefficient of C^i in K (sqrt(1 + 2C / K) - 1), times K^(i - 1)
+        wavelength = energy2wavelength(energy)
+        k = 2 * np.pi / wavelength
+        binomial = {2: -1 / 2, 3: 1 / 2, 4: -5 / 8, 5: 7 / 8, 6: -21 / 16}
+        for i, coefficient in binomial.items():
+            np.testing.assert_allclose(
+                _series_prefactor(i, wavelength) * k ** (i - 1),
+                coefficient,
+                rtol=1e-12,
+            )
+
+    @pytest.mark.parametrize(
+        "potential, offsets",
+        [
+            (0.0, (-3.931207462702469, -4.017037704469395, -4.020785576069488)),
+            (1.5, (-2.431207462702469, -2.464034557479313, -2.4649210455047244)),
+        ],
+    )
+    def test_orders_one_to_three_of_full_series_are_unchanged(self, potential, offsets):
+        # 300 mrad plane wave at 30 keV. The coefficients of orders 1 to 3 are
+        # 1, -1/(2K), 1/(2K^2), so these hard-coded values do not depend on the
+        # coefficients of the higher orders.
+        laplacian = -((self.K * np.sin(0.3)) ** 2)
+        for order, offset in enumerate(offsets, start=1):
+            result = self.series_offset(full_series, order, laplacian, potential)
+            np.testing.assert_allclose(result, offset, rtol=1e-13)
+
+    def test_orders_one_to_three_of_propagator_series_are_unchanged(self):
+        laplacian = -((self.K * np.sin(0.3)) ** 2)
+        offsets = (-2.431207462702469, -2.5170377044693955, -2.520785576069488)
+        for order, offset in enumerate(offsets, start=1):
+            result = self.series_offset(propagator_taylor_series, order, laplacian, 1.5)
+            np.testing.assert_allclose(result, offset, rtol=1e-13)
 
 
 class TestOutputShapes:
@@ -849,40 +952,134 @@ class TestComplexWorkflows:
 
 
 class TestStencilNumericalAccuracy:
-    """Verify the numba stencil matches the scipy reference implementation."""
+    """Verify the fast stencils match the scipy reference implementation."""
 
+    @pytest.mark.parametrize("device", ["cpu", gpu])
+    @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
     @pytest.mark.parametrize("accuracy", [2, 4, 6, 8])
-    def test_laplace_stencil_matches_scipy_reference(self, accuracy):
-        """Compare the numba Laplacian stencil against scipy.ndimage.convolve."""
+    @pytest.mark.parametrize("batch", [(), (2,), (2, 3)])
+    def test_laplace_stencil_matches_scipy_reference(
+        self, accuracy, dtype, device, batch
+    ):
+        """Compare the fast Laplacian stencils against scipy.ndimage.convolve."""
         from abtem.finite_difference import (
             _laplace_operator_func_slow,
             _laplace_operator_stencil,
         )
 
-        prefactor = np.complex64(1.0 + 0.5j)
+        xp = get_array_module(device)
+        prefactor = dtype(1.0 + 0.5j)
         rng = np.random.default_rng(42)
-        a = (
-            rng.standard_normal((2, 24, 24))
-            + 1j * rng.standard_normal((2, 24, 24))
-        ).astype(np.complex64)
+        shape = batch + (24, 20)
+        a = (rng.standard_normal(shape) + 1j * rng.standard_normal(shape)).astype(dtype)
 
         ref = np.stack(
             [
-                _laplace_operator_func_slow(accuracy, prefactor)(a[m])
-                for m in range(a.shape[0])
+                _laplace_operator_func_slow(accuracy, prefactor)(m)
+                for m in a.reshape((-1,) + shape[-2:])
             ]
-        )
+        ).reshape(shape)
         result = _laplace_operator_stencil(
-            accuracy, prefactor, mode="wrap", dtype=np.complex64, device="cpu"
-        )(a)
+            accuracy, prefactor, mode="wrap", dtype=dtype, device=device
+        )(xp.asarray(a))
 
         np.testing.assert_allclose(
-            result,
+            to_numpy(result),
             ref,
             rtol=1e-5,
             atol=1e-5,
-            err_msg=f"Stencil mismatch at accuracy={accuracy}",
+            err_msg=f"Stencil mismatch at accuracy={accuracy} on {device}",
         )
+
+    @pytest.mark.parametrize("device", ["cpu", gpu])
+    @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+    def test_stencil_of_an_empty_batch_is_empty(self, device, dtype):
+        """Lazy waves sliced to no positions reach the stencil with a batch of 0,
+        for which a GPU launch would have a grid of depth 0."""
+        from abtem.finite_difference import _laplace_operator_stencil
+
+        xp = get_array_module(device)
+        stencil = _laplace_operator_stencil(
+            4, 1.0, mode="wrap", dtype=dtype, device=device
+        )
+
+        result = stencil(xp.zeros((0, 2, 36, 28), dtype=dtype))
+
+        assert result.shape == (0, 2, 36, 28)
+        assert result.dtype == dtype
+
+    @pytest.mark.parametrize("device", [gpu])
+    def test_gpu_stencil_rejects_non_complex_dtype(self, device):
+        """The raw GPU kernel only ships complex specializations; a real array
+        must raise instead of silently reinterpreting the buffer."""
+        import cupy as cp
+
+        from abtem.finite_difference import _laplace_operator_stencil
+
+        stencil = _laplace_operator_stencil(
+            4, 1.0, mode="wrap", dtype=np.complex64, device="gpu"
+        )
+        with pytest.raises(TypeError, match="complex64 or complex128"):
+            stencil(cp.ones((8, 8), dtype=cp.float32))
+
+    def test_cpu_stencil_survives_concurrent_launches_from_threads(self):
+        """dask's threaded scheduler calls the stencil from several threads at once.
+        Numba's workqueue threading layer, the only one on many macOS installations,
+        aborts the process on concurrent launches of a parallel kernel, so the
+        launches take turns."""
+        import subprocess
+        import sys
+
+        code = (
+            "import threading\n"
+            "import numpy as np\n"
+            "from abtem.finite_difference import _laplace_operator_stencil\n"
+            "stencil = _laplace_operator_stencil(\n"
+            "    4, 1.0 + 0.5j, mode='wrap', dtype=np.complex64\n"
+            ")\n"
+            "a = np.ones((4, 128, 128), np.complex64)\n"
+            "stencil(a)\n"
+            "barrier = threading.Barrier(8)\n"
+            "def work():\n"
+            "    barrier.wait()\n"
+            "    for _ in range(40):\n"
+            "        stencil(a)\n"
+            "threads = [threading.Thread(target=work) for _ in range(8)]\n"
+            "[t.start() for t in threads]\n"
+            "[t.join() for t in threads]\n"
+        )
+        env = {**os.environ, "NUMBA_THREADING_LAYER": "workqueue"}
+        env["PYTHONPATH"] = os.pathsep.join(
+            [str(Path(abtem.__file__).parents[1])]
+            + [p for p in [env.get("PYTHONPATH")] if p]
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        assert result.returncode == 0, result.stderr[-1000:]
+
+    @pytest.mark.parametrize(
+        "layer, needs_lock", [("workqueue", True), ("omp", False), ("tbb", False)]
+    )
+    def test_cpu_stencil_takes_turns_only_under_the_workqueue_layer(
+        self, layer, needs_lock, monkeypatch
+    ):
+        """The threadsafe layers keep their concurrent launches."""
+        import numba
+
+        import abtem.finite_difference as finite_difference
+
+        monkeypatch.setattr(finite_difference, "_cpu_stencil_needs_lock", None)
+        monkeypatch.setattr(numba, "threading_layer", lambda: layer)
+        stencil = finite_difference._laplace_operator_stencil(
+            4, 1.0, mode="wrap", dtype=np.complex64
+        )
+        stencil(np.ones((2, 16, 16), np.complex64))
+        assert finite_difference._cpu_stencil_needs_lock is needs_lock
 
     def test_laplace_operator_follows_float64_precision(self):
         """LaplaceOperator must build its stencil in the configured precision,

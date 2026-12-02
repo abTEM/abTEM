@@ -1,5 +1,6 @@
 """Module for handling Fourier transforms and convolution in *ab*TEM."""
 
+import math
 import threading
 import warnings
 from typing import Optional, Tuple, TypeVar, overload
@@ -22,7 +23,8 @@ except (ModuleNotFoundError, ImportError):
 
 try:
     import mkl_fft  # type: ignore
-except ModuleNotFoundError:
+except ImportError:
+    # also a broken installation, e.g. a missing shared library
     mkl_fft = None
 
 try:
@@ -71,12 +73,21 @@ def _fftw_aligned(array: np.ndarray) -> np.ndarray:
     so planning for whatever buffer arrives would make the result depend on
     where malloc happened to place it. Every buffer is instead brought to an
     aligned, C-contiguous layout -- by copying when it is not in it already,
-    which changes no arithmetic -- so that it always gets the same plan.
+    which changes no arithmetic -- so that it always gets the same plan. The
+    layout is the strides of a C-ordered buffer of the same shape (an axis of
+    length 0 counts as 1, as for ``pyfftw.zeros_aligned``), which the plans are
+    made for and ``update_arrays`` requires: NumPy's ``c_contiguous`` flag ignores
+    the strides along axes of length 0 or 1, which an empty array or ``x[None]``
+    can have otherwise.
 
     A copy is a new buffer, so a caller passing ``overwrite_x=True`` must use the
     returned result rather than expect its own array to hold it.
     """
-    if array.flags.c_contiguous and pyfftw.is_byte_aligned(array):
+    c_strides = tuple(
+        array.itemsize * math.prod(max(n, 1) for n in array.shape[axis + 1 :])
+        for axis in range(array.ndim)
+    )
+    if array.strides == c_strides and pyfftw.is_byte_aligned(array):
         return array
     return _fftw_aligned_copy(array)
 
@@ -346,6 +357,33 @@ def _cupy_fft_with_cache_fallback(func, x, **kwargs):
         cache.set_memsize(memsize)
 
 
+def _transformed_axes(ndim: int, func_name: str, kwargs: dict) -> tuple[int, ...]:
+    """
+    The axes of an array of `ndim` dimensions that a transform acts on.
+
+    Which axes those are depends on the function -- ``fftn`` transforms all of
+    them unless ``axes`` says otherwise, ``fft2`` the trailing two, ``fft`` a
+    single one.
+    """
+    axes = kwargs.get("axes")
+    s = kwargs.get("s")
+
+    if axes is None:
+        if func_name.endswith("fftn"):
+            # numpy and cupy apply `s` to the TRAILING len(s) axes when no axes
+            # are given.
+            count = len(s) if s is not None else ndim
+            axes = tuple(range(ndim - count, ndim))
+        elif func_name.endswith("fft2"):
+            axes = (-2, -1)
+        else:
+            axes = (kwargs.get("axis", -1),)
+
+    # Drop axes the array does not have: cupy's fft2 quietly reduces the axes for
+    # arrays of fewer than two dimensions.
+    return tuple(axis for axis in axes if -ndim <= axis < ndim)
+
+
 def _fft_dispatch(
     x: U,
     func_name: str,
@@ -365,9 +403,12 @@ def _fft_dispatch(
             raise RuntimeError()
 
     if isinstance(x, da.core.Array):
+        # Each block is transformed on its own, so it must hold the whole of
+        # every transformed axis.
+        axes = _transformed_axes(x.ndim, func_name, kwargs)
         return da.map_blocks(
             _fft_dispatch,
-            x,
+            x.rechunk({axis: -1 for axis in axes}),
             func_name=func_name,
             overwrite_x=overwrite_x,
             **kwargs,
@@ -377,6 +418,15 @@ def _fft_dispatch(
     check_cupy_is_installed()  # type: ignore
 
     if isinstance(x, cp.ndarray):
+        if 0 in x.shape and kwargs.get("s") is None:
+            # CuPy rejects an array with a zero-length axis, a batch axis
+            # included ("Invalid number of FFT data points (0)"). The output has
+            # the input's shape and the dtype CuPy gives a non-empty array; with
+            # an explicit size it is left to CuPy. A zero-length transformed
+            # axis (waves of zero gpts have one) also returns empty here, where
+            # NumPy and FFTW raise.
+            single = x.dtype in (np.float16, np.float32, np.complex64)
+            return cp.empty(x.shape, dtype=np.complex64 if single else np.complex128)
         _configure_cufft_cache()
         return _cupy_fft_with_cache_fallback(getattr(cp.fft, func_name), x, **kwargs)
 
@@ -534,6 +584,8 @@ def fft2_convolve(x: U, kernel: np.ndarray, overwrite_x: bool = False) -> U:
 
     if isinstance(x, da.core.Array):
         dtype = get_dtype(complex=True)
+        # Each block is convolved on its own, so it must hold the whole grid.
+        x = x.rechunk({-2: -1, -1: -1})
         # The kernel goes in as a second dask array, so each block of x meets
         # the matching block of the kernel. Passed whole, it is broadcast
         # against every block, and a kernel axis longer than a block of x

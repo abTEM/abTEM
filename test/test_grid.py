@@ -4,10 +4,11 @@ import hypothesis.strategies as st
 import numpy as np
 import pytest
 import strategies as abtem_st
-from hypothesis import assume, given
+from hypothesis import assume, example, given
 from utils import ensure_is_tuple
 
 from abtem.core.grid import Grid, GridUndefinedError
+from abtem.core.utils import safe_ceiling_int
 
 
 def grid_data(allow_none=False, allow_overdefined=True):
@@ -38,6 +39,8 @@ def check_grid_consistent(extent, gpts, sampling):
 
 
 @given(grid_data=grid_data())
+# 1.0000000000000002 / 0.05 is 20.000000000000004 in floats; the grid has 20 points.
+@example(grid_data={"gpts": None, "extent": 1.0000000000000002, "sampling": 0.05})
 def test_create_grid(grid_data):
     grid = Grid(**grid_data)
 
@@ -53,7 +56,12 @@ def test_create_grid(grid_data):
         if extent is None:
             assert np.allclose(grid.sampling, ensure_is_tuple(sampling, 2))
         elif gpts is None:
-            adjusted_sampling = extent / np.ceil(np.array(extent) / np.array(sampling))
+            adjusted_sampling = tuple(
+                e / safe_ceiling_int(e / d)
+                for e, d in zip(
+                    ensure_is_tuple(extent, 2), ensure_is_tuple(sampling, 2)
+                )
+            )
             assert np.allclose(grid.sampling, adjusted_sampling)
 
 
@@ -100,6 +108,8 @@ def test_gpts_change(grid_data, new_extent):
 
 
 @given(grid_data=grid_data(), new_sampling=abtem_st.sampling())
+# 1.8 / 0.06 is 30.000000000000004 in floats; the grid has 30 points.
+@example(grid_data={"gpts": 32, "extent": 1.8}, new_sampling=0.06)
 def test_sampling_change(grid_data, new_sampling):
     grid = Grid(**grid_data)
 
@@ -111,9 +121,31 @@ def test_sampling_change(grid_data, new_sampling):
             else new_sampling
         )
     else:
-        adjusted_sampling = grid.extent / np.ceil(
-            np.array(grid.extent) / np.array(new_sampling)
+        adjusted_sampling = tuple(
+            e / safe_ceiling_int(e / d)
+            for e, d in zip(grid.extent, ensure_is_tuple(new_sampling, 2))
         )
         assert np.allclose(grid.sampling, adjusted_sampling)
 
     check_grid_consistent(grid.extent, grid.gpts, grid.sampling)
+
+
+def test_gpts_of_an_exactly_dividing_sampling():
+    from utils import exactly_dividing_lengths
+
+    # 10.8 / 0.3 is 36.00000000000001 in floats; the grid still has 36 points.
+    for extent, sampling, count in exactly_dividing_lengths():
+        grid = Grid(extent=extent, sampling=sampling)
+        assert grid.gpts == (count, count), (extent, sampling, grid.gpts, count)
+
+
+@pytest.mark.parametrize("extent", [1.1, 3.7, 5.43, 7.3, 10.8, 13.37])
+def test_gpts_round_trip_through_the_sampling(extent):
+    for n in range(1, 200):
+        grid = Grid(extent=extent, sampling=extent / n)
+        assert grid.gpts == (n, n), (extent, n, grid.gpts)
+
+
+@pytest.mark.parametrize("extent", [36.001, 36.0000002])
+def test_gpts_still_round_up_a_genuine_remainder(extent):
+    assert Grid(extent=extent, sampling=1.0).gpts == (37, 37)

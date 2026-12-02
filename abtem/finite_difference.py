@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import math
+import threading
 from typing import TYPE_CHECKING, Callable, Sequence
 
 import numpy as np
 import scipy.ndimage  # type: ignore
-from numba import cuda, njit  # type: ignore
+from numba import njit  # type: ignore
+from scipy.special import binom  # type: ignore
 
 from abtem.antialias import AntialiasAperture
-from abtem.core.backend import get_array_module
+from abtem.core.backend import check_cupy_is_installed, cp, get_array_module
 from abtem.core.energy import energy2sigma, energy2wavelength
 from abtem.core.utils import get_dtype
 
@@ -191,6 +193,101 @@ def _laplace_stencil_array(accuracy):
     return stencil
 
 
+_LAPLACE_STENCIL_KERNEL = r"""
+#include <cupy/complex.cuh>
+
+// Batched 2-D Laplacian finite-difference stencil: for each batch element m,
+// out[m, i, j] = sum_k c[k + n] * (a[m, i + k, j] + a[m, i, j + k]) over
+// k in [-n, n], evaluated on the interior i, j in [n, H - n) x [n, W - n).
+// The boundary is left zero; the caller handles it via wrap padding.
+//
+// Grid: x covers W (fastest axis, coalesced), y covers H, z strides over the
+// batch so any batch size is supported.
+//
+// Template parameter T is the complex floating-point type.
+template<typename T>
+__device__ __forceinline__ void laplace_stencil_impl(
+    T* __restrict__ out,
+    const T* __restrict__ a,
+    const T* __restrict__ c,
+    const int n,
+    const int M, const int H, const int W
+) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    const int i = blockIdx.y * blockDim.y + threadIdx.y;
+    if (i < n || i >= H - n || j < n || j >= W - n) return;
+
+    for (int m = blockIdx.z; m < M; m += gridDim.z) {
+        const T* am = a + (long long)m * H * W;
+        T cumul = T(0);
+        for (int k = -n; k <= n; k++) {
+            cumul += c[k + n] * (am[(long long)(i + k) * W + j]
+                                 + am[(long long)i * W + (j + k)]);
+        }
+        out[(long long)m * H * W + (long long)i * W + j] = cumul;
+    }
+}
+
+extern "C" __global__ void laplace_stencil_c64(
+    complex<float>* out, const complex<float>* a, const complex<float>* c,
+    int n, int M, int H, int W
+) {
+    laplace_stencil_impl<complex<float> >(out, a, c, n, M, H, W);
+}
+
+extern "C" __global__ void laplace_stencil_c128(
+    complex<double>* out, const complex<double>* a, const complex<double>* c,
+    int n, int M, int H, int W
+) {
+    laplace_stencil_impl<complex<double> >(out, a, c, n, M, H, W);
+}
+"""
+
+_laplace_stencil_c64 = None
+_laplace_stencil_c128 = None
+
+# The CPU stencil is a numba parallel=True kernel, and dask's threaded scheduler
+# calls it from several threads at once. Numba's workqueue threading layer, the
+# only one on many macOS installations (neither TBB nor OpenMP), aborts the whole
+# process on concurrent launches, so with that layer the launches take turns. The
+# other layers are threadsafe and keep their concurrent launches, which the
+# parallelism of a run capped to one thread per kernel relies on.
+_CPU_STENCIL_LAUNCH_LOCK = threading.Lock()
+_cpu_stencil_needs_lock: bool | None = None  # unknown until a launch chose a layer
+
+
+def _launch_cpu_stencil(kernel, a):
+    global _cpu_stencil_needs_lock
+    if _cpu_stencil_needs_lock is False:
+        return kernel(a)
+    with _CPU_STENCIL_LAUNCH_LOCK:
+        result = kernel(a)
+        if _cpu_stencil_needs_lock is None:
+            from numba import threading_layer  # type: ignore
+
+            try:
+                _cpu_stencil_needs_lock = threading_layer() == "workqueue"
+            except ValueError:  # no layer chosen yet: keep the lock
+                pass
+    return result
+
+
+def _init_laplace_stencil_kernels():
+    global _laplace_stencil_c64, _laplace_stencil_c128
+    if _laplace_stencil_c64 is None:
+        # no --std option: the dialect requirement comes from CuPy's bundled
+        # headers, and each backend's default tracks them (CuPy itself pins no
+        # dialect); pinning one broke NVRTC when CuPy 14's complex.cuh started
+        # requiring C++17 via CCCL
+        mod = cp.RawModule(code=_LAPLACE_STENCIL_KERNEL)
+        # _laplace_stencil_c64 doubles as the initialized-guard, so it is
+        # assigned last: a concurrent thread that observes it non-None is then
+        # guaranteed to also observe _laplace_stencil_c128 (redundant module
+        # compilation from two racing threads is harmless — CuPy caches it)
+        _laplace_stencil_c128 = mod.get_function("laplace_stencil_c128")
+        _laplace_stencil_c64 = mod.get_function("laplace_stencil_c64")
+
+
 def _laplace_operator_stencil(
     accuracy, prefactor, mode: str = "wrap", dtype=None, device: str = "cpu"
 ):
@@ -219,35 +316,54 @@ def _laplace_operator_stencil(
                     out[m, i, j] = cumul
         return out
 
-    @cuda.jit
-    def stencil_func_gpu_batch(a, out):
-        m, i, j = cuda.grid(3)
-        M, H, W = a.shape
-        if m < M and n <= i < H - n and n <= j < W - n:
-            cumul = dtype(0.0)
-            for k in range(-n, n + 1):
-                cumul += c[k] * a[m, i + k, j] + c[k] * a[m, i, j + k]
-            out[m, i, j] = cumul
+    if device == "gpu":
+        check_cupy_is_installed()
+        # the kernel indexes the coefficients in natural order (index k + n for
+        # offset k), so undo the roll applied for the CPU stencil above
+        c_gpu = cp.asarray(np.roll(c, n))
 
     def _laplace_stencil_gpu(a):
         xp = get_array_module(a)
+        a = xp.ascontiguousarray(a)
         out = xp.zeros_like(a)
 
         M, H, W = a.shape
+        if M == 0:
+            # a launch with a grid of depth 0 is not valid
+            return out
 
-        threads_x = 8
-        threads_y = 8
+        _init_laplace_stencil_kernels()
+        if a.dtype == xp.complex128:
+            kernel = _laplace_stencil_c128
+        elif a.dtype == xp.complex64:
+            kernel = _laplace_stencil_c64
+        else:
+            raise TypeError(
+                "the GPU Laplacian stencil requires a complex64 or complex128 "
+                f"array, got {a.dtype}"
+            )
 
-        target_threads = 256
-        threads_m = max(1, target_threads // (threads_x * threads_y))
-
-        threadsperblock = (threads_m, threads_x, threads_y)
-
-        blockspergrid_m = math.ceil(a.shape[0] / threadsperblock[0])
-        blockspergrid_x = math.ceil(a.shape[1] / threadsperblock[1])
-        blockspergrid_y = math.ceil(a.shape[2] / threadsperblock[2])
-        blockspergrid = (blockspergrid_m, blockspergrid_x, blockspergrid_y)
-        stencil_func_gpu_batch[blockspergrid, threadsperblock](a, out)
+        threads_x = 16
+        threads_y = 16
+        block = (threads_x, threads_y, 1)
+        grid = (
+            math.ceil(W / threads_x),
+            math.ceil(H / threads_y),
+            min(M, 65535),
+        )
+        kernel(
+            grid,
+            block,
+            (
+                out,
+                a,
+                c_gpu.astype(a.dtype, copy=False),
+                np.int32(n),
+                np.int32(M),
+                np.int32(H),
+                np.int32(W),
+            ),
+        )
 
         return out
 
@@ -263,7 +379,7 @@ def _laplace_operator_stencil(
 
         # Apply stencil
         if device == "cpu":
-            result = _laplace_stencil_cpu_batch(a)
+            result = _launch_cpu_stencil(_laplace_stencil_cpu_batch, a)
         elif device == "gpu":
             result = _laplace_stencil_gpu(a)
         else:
@@ -469,6 +585,17 @@ def conventional_operator(
     return laplace(waves) / (4 * np.pi * K0) + transmission_function * waves
 
 
+def _series_prefactor(i: int, wavelength: float) -> float:
+    """
+    Coefficient of C^i (i >= 1) in the Taylor series of K (sqrt(1 + 2 C / K) - 1),
+    with K = 2 pi / wavelength, which is binom(1/2, i) 2^i K^(1 - i): 1, -1/(2K),
+    1/(2K^2), -5/(8K^3), ...
+    """
+    # a Python float: a NumPy float64 scalar would make `temp * prefactor`
+    # double precision for single-precision waves
+    return float(binom(0.5, i) * 2**i * (wavelength / (2.0 * np.pi)) ** (i - 1))
+
+
 def propagator_taylor_series(
     waves: np.ndarray | da.core.Array,
     order: int,
@@ -497,7 +624,7 @@ def propagator_taylor_series(
     temp = laplace_waves.copy()
 
     for i in range(2, order + 1):
-        prefactor = (wavelength / (-2.0 * np.pi)) ** (i - 1) * 0.5
+        prefactor = _series_prefactor(i, wavelength)
         temp = laplace(temp) / (4 * np.pi * K0)
         series += temp * prefactor
 
@@ -525,7 +652,7 @@ def full_series(
                 i - 1
             ]  # Note that the first prefactor always gets skipped and is always 1
         else:
-            prefactor = (wavelength / (-2.0 * np.pi)) ** (i - 1) * 0.5
+            prefactor = _series_prefactor(i, wavelength)
         temp = conventional_operator(temp, laplace, transmission_function, wavelength)
         series += temp * prefactor
     return series * 1.0j * thickness
