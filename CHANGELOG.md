@@ -310,6 +310,7 @@ Dependencies:
 
 Bugfixes:
 
+- `MeasurementsEnsemble.show()` plots along the last ensemble axis that is not exploded instead of raising `IndexError`; exploding every axis raises a `ValueError` that says why. `RealSpaceLineProfiles.show(logscale=True)` works (the keyword reached matplotlib's `Line2D`), with limits computed for positive values with one margin rule, and a warning when there is none. `max_batch_multislice` and the other batch sizes accept NumPy integers. `show_atoms` raises a `ValueError` for a plane that is not a string such as `'xy'`; the pair of viewing angles its documentation offered was never implemented, and the documentation now says so. Also in 1.0.12.
 - C-PRISM (`upsample=True`) in single precision chooses the retained modes in double precision. The eigendecompositions
   that pick them are of normal matrices, which square the condition number, so in single precision the weakest
   directions spanned by the built beams (a few 1e-4 of the largest) mixed with the round-off null space and were
@@ -1167,6 +1168,8 @@ Bugfixes:
 - On Metal, the truth value of an array of more than one element raises NumPy's `ValueError` instead of torch's
   `RuntimeError`, and that of an empty one follows NumPy (it raises from NumPy 2.2), so `==` between objects holding a
   list, tuple or dict of Metal arrays compares them item by item instead of raising
+- Real-space multislice on the CPU aborted the whole process on macOS (`Numba workqueue threading layer is terminating: Concurrent access has been detected`) as soon as dask ran its Laplacian stencil from several threads, with every numba installation that has neither TBB nor OpenMP; the launches of the stencil now take turns under that layer and stay concurrent under the others ([#713](https://github.com/abTEM/abTEM/pull/713)).
+- The GPU Laplacian stencil of `RealSpaceMultislice` returns an empty result for a batch of 0 instead of launching a kernel with a grid of depth 0, which CUDA rejects: lazy waves sliced to no positions with `expansion_scope="full"` and `return_backscattered=True` ([#713](https://github.com/abTEM/abTEM/pull/713)).
 
 Documentation:
 
