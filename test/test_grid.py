@@ -40,6 +40,8 @@ def check_grid_consistent(extent, gpts, sampling):
 
 
 @given(grid_data=grid_data())
+# 1.0000000000000002 / 0.05 is 20.000000000000004 in floats; the grid has 20 points.
+@example(grid_data={"gpts": None, "extent": 1.0000000000000002, "sampling": 0.05})
 def test_create_grid(grid_data):
     grid = Grid(**grid_data)
 
@@ -55,7 +57,12 @@ def test_create_grid(grid_data):
         if extent is None:
             assert np.allclose(grid.sampling, ensure_is_tuple(sampling, 2))
         elif gpts is None:
-            adjusted_sampling = extent / np.ceil(np.array(extent) / np.array(sampling))
+            adjusted_sampling = tuple(
+                e / safe_ceiling_int(e / d)
+                for e, d in zip(
+                    ensure_is_tuple(extent, 2), ensure_is_tuple(sampling, 2)
+                )
+            )
             assert np.allclose(grid.sampling, adjusted_sampling)
 
 
