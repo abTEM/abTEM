@@ -31,9 +31,10 @@ dependencies = [
     "pyfftw",
     "scipy",
     # 0.61.0 to 0.62.1 crash building a potential on a GPU; macOS has no CUDA, and
-    # numba 0.63 and llvmlite 0.46 have no wheels for Intel Macs
+    # numba 0.63 and llvmlite 0.46 have no wheels for Intel Macs, whose last numba is 0.62
     "numba>=0.63.1; sys_platform != 'darwin'",
-    "numba; sys_platform == 'darwin'",
+    "numba; sys_platform == 'darwin' and platform_machine != 'x86_64'",
+    "numba<0.63; sys_platform == 'darwin' and platform_machine == 'x86_64'",
     "dask>=2025.1.0,!=2025.12.*,!=2026.1.0,!=2026.1.1",  # defers to ArrayObject via __array_priority__
     "distributed",
     "zarr>=3.1",  # create_array(data=...) requires the 3.1 API
