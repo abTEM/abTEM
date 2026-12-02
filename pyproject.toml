@@ -123,6 +123,16 @@ test = [
     "xarray",
 ]
 
+[tool.uv]
+# uv resolves every extra together (`uv lock`, `uv sync`); pip ignores this table.
+# `cuda12` and `cuda13` need different CUDA majors of `cuda-toolkit`. uv's resolution
+# also pairs `cuda12` with the torch of `mps`, whose Linux-only `cuda-toolkit` 13.x
+# pin then clashes with it.
+conflicts = [
+    [{ extra = "cuda12" }, { extra = "cuda13" }],
+    [{ extra = "cuda12" }, { extra = "mps" }],
+]
+
 [tool.setuptools]
 zip-safe = false
 include-package-data = true
