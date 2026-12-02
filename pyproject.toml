@@ -179,6 +179,7 @@ ignore = ["E741", "E743"]
 # applies to every GPU-touching test to take effect; it's a no-op without
 # -n/--numprocesses, so it's harmless for a plain, non-parallel `pytest` run.
 addopts = "--dist=loadgroup"
+testpaths = ["test"]
 filterwarnings = [
     "error",
     # Advice on faster grids for Metal; the tests choose their grids for coverage.
