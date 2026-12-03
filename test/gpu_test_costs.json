@@ -23,8 +23,6 @@
  "test/test_detector_components.py::test_prism_components_match_the_exit_wave_route": 1.51,
  "test/test_detector_components.py::test_prism_components_of_several_energies": 3.39,
  "test/test_detector_components.py::test_the_result_of_a_scan_is_not_averaged_again": 5.87,
- "test/test_ebsd.py::TestDevices::test_the_builders": 3.26,
- "test/test_ebsd.py::TestDevices::test_the_engine": 3.57,
  "test/test_energy_ensemble_detectors.py::test_each_energy_matches_a_single_energy_run": 3.34,
  "test/test_gpaw.py::test_gpaw_magnetic_fields_report_the_strained_default_box_once": 3.44,
  "test/test_gpaw.py::test_gpaw_potential_built_on_a_device_matches_the_cpu_build": 6.06,

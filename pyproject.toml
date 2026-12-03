@@ -74,12 +74,6 @@ cuda12 = [
 cuda13 = [
     "cupy-cuda13x[ctk]>=14.2.0",
 ]
-# EBSD: spglib finds a crystal's symmetry, and h5py writes EMsoft master
-# patterns.
-ebsd = [
-    "h5py>=3.0",
-    "spglib>=2.0",
-]
 # Install every optional runtime extra at once. GPU packages (cupy, dask-cuda,
 # torch) are intentionally excluded: their wheels are CUDA/RAPIDS-version or
 # platform specific and must be installed to match the local machine (see the
@@ -88,7 +82,6 @@ ebsd = [
 all = [
     "abtem[extra]",
     "abtem[gpaw]",
-    "abtem[ebsd]",
 ]
 
 [dependency-groups]

@@ -458,9 +458,7 @@ Bugfixes:
   message of a missing FFT library now has the space it lacked. The error of `GPAWPotential` without a usable GPAW
   carries the import error. `AtomsEnsemble` of `.gpw` paths, which raised a bare `AssertionError`, and the
   interactive `show`, which failed with an `AttributeError`, raise the import error of a missing or broken GPAW or
-  ipywidgets itself. In `abtem.ebsd` the errors of a missing spglib or h5py carry the import error, and an EBSD
-  reference pattern or an EMsoft master pattern made without an importable spglib warns or raises that spglib "could
-  not be imported", with the cause, where it said spglib was not installed.
+  ipywidgets itself.
   `abtem.visualize.widgets.ipywidgets_not_installed` and `abtem.inelastic.phonons.Reader`, which abTEM did not use,
   are removed ([PR #697](https://github.com/abTEM/abTEM/pull/697))
 - `slider_from_axes_metadata` starts a slider at the coordinate nearest a `default_value` given as a plain Python
@@ -474,8 +472,7 @@ Bugfixes:
   for `distributed` without `Client.register_plugin` and CuPy without `ufunc.at`, which the dependencies exclude,
   are removed ([PR #697](https://github.com/abTEM/abTEM/pull/697))
 - Errors that used to be absorbed reach the caller: a `NotImplementedError` raised inside an override of a scan's
-  `_get_weights` (the weights were dropped), an error of the symmetry search of an EBSD reference pattern other than
-  spglib finding no symmetry (the pattern was built with the symmetry unknown), and an error of the strain check of a
+  `_get_weights` (the weights were dropped), and an error of the strain check of a
   default box other than a box with no whole repetition or a cell without a third vector (the check was skipped)
   ([PR #697](https://github.com/abTEM/abTEM/pull/697))
 - abTEM warns once, where the configuration is loaded, about a section of keys that a configuration file or an
@@ -944,7 +941,7 @@ Bugfixes:
   other potentials raised unrelated errors or returned no slices. A `last_slice` one past the end, which
   `CrystalPotential.generate_slices` and `ChargeDensityPotential.generate_slices` clamped and
   `PotentialArray.generate_chunked_slices` accepted, raises too ([PR #659](https://github.com/abTEM/abTEM/pull/659))
-- A lazy frozen-phonon scan, PRISM scan (`SMatrix.scan`, `SMatrix.transition_potential_scan`) or `to_cpu()` of lazy waves from GPU or Metal work, and every result derived from one (`rechunk`, indexing, reductions, arithmetic, filters, ...), is computed with the synchronous scheduler, or on the dask-cuda client, also when it is held on the CPU (the detectors' default `to_cpu=True`, or `to_cpu()`) and the device is given per object while the global `device` is `"cpu"`. Before, these ran on dask's threaded scheduler, which the GPU and Metal backends cannot use. The lazy builds of `EBSD` (`build(lazy=True)`), `EBSDDetectorPattern` (`build(lazy=True)`, `scan(lazy=True)`) and `EBSDReferencePattern` (`build(lazy=True)`) follow the same rule. Their `SphericalPattern` results (`EBSDReferencePattern`, and `EBSD` with `BackscatterDetector(directions=...)`) always computed on dask's threaded scheduler, whatever the device; `SphericalPattern.compute` now follows the device of its graph: the synchronous scheduler, or the dask-cuda client, for GPU or Metal work, and with `dask.multi-gpu` set, more than one GPU and no client, it starts the dask-cuda cluster. A `scheduler=` passed to `compute()` is still used as given. Like `ArrayObject.compute`, `SphericalPattern.compute` now shows the progress bar set by `diagnostics.progress_bar` (`"tqdm"` by default) and returns the profilers when `profiler=True` is passed ([PR #659](https://github.com/abTEM/abTEM/pull/659), [PR #661](https://github.com/abTEM/abTEM/pull/661))
+- A lazy frozen-phonon scan, PRISM scan (`SMatrix.scan`, `SMatrix.transition_potential_scan`) or `to_cpu()` of lazy waves from GPU or Metal work, and every result derived from one (`rechunk`, indexing, reductions, arithmetic, filters, ...), is computed with the synchronous scheduler, or on the dask-cuda client, also when it is held on the CPU (the detectors' default `to_cpu=True`, or `to_cpu()`) and the device is given per object while the global `device` is `"cpu"`. Before, these ran on dask's threaded scheduler, which the GPU and Metal backends cannot use ([PR #659](https://github.com/abTEM/abTEM/pull/659), [PR #661](https://github.com/abTEM/abTEM/pull/661))
     - **Behaviour change:** the default `SMatrix.scan` on CUDA, and `SMatrix.transition_potential_scan` and `upsample=True` scans on any accelerator, run one task per S-matrix ensemble member, and those tasks return host measurements, so no layer of the graph holds a device array. They computed on the threaded scheduler, which keeps every member's S-matrix on the GPU at once, and now use the synchronous scheduler (or the dask-cuda client). On one A100 80 GB, with 4, 6 and 12 members of 0.09, 1.44 and 3.46 GB of S-matrix, the device memory peaked at 4.5, 23.6 and 71.8 GB with the threaded scheduler and at 1.6, 5.0 and 7.6 GB with the synchronous one, and the threaded run took 7-17 % longer; the results are bit-identical. A scheduler passed to `compute` is still used as given. Under a distributed client that is not a single-threaded dask-cuda client, these scans now run on the synchronous scheduler in the client process when the device is GPU or Metal, where the client ran them before, as for other GPU results. On CUDA with `dask.multi-gpu` set, more than one GPU and no client, they start the dask-cuda cluster
 - Monte Carlo plasmons: `MonteCarloPlasmons.draw_events` runs again, where it raised `TypeError` because
   `PlasmonScatteringEvents` was abstract ([PR #617](https://github.com/abTEM/abTEM/pull/617))
