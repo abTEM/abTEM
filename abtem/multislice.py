@@ -19,7 +19,7 @@ from abtem.core import config
 from abtem.core.axes import AxisMetadata
 from abtem.core.backend import emulates_float64, get_array_module
 from abtem.core.chunks import Chunks, ValidatedChunks, validate_chunks
-from abtem.core.complex import complex_exponential
+from abtem.core.complex import abs2, complex_exponential
 from abtem.core.diagnostics import TqdmWrapper
 from abtem.core.energy import energy2wavelength
 from abtem.core.ensemble import (
@@ -958,6 +958,41 @@ class RealSpaceMultislice:
     tolerance: float = 1e-16
 
 
+def _uses_phase_scramble_mixing(potential) -> bool:
+    """Whether `potential` yields phase-scrambled slices (see `CrystalPotential`)."""
+    return getattr(potential, "_phase_scrambles", False)
+
+
+def _total_intensity(waves: Waves):
+    """The total intensity of every member of ``waves``."""
+    xp = get_array_module(waves.device)
+    return xp.sum(abs2(waves._array), axis=(-2, -1), keepdims=True)
+
+
+def _rescale_total_intensity(waves: Waves, target) -> None:
+    """Rescale every member of ``waves`` in place to the total intensity ``target``.
+
+    The transmission functions of ``mixing="phase_scramble"`` are an average of
+    the pool's transmission functions with random phases, so they are not unitary,
+    and the intensity of the wave would decay geometrically with depth. Every step
+    of the multislice is linear in the wave, so rescaling a member after a slice
+    changes only its overall intensity, which is held at the incident one. Each
+    member is rescaled by itself, as each is a separate measurement, such as one
+    probe position.
+    """
+    xp = get_array_module(waves.device)
+    total = xp.maximum(_total_intensity(waves), np.finfo(get_dtype()).tiny)
+    waves._array = waves._array * xp.sqrt(target / total)
+
+
+def _require_no_phase_scramble_mixing(potential, method: str) -> None:
+    if _uses_phase_scramble_mixing(potential):
+        raise NotImplementedError(
+            f"mixing='phase_scramble' is not supported by {method}; it is "
+            "supported by the multislice with FourierMultislice."
+        )
+
+
 def multislice_and_detect(
     waves: Waves,
     potential: BasePotential,
@@ -1035,6 +1070,11 @@ def multislice_and_detect(
         # moved to MultisliceTransform
         # detectors = list(detectors) + [WavesDetector()]
 
+    if not isinstance(algorithm, FourierMultislice):
+        # the mixed slices are transmission functions, which only the Fourier
+        # step can apply
+        _require_no_phase_scramble_mixing(potential, "RealSpaceMultislice")
+
     if isinstance(algorithm, FourierMultislice):
         antialias_aperture = AntialiasAperture()
         propagator = FresnelPropagator()
@@ -1105,6 +1145,8 @@ def multislice_and_detect(
         reason = _EmulatedDoubleMultislice.unsupported_reason(
             waves, algorithm, return_backscattered
         )
+        if reason is None and _uses_phase_scramble_mixing(potential):
+            reason = "phase-scrambled waves are rescaled on the host after every slice"
         if reason is not None:
             _warn_multislice_stays_on_the_host(reason)
             emulate_float64 = False
@@ -1142,16 +1184,25 @@ def multislice_and_detect(
         # back-propagation of its backscattered waves.
         forward_slices = []
 
-        # One stream of slices across the chunks: the last slice of a chunk
-        # looks ahead to the first slice of the next one, so only the exit
-        # face is stepped without a next slice.
-        potential_slices = (
-            potential_slice
-            for potential_chunk in potential_configuration.generate_chunked_slices(
-                chunk_size=potential_chunk_size
+        phase_scramble = _uses_phase_scramble_mixing(potential_configuration)
+        if phase_scramble:
+            # the mixed transmission functions depend on the energy, which the
+            # chunked slices are not given
+            incident_intensity = _total_intensity(waves)
+            potential_slices = potential_configuration.generate_slices(
+                energy=waves._valid_energy
             )
-            for potential_slice in potential_chunk.generate_slices()
-        )
+        else:
+            # One stream of slices across the chunks: the last slice of a chunk
+            # looks ahead to the first slice of the next one, so only the exit
+            # face is stepped without a next slice.
+            potential_slices = (
+                potential_slice
+                for potential_chunk in potential_configuration.generate_chunked_slices(
+                    chunk_size=potential_chunk_size
+                )
+                for potential_slice in potential_chunk.generate_slices()
+            )
 
         for potential_slice, next_slice in lookahead(potential_slices):
             if emulated is not None:
@@ -1162,6 +1213,8 @@ def multislice_and_detect(
                 )
             else:
                 waves = multislice_step(waves, potential_slice, next_slice=None)
+            if phase_scramble:
+                _rescale_total_intensity(waves, incident_intensity)
             tqdm_pbar.update_if_exists(int(n_waves))
 
             if return_backscattered:
@@ -1329,6 +1382,8 @@ def transition_potential_multislice_and_detect(
 
     if _is_full_expansion_scope(algorithm):
         raise NotImplementedError(_FULL_EXPANSION_SCOPE_MESSAGE)
+
+    _require_no_phase_scramble_mixing(potential, "the core-loss multislice")
 
     def _update_loss_measurements(
         measurements, waves, detectors, potential, slice_index, potential_index
@@ -1755,6 +1810,15 @@ class MultisliceTransform(WavesTransform[BaseMeasurements]):
             multislice_func = multislice_and_detect
 
         potential = validate_potential(potential)
+        # refused here as well as in the drivers, so that a lazy run fails when it
+        # is set up rather than when it is computed
+        if multislice_func is transition_potential_multislice_and_detect:
+            _require_no_phase_scramble_mixing(potential, "the core-loss multislice")
+        elif not isinstance(
+            multislice_func_kwargs.get("algorithm", FourierMultislice()),
+            FourierMultislice,
+        ):
+            _require_no_phase_scramble_mixing(potential, "RealSpaceMultislice")
 
         self._potential = potential
 
