@@ -82,23 +82,6 @@ Features:
 - C-PRISM: `SMatrix(upsample=True)` reduces every probe from the complete plane-wave expansion of the
   aperture, so the interpolation factor only sets the number of multislice runs. Adds
   `CompressedSMatrixArray` and `GridScan.commensurate` ([PR #318](https://github.com/abTEM/abTEM/pull/318))
-- Phonon-loss (thermal diffuse scattering) energy-loss workflow: `EnergyResolvedAtomsEnsemble`,
-  `phonon_loss_diffraction_patterns`, `momentum_resolved_spectrum` and `MomentumResolvedSpectrum`,
-  the `SpectralAnnularDetector` and `SpectralSlitDetector`, and detailed-balance thermal weighting that
-  splits the classical TDS signal into loss and gain sides
-  ([PR #324](https://github.com/abTEM/abTEM/pull/324), [PR #351](https://github.com/abTEM/abTEM/pull/351))
-- `elastic_diffuse_diffraction_patterns` (also a `Waves` method) forms the total, elastic and diffuse
-  intensity of any exit waves with a frozen-phonon axis, keeping every other ensemble axis. It has
-  `unbiased=True` for the $(N - 1)/N$ bias of the diffuse part and `reduction_dtype="float64"` for diffuse
-  signals much weaker than the total. `phonon_loss_diffraction_patterns` now builds on it and gains the
-  same options. Its keyword `component` becomes `components`, and the components `"incoherent"`,
-  `"coherent"` and `"tds"` become `"total"`, `"elastic"` and `"diffuse"`; the old names raise a
-  `ValueError` naming the new one. `"all"` stacks `("total", "elastic", "diffuse")`, a tuple or list of names
-  stacks them in the order given, and the metadata key `phonon_loss_component` becomes
-  `frozen_phonon_component`. The loss/gain unfolding refuses a bool, negative or non-finite `temperature`;
-  at zero the whole signal is on the loss side. `momentum_resolved_spectrum` takes the diffuse component from a
-  stacked result and raises a `ValueError` for the total or elastic component, which contain the Bragg
-  intensity ([PR #484](https://github.com/abTEM/abTEM/pull/484))
 - Linear-scaling PRISM-EELS for core-loss simulations: `SMatrix.transition_potential_scan`, with
   single- and double-channel scattering and an optional windowed inelastic crop
   ([PR #289](https://github.com/abTEM/abTEM/pull/289))
@@ -114,10 +97,6 @@ Features:
   `FourierMultislice(order="exact")`, replacing the paraxial approximation. Spatial frequencies beyond
   `k > 1 / lambda` are treated as evanescent rather than propagating; the paraxial propagator remains
   available as `order=1` ([PR #298](https://github.com/abTEM/abTEM/pull/298))
-- Magnetic potentials and fields from collinear GPAW calculations: `gpaw_magnetic_fields` builds the
-  electrostatic potential, vector potential and magnetic field from the same calculator(s) in one call,
-  returning a `GPAWMagneticFields` bundle with `.tile()`, `.combined_potential()` and `.show()`;
-  `rotate_field` now defaults to `"auto"` ([PR #326](https://github.com/abTEM/abTEM/pull/326))
 - `GPAWParametrization` is now usable: it fits a Lobato-form IAM potential to the X-ray scattering factor
   of an all-electron GPAW calculation, with working ionization support and a regularized fit
   ([PR #329](https://github.com/abTEM/abTEM/pull/329))
@@ -157,8 +136,6 @@ Features:
       waves it is matched to
     - New `num_slices`, which divides the height into that many equal slices, for exact control of the
       slicing as `gpts` gives of the grid
-    - `MagneticField` and `VectorPotential` take the same arguments and choose the same grid and slices as a
-      `Potential` of the same atoms
     - New `grid.round-to-fast-fft` config key (`'auto'`/`True`/`False`), `Grid.round_to_fast_fft()`, and
       `is_fast_fft_size`/`next_fast_fft_size` helpers in `abtem.core.fft`
 - Significant improvements on simulating large potentials on GPU, alongside minor performance improvements
@@ -356,12 +333,6 @@ Dependencies:
 
 Bugfixes:
 
-- **Behaviour change:** `MagneticField` and `VectorPotential` interpolate their tabulated integrals between the
-  0.1 Å table nodes along z instead of snapping each slice limit to the nearest node. A limit halfway between two
-  nodes moved a whole node interval of the atom's integral between the neighbouring slices depending on one
-  ulp, which moved the transverse components of the first slice near the atom by up to 60 % (5 % of the
-  field's maximum). Slices whose limits lie off the nodes change slightly; the slices of a cell still add up to the same
-  integral through it
 - `MeasurementsEnsemble.show()` plots along the last ensemble axis that is not exploded instead of raising `IndexError`; exploding every axis raises a `ValueError` that says why. `RealSpaceLineProfiles.show(logscale=True)` works (the keyword reached matplotlib's `Line2D`), with limits computed for positive values with one margin rule, and a warning when there is none. `max_batch_multislice` and the other batch sizes accept NumPy integers. `show_atoms` raises a `ValueError` for a plane that is not a string such as `'xy'`; the pair of viewing angles its documentation offered was never implemented, and the documentation now says so. Also in 1.0.12.
 - C-PRISM (`upsample=True`) in single precision chooses the retained modes in double precision. The eigendecompositions
   that pick them are of normal matrices, which square the condition number, so in single precision the weakest
@@ -393,8 +364,7 @@ Bugfixes:
 - Plots: the log scale can be switched on and off for line profiles and complex (domain-coloured) images, which
   raised a `TypeError` because their `set_logscale` took no argument (and, for complex images, then did nothing: it
   now gives the logarithmic amplitude scale and the opacity of `show(logscale=True)` and switches back); the extent of an image converts its y axis with
-  the units of the y axis, not the x axis; `PlasmonScatteringEvents.show_cumulative_scattering_events` plots the
-  requested integer `num_excitations` instead of the first and no longer prints the axes ([PR #695](https://github.com/abTEM/abTEM/pull/695))
+  the units of the y axis, not the x axis ([PR #695](https://github.com/abTEM/abTEM/pull/695))
 - Measurements: `poisson_noise()` with neither `dose_per_area` nor `total_dose` raises the intended
   `RuntimeError` instead of failing inside NumPy with a NaN dose; `IndexedDiffractionPatterns.normalize_to_spot` keeps
   the reciprocal lattice vectors (it replaced them by the spot positions) and `poisson_noise(dose_per_area=...)` on it
@@ -414,10 +384,8 @@ Bugfixes:
   of the lattice and streamed reductions
   count the real size of an element, so at double precision they hold half the rows instead of exceeding their memory
   budget; the window view of a compressed S-matrix keeps `max_batch_expansion` ([PR #695](https://github.com/abTEM/abTEM/pull/695))
-- Potentials and fields: `ChargeDensityPotential` with `repetitions` displaces the repeated atoms of each frozen-phonon
-  configuration (every configuration was the undisplaced repeated cell); `depth_profile` works for magnetic fields and
-  vector potentials, keeping the components as an ensemble axis (it raised a `RuntimeError`); `GPAWMagneticField` and
-  `GPAWVectorPotential` have the labelled component axis of their base classes (it was `None`); the documented default
+- Potentials: `ChargeDensityPotential` with `repetitions` displaces the repeated atoms of each frozen-phonon
+  configuration (every configuration was the undisplaced repeated cell); the documented default
   `slice_thickness` of `ChargeDensityPotential` and `GPAWPotential` is the 1.0 Å of the code, not 0.5 Å ([PR #695](https://github.com/abTEM/abTEM/pull/695))
 - `BlochWaves.rotate` continues the orientation the Bloch waves already have, so `bloch_waves.rotate(a).rotate(b)`
   is `bloch_waves.rotate(a, b)`: the rotations are about fixed axes, in the order given, whether they come in one call
@@ -650,8 +618,7 @@ Bugfixes:
   diffraction patterns, for example from `Waves.diffraction_patterns(return_complex=True)`, instead of returning
   complex polar measurements whose conversion to diffraction patterns kept only the real part. Bin the
   `.intensity()` instead ([PR #651](https://github.com/abTEM/abTEM/pull/651))
-- PRISM handles a potential with several ensemble axes, such as an `EnergyResolvedAtomsEnsemble` (energy loss
-  x configuration): `SMatrix.build`, `reduce`, `scan` and `transition_potential_scan`, eager and lazy, match
+- PRISM handles a potential with several ensemble axes (such as energy and configuration): `SMatrix.build`, `reduce`, `scan` and `transition_potential_scan`, eager and lazy, match
   multislice. The lazy build failed with "Chunks and shape must be of the same length/dimension", which also
   stopped the elastic `reduce` and `scan` without `upsample`, eager and lazy. With `ensemble_mean=True`, the eager
   `upsample=True` reduction and the eager `transition_potential_scan` raised an `IndexError`. Results with at
@@ -677,8 +644,6 @@ Bugfixes:
 - `GPAWPotential` single-calculator `frozen_phonons` ensemble building
   ([PR #327](https://github.com/abTEM/abTEM/pull/327)), plus removal of dead and broken code from
   `GPAWPotential` and `GPAWParametrization` ([PR #328](https://github.com/abTEM/abTEM/pull/328))
-- `FieldArray.tile()` for vector-valued fields, and unsupported `frozen_phonons`/`repetitions` on magnetic
-  fields now raise instead of being silently ignored ([PR #326](https://github.com/abTEM/abTEM/pull/326))
 - Silent corruption in eager multislice for potentials with two or more ensemble axes
   ([PR #333](https://github.com/abTEM/abTEM/pull/333))
 - `numba` `TypingError` in quasi-dipole interpolation on some numba/numpy pairings
@@ -828,7 +793,7 @@ Bugfixes:
       precision, as the lazy build does. The eager S-matrix, on the device or on the host, is `complex128` and
       takes twice the memory it did; `float32` is unchanged
     - Eager `SMatrix.build()` with `store_on_host=True` raised `AttributeError` on the CPU device
-    - A `GPAWPotential` of a single calculator with an `AtomsEnsemble` or `EnergyResolvedAtomsEnsemble` as
+    - A `GPAWPotential` of a single calculator with an `AtomsEnsemble` as
       `frozen_phonons` raises a `ValueError` at construction. It was accepted, and then raised `TypeError` in
       every build and multislice. One calculator takes `FrozenPhonons`; for a trajectory, pass one calculator
       per frame
@@ -943,12 +908,6 @@ Bugfixes:
   `PotentialArray.generate_chunked_slices` accepted, raises too ([PR #659](https://github.com/abTEM/abTEM/pull/659))
 - A lazy frozen-phonon scan, PRISM scan (`SMatrix.scan`, `SMatrix.transition_potential_scan`) or `to_cpu()` of lazy waves from GPU or Metal work, and every result derived from one (`rechunk`, indexing, reductions, arithmetic, filters, ...), is computed with the synchronous scheduler, or on the dask-cuda client, also when it is held on the CPU (the detectors' default `to_cpu=True`, or `to_cpu()`) and the device is given per object while the global `device` is `"cpu"`. Before, these ran on dask's threaded scheduler, which the GPU and Metal backends cannot use ([PR #659](https://github.com/abTEM/abTEM/pull/659), [PR #661](https://github.com/abTEM/abTEM/pull/661))
     - **Behaviour change:** the default `SMatrix.scan` on CUDA, and `SMatrix.transition_potential_scan` and `upsample=True` scans on any accelerator, run one task per S-matrix ensemble member, and those tasks return host measurements, so no layer of the graph holds a device array. They computed on the threaded scheduler, which keeps every member's S-matrix on the GPU at once, and now use the synchronous scheduler (or the dask-cuda client). On one A100 80 GB, with 4, 6 and 12 members of 0.09, 1.44 and 3.46 GB of S-matrix, the device memory peaked at 4.5, 23.6 and 71.8 GB with the threaded scheduler and at 1.6, 5.0 and 7.6 GB with the synchronous one, and the threaded run took 7-17 % longer; the results are bit-identical. A scheduler passed to `compute` is still used as given. Under a distributed client that is not a single-threaded dask-cuda client, these scans now run on the synchronous scheduler in the client process when the device is GPU or Metal, where the client ran them before, as for other GPU results. On CUDA with `dask.multi-gpu` set, more than one GPU and no client, they start the dask-cuda cluster
-- Monte Carlo plasmons: `MonteCarloPlasmons.draw_events` runs again, where it raised `TypeError` because
-  `PlasmonScatteringEvents` was abstract ([PR #617](https://github.com/abTEM/abTEM/pull/617))
-    - **Behaviour change:** the combined deflection of several plasmon excitations is the 2D vector sum of
-      the individual deflections, where the polar angles were summed and the sum was also used as the
-      azimuth
-    - The `CoreLoss.local_potential` docstring gives `max_angle` in mrad, not degrees
 - `BlochWaves` with a `g_max` above half the structure factor's runs, with the couplings between beams
   more than that g_max apart set to zero as its warning says, where building the structure matrix raised
   `ValueError: invalid entry in coordinates array` ([PR #635](https://github.com/abTEM/abTEM/pull/635))
@@ -1053,16 +1012,14 @@ Bugfixes:
   `order >= 2` the result was the value at the next grid node; for `order=1` it was extrapolated linearly from
   the next segment, off by at most the distance to the node times a second difference. This affected
   `Images.interpolate(method="spline")`, `interpolate_line` and `interpolate_line_at_position` of `Images` and
-  `DiffractionPatterns` (so also `Probe.profiles` and `momentum_resolved_spectrum` with a
-  `SpectralSlitDetector`), and `RealSpaceLineProfiles.interpolate` and `ReciprocalSpaceLineProfiles.interpolate`.
+  `DiffractionPatterns` (so also `Probe.profiles`), and `RealSpaceLineProfiles.interpolate` and `ReciprocalSpaceLineProfiles.interpolate`.
   On CuPy, the prefilter, the index and the weights are now computed in double precision and the sum in the
   precision of the data, so the results agree with the NumPy results to float32 rounding. On earlier CuPy
   versions the results change by float32 rounding only. **Behaviour change:** at the default float32 precision,
   the pixel positions of the line in `interpolate_line` and `interpolate_line_at_position` were Å values
   rounded to float32 (by up to 3.8e-5 pixels at 0.1 Å sampling near 100 Å). On NumPy and CuPy they are now built
   in float64 (`LineScan.get_positions` takes an optional `dtype`, by default the configured precision as before),
-  which changes the values of these functions and of what builds on them (`Probe.profiles`,
-  `momentum_resolved_spectrum`) slightly, by 5e-6 to 4e-5 of the maximum for random data in the cases checked;
+  which changes the values of these functions and of what builds on them (`Probe.profiles`) slightly, by 5e-6 to 4e-5 of the maximum for random data in the cases checked;
   at float64 precision they are unchanged. Metal keeps float32 pixel positions, so its line values shift by
   float32 noise (up to 7e-5 of the maximum in the cases checked) without becoming more accurate. The results of
   `Images.interpolate`, `RealSpaceLineProfiles.interpolate` and `ReciprocalSpaceLineProfiles.interpolate` on
@@ -1225,9 +1182,6 @@ Documentation:
 - The commensurate grid and slicing of `Potential` documented in detail in the potentials walkthrough,
   including a worked example of the commensurability artifact they remove; cross-referenced from the convergence appendix
   (manual commensurate sampling) and the performance-tips appendix (fast FFT sizes)
-- New tutorial on phonon-loss spectroscopy: energy-resolved frozen phonons, the decomposition into total, elastic
-  and diffuse intensity, the momentum-resolved spectrum $S(q, E)$, the spectral detectors and detailed-balance
-  thermal weighting
 - Energy ensembles documented in the wave-function walkthrough, with an energy series added to the
   multislice walkthrough
 - PRISM-EELS added to the core-loss tutorial, compared against the equivalent multislice scan
@@ -1250,7 +1204,6 @@ Planned for this release (not yet merged):
 
 - Support for skewed pixels (non-orthogonal x,y,z cell axes) ([PR #282](https://github.com/abTEM/abTEM/pull/282))
 - Radially variable detector sensitivity ([PR #283](https://github.com/abTEM/abTEM/pull/283))
-- Plasmons: fast `PhaseScramblePlasmons` for multislice and PRISM, and `MonteCarloPlasmons` for Bloch wave
 
 ## 1.0.12
 
