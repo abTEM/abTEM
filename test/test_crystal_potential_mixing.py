@@ -82,7 +82,8 @@ def test_mixed_slices_of_a_laterally_tiled_crystal(device):
         slices = list(crystal.generate_slices(energy=ENERGY))
 
     assert crystal._built_pool().shape[0] == 2
-    assert len(slices) == 16
+    # the crystal repeats the unit four times along z
+    assert len(slices) == 4 * unit.num_slices
     for slic in slices:
         assert isinstance(slic, TransmissionFunction)
         array = asnumpy(slic.array)
