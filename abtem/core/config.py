@@ -45,6 +45,21 @@ def _get_paths() -> list[str]:
 
 paths = _get_paths()
 
+
+def _get_dask_paths(env: Mapping[str, str] | None = None) -> list[str]:
+    """The locations of dask's configuration files, which abTEM no longer reads."""
+    if env is None:
+        env = os.environ
+    paths = [
+        "/etc/dask",
+        os.path.join(sys.prefix, "etc", "dask"),
+        *[os.path.join(prefix, "etc", "dask") for prefix in site.PREFIXES],
+        os.path.join(os.path.expanduser("~"), ".config", "dask"),
+    ]
+    if "DASK_CONFIG" in env:
+        paths.append(env["DASK_CONFIG"])
+    return list(dict.fromkeys(paths))
+
 #: Environment variables that control config *discovery* itself (see
 #: :func:`_get_paths`) rather than naming a configuration value. Excluded from
 #: :func:`collect_env` so they don't leak into the config dict as stray
@@ -319,10 +334,56 @@ def collect_legacy_env(
     return _nest_variables(d, names, env)
 
 
+def warn_about_legacy_yaml(
+    paths: Sequence[str] | None = None,
+    env: Mapping[str, str] | None = None,
+    defaults: list[Mapping] = defaults,
+) -> None:
+    """Warn about abTEM keys in dask's configuration files.
+
+    abTEM read its configuration from dask's files (``~/.config/dask``,
+    ``/etc/dask``, ``$DASK_CONFIG``) until it got its own locations, and ignores them
+    now: a key such as ``precision: float64`` there silently took its default. As for
+    the ``DASK_`` environment variables (:func:`collect_legacy_env`), only the keys
+    abTEM defines are named, and nothing is read.
+
+    Parameters
+    ----------
+    paths : list[str], optional
+        The files and directories to search. Defaults to dask's locations.
+    env : Mapping[str, str], optional
+        The system environment variables. Defaults to ``os.environ``.
+    defaults : list of Mapping, optional
+        The registered default configurations, which decide the keys abTEM defines.
+    """
+    if paths is None:
+        paths = _get_dask_paths(env)
+
+    try:
+        files = list(collect_yaml(paths=paths, return_paths=True))
+    except (ValueError, OSError):
+        return  # dask reports an unreadable file of its own
+
+    for file, contents in files:
+        if not isinstance(contents, Mapping):
+            continue
+        keys = [str(key) for key in contents if _defines_key(str(key), defaults)]
+        if keys:
+            warnings.warn(
+                f"The dask configuration file {file} sets the abTEM keys "
+                f"{', '.join(keys)}, which abTEM no longer reads from dask's "
+                f"configuration files. Move them to ~/.config/abtem (or the directory "
+                f"in $ABTEM_CONFIG), or set the ABTEM_ environment variables.",
+                FutureWarning,
+                stacklevel=3,
+            )
+
+
 def collect(
     paths: list[str] = paths,
     env: Mapping[str, str] | None = None,
     defaults: list[Mapping] = defaults,
+    legacy_paths: Sequence[str] | None = None,
 ) -> dict:
     """
     Collect configuration from paths and environment variables
@@ -338,6 +399,9 @@ def collect(
     defaults : list of Mapping, optional
         The registered default configurations, used by
         :func:`collect_legacy_env`.
+    legacy_paths : list[str], optional
+        Where :func:`warn_about_legacy_yaml` looks for abTEM keys in dask's
+        configuration files. Defaults to dask's locations.
 
     Returns
     -------
@@ -363,6 +427,8 @@ def collect(
             stacklevel=2,
         )
         yaml_configs = []
+
+    warn_about_legacy_yaml(paths=legacy_paths, env=env, defaults=defaults)
 
     configs = [
         *yaml_configs,
