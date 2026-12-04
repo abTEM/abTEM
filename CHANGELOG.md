@@ -172,7 +172,7 @@ Features:
 - `FresnelPropagator` is renamed `FreeSpacePropagator`, since its default exact order is the angular spectrum
   method, not the Fresnel approximation ([discussion #683](https://github.com/abTEM/abTEM/discussions/683));
   `_fresnel_propagator_array` and its tilted variants are renamed to match. `abtem.multislice.FresnelPropagator`
-  still works, with a `FutureWarning`
+  still works, with a `FutureWarning` ([PR #725](https://github.com/abTEM/abTEM/pull/725))
 - **Bloch waves default to the non-paraxial wave equation, `use_wave_eq="exact"`**, the counterpart of the
   default exact multislice propagator, `FourierMultislice(order="exact")`
   ([PR #447](https://github.com/abTEM/abTEM/pull/447), [PR #448](https://github.com/abTEM/abTEM/pull/448)).
