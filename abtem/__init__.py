@@ -27,6 +27,7 @@ from abtem.detectors import (
 )
 from abtem.ebsd import (
     EBSD,
+    ECCI,
     ECP,
     BackscatterDetector,
     EBSDPatternImages,
@@ -134,6 +135,7 @@ __all__ = [
     "StructureFactor",
     "EBSD",
     "ECP",
+    "ECCI",
     "EBSDReferencePattern",
     "BackscatterDetector",
     "EBSDPatternImages",

@@ -14,6 +14,7 @@ from abtem.core.utils import safe_ceiling_int
 from abtem.core.energy import energy2wavelength
 from abtem.ebsd import (
     EBSD,
+    ECCI,
     ECP,
     AntialiasLossWarning,
     BackscatterDetector,
@@ -1607,6 +1608,134 @@ class TestECP:
         for keyword in ("backscatter_energy", "illumination"):
             with pytest.raises(TypeError, match=keyword):
                 make_ecp(silicon_slab(), grid, **{keyword: 20e3})
+
+
+def tilted_probe(semiangle_cutoff=20.0, tilt=(0.0, 0.0), **kwargs):
+    """A probe at 30 keV, as the other calculations here."""
+    return abtem.Probe(
+        energy=30e3, semiangle_cutoff=semiangle_cutoff, tilt=tilt, **kwargs
+    )
+
+
+def window(width, thickness=16.0):
+    """A square of silicon cut about [001], not periodic in x and y."""
+    zone_axis = np.array([0.0, 0.0, 1.0])
+    return rotated_slab(SILICON, zone_axis, (width, width, thickness))[0]
+
+
+def make_ecci(atoms, sampling=0.15, slice_thickness=1.0, **kwargs):
+    """ECCI of `atoms`, on the plain grid and equal slices."""
+    potential = abtem.Potential(
+        atoms, projection="finite", **plain_grid(atoms, sampling, slice_thickness)
+    )
+    return ECCI(potential, **kwargs)
+
+
+class TestECCI:
+    """The ECP of a scanned probe, relative to the same probe without scattering."""
+
+    def test_a_featureless_specimen_yields_one(self, featureless):
+        images = make_ecci(window(10.0)).scan(
+            tilted_probe(tilt=(30.0, -10.0)), [[1.3, 4.1], [5.0, 5.0], [9.2, 0.4]]
+        )
+        assert np.allclose(np.asarray(images.array), 1.0, atol=1e-5)
+
+    def test_a_probe_of_one_plane_wave_is_the_ecp(self):
+        # the window holds plane waves 7 mrad apart: the cone holds one
+        slab = window(10.0)
+        tilt = (40.0, -25.0)
+        yields = make_ecci(slab).scan(
+            tilted_probe(semiangle_cutoff=1.0, tilt=tilt), [[2.0, 3.0], [7.5, 1.0]]
+        )
+        # a tilt travels along (tan theta_x, tan theta_y, 1)
+        direction = np.append(np.tan(np.array(tilt) / 1e3), 1.0)
+        ecp = make_ecp(slab, direction[None] / np.linalg.norm(direction)).build()
+        expected = np.asarray(ecp.array)[0]
+        assert np.allclose(np.asarray(yields.array), expected, rtol=1e-4)
+
+    def test_in_a_perfect_crystal_is_the_ecp_of_its_cone(self):
+        # a periodic crystal: averaged over the cell, the probe's plane waves add
+        # incoherently, weighted by the aperture
+        cell = ase.build.bulk("Si", "diamond", a=5.431, cubic=True) * (2, 2, 3)
+        ecci = make_ecci(cell, sampling=0.1)
+        probe = tilted_probe(semiangle_cutoff=12.0, tilt=(15.0, 5.0))
+        scan = abtem.GridScan((0, 0), (5.431, 5.431), gpts=(3, 3), endpoint=False)
+        images = ecci.scan(probe, scan)
+
+        matched = probe.copy()
+        matched.grid.match(ecci.potential)
+        weight = np.abs(np.fft.fft2(np.asarray(matched.build(lazy=False).array))) ** 2
+        kx, ky = np.meshgrid(
+            *(np.fft.fftfreq(n, d) for n, d in zip(matched.gpts, matched.sampling)),
+            indexing="ij",
+        )
+        held = weight > 1e-8 * weight.max()
+        wavelength = energy2wavelength(30e3)
+        carrier = np.tan(np.array([15.0, 5.0]) / 1e3)
+        carrier = carrier / np.sqrt(1 + (carrier**2).sum())
+        transverse = carrier + wavelength * np.column_stack([kx[held], ky[held]])
+        directions = np.column_stack(
+            [transverse, np.sqrt(1 - (transverse**2).sum(axis=1))]
+        )
+        ecp = np.asarray(ECP(ecci.potential, directions, 30e3).build().array)
+        expected = (weight[held] * ecp).sum() / weight[held].sum()
+        assert held.sum() > 5
+        assert np.isclose(np.asarray(images.array).mean(), expected, rtol=5e-3)
+
+    def test_does_not_depend_on_atoms_out_of_the_probes_reach(self):
+        # windows cut from the crystal hold different shares of the atoms at
+        # their edges, which a whole-window normalization would follow
+        probe = tilted_probe(semiangle_cutoff=20.0)
+        density = len(SILICON) / SILICON.get_volume()
+        yields, shares = [], []
+        for width in (12.0, 18.0, 24.0):
+            slab = window(width)
+            shares.append(len(slab) / (density * width**2 * 16.0))
+            centre = width / 2 + np.array([[0.0, 0.0], [0.7, -0.4]])
+            yields.append(np.asarray(make_ecci(slab).scan(probe, centre).array))
+        assert np.ptp(shares) > 0.1
+        assert np.ptp(yields, axis=0).max() < 0.01 * np.mean(yields)
+        # channelling down [001] makes the yield differ from one
+        assert abs(np.mean(yields) - 1.0) > 0.05
+
+    def test_scans_give_images_profiles_and_ensembles(self):
+        ecci = make_ecci(window(10.0))
+        probe = tilted_probe(semiangle_cutoff=[10.0, 20.0])
+        images = ecci.scan(probe, abtem.GridScan((2, 2), (6, 5), gpts=(3, 2)))
+        assert isinstance(images, abtem.Images)
+        assert images.shape == (2, 3, 2)
+        assert np.allclose(images.sampling, (4 / 3, 1.5))
+        assert images.metadata["technique"] == "ECCI"
+        assert images.metadata["energy"] == 30e3
+
+        profiles = ecci.scan(probe, abtem.LineScan((1, 1), (8, 1), gpts=4))
+        assert isinstance(profiles, abtem.RealSpaceLineProfiles)
+        assert profiles.shape == (2, 4)
+
+        ensemble = ecci.scan(tilted_probe(), [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
+        assert isinstance(ensemble, abtem.MeasurementsEnsemble)
+        assert ensemble.shape == (3,)
+
+        # the same positions give the same yields whatever the scan
+        grid = images.array[1]
+        positions = abtem.GridScan((2, 2), (6, 5), gpts=(3, 2)).get_positions()
+        single = ecci.scan(tilted_probe(), np.asarray(positions).reshape(-1, 2))
+        assert np.allclose(np.asarray(single.array).reshape(3, 2), grid, rtol=1e-5)
+
+    def test_lazily_and_in_batches(self):
+        ecci = make_ecci(window(10.0))
+        scan = abtem.GridScan((2, 2), (6, 6), gpts=(3, 3))
+        eager = ecci.scan(tilted_probe(), scan, lazy=False)
+        lazy = ecci.scan(tilted_probe(), scan, lazy=True, max_batch=2)
+        assert lazy.is_lazy
+        assert np.allclose(np.asarray(lazy.compute().array), np.asarray(eager.array))
+
+    def test_takes_a_probe_at_one_energy(self):
+        ecci = make_ecci(window(10.0))
+        with pytest.raises(ValueError, match="Probe"):
+            ecci.scan(abtem.PlaneWave(energy=30e3), [[1.0, 1.0]])
+        with pytest.raises(ValueError, match="single energy"):
+            ecci.scan(abtem.Probe(semiangle_cutoff=20.0), [[1.0, 1.0]])
 
 
 class TestDepth:

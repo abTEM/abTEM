@@ -213,6 +213,144 @@ def _sum_dtype(xp) -> np.dtype:
     return np.dtype(np.float64)
 
 
+def _overlap(waves: Waves, source, device: str):
+    """Sum of |waves|^2 * source over the pixels, per wave and source.
+
+    Returns an array of shape ``(waves, sources)``.
+    """
+    xp = get_array_module(device)
+    n_waves = int(np.prod(waves.shape[:-2]))
+
+    # (waves, pixels) @ (pixels, sources) -> (waves, sources)
+    if device_name_from_array_module(xp) == "mps":
+        # torch tensors cannot be viewed through a NumPy dtype
+        array = waves.array.reshape(n_waves, -1)
+        intensity = (array.real * array.real) + (array.imag * array.imag)
+        return intensity @ source.reshape(-1, intensity.shape[1]).T
+
+    # |psi|^2 without abs(): square the interleaved real and imaginary parts
+    # and contract them against the source repeated twice
+    real_view = waves.array.view(get_dtype(complex=False))
+    real_view = real_view.reshape(n_waves, -1)
+
+    # a one-dimensional repeat; cupy's repeat along an axis is very slow
+    source_flat = source.reshape(-1, real_view.shape[1] // 2)
+    source_interleaved = xp.repeat(source_flat.ravel(), 2).reshape(
+        source_flat.shape[0], -1
+    )
+
+    return (real_view * real_view) @ source_interleaved.T
+
+
+def _slice_totals(emitted, xp, dtype, thickness: float):
+    """The emission a plane wave lights in a specimen that does not scatter.
+
+    The wave stays one everywhere, so it is the slice's whole emission, of
+    shape ``(sources, 1)``, the same for every wave; None for a slice that
+    collects nothing.
+    """
+    if emitted is None:
+        return None
+    return xp.sum(emitted, axis=(-2, -1), dtype=dtype)[:, None]
+
+
+def _collect_emission(
+    waves: Waves,
+    prepared: tuple,
+    weights: np.ndarray,
+    slice_bins: np.ndarray,
+    n_bins: int,
+    depth_tolerance: float,
+    order,
+    energy: float,
+    device: str,
+    reference: Callable,
+    progress: Optional[TqdmWrapper] = None,
+):
+    """Propagate `waves` through a slab and collect the emission they light.
+
+    At every slice, the emission of its atoms is weighted by the waves'
+    intensity and by the depth weight, and divided by the same sum for a
+    specimen that does not scatter, which `reference` gives. Numerator and
+    denominator are summed over the slab, per depth bin, and divided once.
+
+    Parameters
+    ----------
+    waves : Waves
+        The incident waves, ``n`` of them along their ensemble axes.
+    prepared : tuple
+        A configuration's built potential and emitting atoms, from `_prepare`.
+    reference : callable
+        ``reference(emitted, xp, dtype, thickness)`` gives the reference
+        emission of a slice, of shape ``(sources, n)`` or ``(sources, 1)``, read
+        at the plane the slice's atoms are placed on. It is called once per
+        slice, in order, with ``emitted`` None where nothing is collected, and
+        is given the slice's thickness to advance by.
+
+    Returns
+    -------
+    yields : array
+        Of shape ``(bins, sources, n)``.
+    """
+    potential, emission = prepared
+    xp = get_array_module(device)
+    n_waves = int(np.prod(waves.shape[:-2]))
+    sum_dtype = _sum_dtype(xp)
+    numerator = xp.zeros((n_bins, emission.n_sources, n_waves), dtype=sum_dtype)
+    denominator = None
+
+    # weight still to be collected at and below each slice
+    collected = weights * (slice_bins >= 0)
+    remaining = np.cumsum(collected[::-1])[::-1]
+    tolerance = depth_tolerance * collected.sum()
+
+    # paraxial orders expand each wave as a whole, whose error falls with order
+    propagator = FreeSpacePropagator(paraxial_tilt="expansion")
+    antialias_aperture = AntialiasAperture()
+
+    for index, potential_slice in enumerate(potential.generate_slices()):
+        if remaining[index] < tolerance:
+            break
+
+        potential_slice = potential_slice.copy_to_device(device)
+        transmission = antialias_aperture.bandlimit(
+            potential_slice.transmission_function(energy=energy), in_place=True
+        )
+        thickness = float(transmission.slice_thickness[0])
+
+        # read before the step, at the plane the slice's atoms are placed on
+        weight = float(weights[index])
+        b = int(slice_bins[index])
+        emitted = emission[index] if weight > 0.0 and b >= 0 else None
+
+        lit = reference(emitted, xp, sum_dtype, thickness)
+        if emitted is not None:
+            numerator[b] += weight * _overlap(waves, emitted, device).T
+            if denominator is None:
+                denominator = xp.zeros((n_bins,) + lit.shape, dtype=sum_dtype)
+            denominator[b] += weight * lit
+
+        waves = conventional_multislice_step(
+            waves,
+            transmission,
+            propagator=propagator,
+            antialias_aperture=antialias_aperture,
+            order=order,
+        )
+
+        if progress is not None:
+            progress.update_if_exists(1)
+
+    if denominator is None:
+        denominator = xp.zeros((n_bins, emission.n_sources, 1), dtype=sum_dtype)
+
+    # no emission gives zero rather than 0/0
+    safe = xp.where(denominator > 0.0, denominator, 1.0)
+    return xp.where(denominator > 0.0, numerator / safe, 0.0).astype(
+        get_dtype(complex=False)
+    )
+
+
 def _energy_metadata(
     beam_energy: float,
     backscatter_energies: np.ndarray,
@@ -831,95 +969,27 @@ class BaseBackscatterYield(CopyMixin, EqualityMixin):
         intensity and the depth weight. Numerator and denominator are summed
         over the slab, per depth bin, and divided once.
         """
-        potential, emission = prepared
-        xp = get_array_module(self._device)
-
         reciprocity = _reciprocity_waves(
-            tilts, potential.gpts, potential.extent, backscatter_energy, self._device
+            tilts,
+            prepared[0].gpts,
+            prepared[0].extent,
+            backscatter_energy,
+            self._device,
         )
-
-        n_sources = int(np.prod(output_shape)) if output_shape else 1
-        n_bins = depth_shape[0] if depth_shape else 1
-        sum_dtype = _sum_dtype(xp)
-        numerator = xp.zeros((n_bins, n_sources, n_directions), dtype=sum_dtype)
-        denominator = xp.zeros((n_bins, n_sources), dtype=sum_dtype)
-
-        # weight still to be collected at and below each slice
-        collected = weights * (slice_bins >= 0)
-        remaining = np.cumsum(collected[::-1])[::-1]
-        tolerance = self._depth_tolerance * collected.sum()
-
-        # paraxial orders expand each wave as a whole, whose error falls with order
-        propagator = FreeSpacePropagator(paraxial_tilt="expansion")
-        antialias_aperture = AntialiasAperture()
-
-        for index, potential_slice in enumerate(potential.generate_slices()):
-            if remaining[index] < tolerance:
-                break
-
-            potential_slice = potential_slice.copy_to_device(self._device)
-            transmission = antialias_aperture.bandlimit(
-                potential_slice.transmission_function(energy=backscatter_energy),
-                in_place=True,
-            )
-
-            # read before the step, at the plane the slice's atoms are placed on
-            weight = float(weights[index])
-            b = int(slice_bins[index])
-            emitted = emission[index] if weight > 0.0 and b >= 0 else None
-
-            if emitted is not None:
-                overlap = self._overlap(reciprocity, emitted, n_directions)
-                numerator[b] += weight * overlap.T
-                denominator[b] += weight * xp.sum(
-                    emitted, axis=(-2, -1), dtype=sum_dtype
-                )
-
-            reciprocity = conventional_multislice_step(
-                reciprocity,
-                transmission,
-                propagator=propagator,
-                antialias_aperture=antialias_aperture,
-                order=self._algorithm.order,
-            )
-
-            if progress is not None:
-                progress.update_if_exists(1)
-
-        # no emission gives zero rather than 0/0
-        safe = xp.where(denominator > 0.0, denominator, 1.0)
-        intensities = xp.where(
-            denominator[..., None] > 0.0, numerator / safe[..., None], 0.0
-        ).astype(get_dtype(complex=False))
-
+        intensities = _collect_emission(
+            reciprocity,
+            prepared,
+            weights,
+            slice_bins,
+            n_bins=depth_shape[0] if depth_shape else 1,
+            depth_tolerance=self._depth_tolerance,
+            order=self._algorithm.order,
+            energy=backscatter_energy,
+            device=self._device,
+            reference=_slice_totals,
+            progress=progress,
+        )
         return intensities.reshape(depth_shape + output_shape + (n_directions,))
-
-    def _overlap(self, reciprocity: Waves, source, n_directions: int):
-        """Sum of |reciprocity|^2 * source over the pixels, per direction and source.
-
-        Returns an array of shape ``(directions, sources)``.
-        """
-        xp = get_array_module(self._device)
-
-        # (directions, pixels) @ (pixels, sources) -> (directions, sources)
-        if device_name_from_array_module(xp) == "mps":
-            # torch tensors cannot be viewed through a NumPy dtype
-            array = reciprocity.array.reshape(n_directions, -1)
-            intensity = (array.real * array.real) + (array.imag * array.imag)
-            return intensity @ source.reshape(-1, intensity.shape[1]).T
-
-        # |psi|^2 without abs(): square the interleaved real and imaginary parts
-        # and contract them against the source repeated twice
-        real_view = reciprocity.array.view(get_dtype(complex=False))
-        real_view = real_view.reshape(n_directions, -1)
-
-        # a one-dimensional repeat; cupy's repeat along an axis is very slow
-        source_flat = source.reshape(-1, real_view.shape[1] // 2)
-        source_interleaved = xp.repeat(source_flat.ravel(), 2).reshape(
-            source_flat.shape[0], -1
-        )
-
-        return (real_view * real_view) @ source_interleaved.T
 
     def _source_metadata(
         self,

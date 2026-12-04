@@ -1,5 +1,5 @@
-"""Electron backscatter diffraction (EBSD) and electron channelling patterns (ECP)
-by multislice."""
+"""Electron backscatter diffraction (EBSD), electron channelling patterns (ECP) and
+electron channelling contrast images (ECCI) by multislice."""
 
 from abtem.ebsd.detector_pattern import (
     BaseOrientationPattern,
@@ -7,6 +7,7 @@ from abtem.ebsd.detector_pattern import (
     ECPPattern,
 )
 from abtem.ebsd.detectors import BackscatterDetector, small_angle_error
+from abtem.ebsd.ecci import ECCI
 from abtem.ebsd.geometry import EBSDGeometry, ECPGeometry, bunge_rotation
 from abtem.ebsd.measurements import (
     EBSDPatternImages,
@@ -48,6 +49,7 @@ from abtem.ebsd.sampling import (
 __all__ = [
     "EBSD",
     "ECP",
+    "ECCI",
     "BaseBackscatterYield",
     "AntialiasLossWarning",
     "EBSDReferencePattern",
