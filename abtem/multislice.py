@@ -449,16 +449,30 @@ class FreeSpacePropagator:
         return waves
 
 
+#: Names renamed since the exact order is not a Fresnel propagator, and their new
+#: names; the old ones resolve, with a warning, for one release. They are left
+#: out of dir(), so that introspecting the module does not warn.
+_RENAMED = {
+    "FresnelPropagator": "FreeSpacePropagator",
+    "_fresnel_propagator_array": "_free_space_propagator_array",
+    "_tilted_exact_fresnel_propagator_array": (
+        "_tilted_exact_free_space_propagator_array"
+    ),
+    "_apply_tilt_to_fresnel_propagator_array": (
+        "_apply_tilt_to_free_space_propagator_array"
+    ),
+}
+
+
 def __getattr__(name: str):
-    # FresnelPropagator was renamed: its exact order is not a Fresnel propagator
-    if name == "FresnelPropagator":
+    if name in _RENAMED:
         warnings.warn(
-            "FresnelPropagator is deprecated and will be removed in a future "
-            "release; use FreeSpacePropagator, the same class under its new name.",
+            f"{name} is deprecated and will be removed in a future release; use "
+            f"{_RENAMED[name]}, the same object under its new name.",
             FutureWarning,
             stacklevel=2,
         )
-        return FreeSpacePropagator
+        return globals()[_RENAMED[name]]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
