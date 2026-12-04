@@ -222,6 +222,16 @@ Features:
   error falls with the order; the default `"translation"` moves the beam by `tan(theta)` per unit depth, as before.
   The propagator's cache now tells the orders apart, and a tilt series builds its exact kernel 64 tilts at a time
   ([PR #726](https://github.com/abTEM/abTEM/pull/726))
+- Electron channelling patterns (ECP). `ECP` is the calculation of `EBSD` read the other way round: the wave is the
+  incident beam, at the beam energy, and every atom is collected alike, so the ECP along `b` equals the EBSD of the
+  electrons leaving along `-b`. The two share `BaseBackscatterYield`. `ECPGeometry` lays out the beam directions as
+  EMsoft's EMECP does (`thetac`, `npix`, even in the tangent of the angle). `ECPPattern` calculates one orientation's
+  pattern directly and `ECPReferencePattern` the pattern over the hemisphere, as `EBSDDetectorPattern` and
+  `EBSDReferencePattern` do for EBSD, with which they share `BaseOrientationPattern` and `BaseReferencePattern`.
+  `SphericalPattern.project` takes an `ECPGeometry` for an ECP pattern and gives `ECPPatternImages`; `to_emsoft` writes
+  an ECP pattern as EMsoft's ECP master pattern, which EMECP reads with its own Monte Carlo background, and
+  `SphericalPattern.from_emsoft` reads EMsoft's EBSD and ECP master patterns. Every pattern records
+  `metadata["technique"]`
 
 Performance:
 
