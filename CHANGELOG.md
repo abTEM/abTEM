@@ -15,14 +15,15 @@ Features:
   as the sum of their transmission functions with independent random phases divided by their number (B.G. Mendis,
   Microsc. Microanal. 29 (2023) 1111), so that a single pass samples all frozen-phonon pathways and a small pool gives a
   smooth thermal diffuse background; the default `mixing="random"` draws one configuration per lateral tile as before.
-  The pool is the unit's own (it is not enlarged to the number of lateral tiles), a unit without frozen phonons is not
-  mixed, and a unit known to be displaced along the beam warns at construction. The mixed slices are transmission
+  The pool is the unit's own. One set of phases mixes the whole slice, so a unit with more than one configuration must
+  span the lateral cell: `repetitions[:2]` other than `(1, 1)` raise a `ValueError`. A unit without frozen phonons is
+  not mixed, and a unit known to be displaced along the beam warns at construction. The mixed slices are transmission
   functions, so `generate_slices` takes the `energy` for them, which the Fourier multislice passes; the multislice
   rescales every wave function to its incident intensity after each slice, since a mixed transmission function is not
   unitary, so the intensity a static potential loses is kept as well; with emulated double precision on Metal this
   multislice runs on the host. `build()`, iteration and `generate_chunked_slices` of a mixed crystal, the scattering
   matrix, the core-loss multislice and `RealSpaceMultislice` raise `NotImplementedError` for it, also when a lazy run
-  is set up ([PR #703](https://github.com/abTEM/abTEM/pull/703))
+  is set up ([PR #703](https://github.com/abTEM/abTEM/pull/703), [PR #723](https://github.com/abTEM/abTEM/pull/723))
 - Double precision on Apple Metal: the device `mps` with `precision: float64` (it was refused before) keeps
   the data as float64 on the host and runs the Fourier multislice (also the core-loss one), the
   infinite-projection potential and the large host FFTs on the GPU in double-float arithmetic (pairs of
