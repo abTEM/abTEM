@@ -1009,9 +1009,9 @@ class AnnularDetector(_AbstractRadialDetector):
         inner: float = 0.0,
         outer: Optional[float] = None,
         offset: tuple[float, float] = (0.0, 0.0),
-        sensitivity: Optional[RadialSensitivity | Callable | tuple[Any, Any]] = None,
         to_cpu: bool = True,
         url: Optional[str] = None,
+        sensitivity: Optional[RadialSensitivity | Callable | tuple[Any, Any]] = None,
     ):
         self._inner = inner
         self._outer = outer
@@ -2068,9 +2068,9 @@ class FlexibleAnnularDetector(_AbstractRadialDetector):
         step_size: float = 1.0,
         inner: float = 0.0,
         outer: Optional[float] = None,
-        sensitivity: Optional[RadialSensitivity | Callable | tuple[Any, Any]] = None,
         to_cpu: bool = True,
         url: Optional[str] = None,
+        sensitivity: Optional[RadialSensitivity | Callable | tuple[Any, Any]] = None,
     ):
         self._step_size = step_size
         super().__init__(
@@ -2164,9 +2164,9 @@ class SegmentedDetector(_AbstractRadialDetector):
         outer: Optional[float],
         rotation: float = 0.0,
         offset: tuple[float, float] = (0.0, 0.0),
-        sensitivity: Optional[RadialSensitivity | Callable | tuple[Any, Any]] = None,
         to_cpu: bool = True,
         url: Optional[str] = None,
+        sensitivity: Optional[RadialSensitivity | Callable | tuple[Any, Any]] = None,
     ):
         self._nbins_radial = nbins_radial
         self._nbins_azimuthal = nbins_azimuthal

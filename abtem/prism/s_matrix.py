@@ -4299,6 +4299,10 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
         sampling: float | tuple[float, float] = None,
         extent: float | tuple[float, float] = None,
         interpolation: int | tuple[int, int] = 1,
+        downsample: bool | str = "cutoff",
+        # tilt: Tuple[float, float] = (0.0, 0.0),
+        device: str = None,
+        store_on_host: bool = False,
         upsample: bool = False,
         tolerance: float = 1e-3,
         blend_angle: float | str = None,
@@ -4306,10 +4310,6 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
         window_gpts: int | tuple[int, int] = None,
         position_quantization: int = None,
         max_batch_expansion: int | str = "auto",
-        downsample: bool | str = "cutoff",
-        # tilt: Tuple[float, float] = (0.0, 0.0),
-        device: str = None,
-        store_on_host: bool = False,
     ):
         _validate_prism_semiangle_cutoff(semiangle_cutoff)
 
