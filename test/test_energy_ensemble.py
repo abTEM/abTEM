@@ -1500,3 +1500,30 @@ def test_stack_energies_without_averaging_keeps_every_energy_of_each_detector():
             np.testing.assert_allclose(
                 _compute(kept[i])[j], _compute(single[i]), rtol=1e-12
             )
+
+
+@pytest.mark.parametrize("lazy", [False, True], ids=["eager", "lazy"])
+def test_plane_wave_energies_with_a_tilt_distribution_of_another_length(lazy):
+    # The multi-energy branch stacked energy first, while the ensemble order of the
+    # builder is (tilt, energy): three tilts against two energies raised in the eager
+    # build and failed an assert in the lazy one (equal sizes hid it).
+    energies = [80e3, 200e3]
+    tilts = [(0.0, 0.0), (10.0, 0.0), (0.0, -15.0)]
+    plane_wave = abtem.PlaneWave(
+        energy=energies,
+        tilt=abtem.distributions.from_values(np.array(tilts)),
+        extent=10,
+        gpts=48,
+    )
+
+    waves = plane_wave.build(lazy=lazy)
+    if lazy:
+        waves = waves.compute()
+
+    assert waves.shape == (3, 2, 48, 48)
+    for i, energy in enumerate(energies):
+        for j, tilt in enumerate(tilts):
+            single = abtem.PlaneWave(
+                energy=energy, tilt=tilt, extent=10, gpts=48
+            ).build(lazy=False)
+            np.testing.assert_allclose(waves.array[j, i], single.array, atol=1e-12)

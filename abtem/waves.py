@@ -2679,10 +2679,12 @@ class WavesBuilder(BaseWaves, Ensemble, CopyMixin, EqualityMixin):
                 if result.shape != expected_shape:
                     non1_result = tuple(d for d in result.shape if d != 1)
                     non1_expected = tuple(d for d in expected_shape if d != 1)
-                    assert non1_result == non1_expected, (
-                        f"cannot safely reshape {result.shape} to "
-                        f"{expected_shape}: non-size-1 dimensions differ"
-                    )
+                    if non1_result != non1_expected:
+                        # not an assert, which `python -O` removes
+                        raise RuntimeError(
+                            f"cannot safely reshape {result.shape} to "
+                            f"{expected_shape}: non-size-1 dimensions differ"
+                        )
                     result = result.reshape(expected_shape)
                 return result
 
@@ -2832,7 +2834,12 @@ class PlaneWave(WavesBuilder):
                 )
                 single_waves = waves_builder.tilt.apply(single_waves)
                 arrays.append(single_waves._eager_array)
-            return xp.stack(arrays, axis=0)
+            # Energy is the last ensemble axis: insert it after the other ensemble
+            # dims, which is not the first when the tilt is an ensemble.
+            stack_axis = len(waves_builder.ensemble_shape) - len(
+                waves_builder._energy.ensemble_shape
+            )
+            return xp.stack(arrays, axis=stack_axis)
 
         if waves_builder.normalize:
             array = xp.full(
