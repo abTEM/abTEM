@@ -2710,6 +2710,35 @@ def _check_beam_basis_options(
         )
 
 
+def _check_single_channel_detectors(detectors, double_channel):
+    """Refuse detectors that read the phase or the real-space frame of the field of a
+    single-channel beam-basis reduction.
+
+    That reduction Fourier-transforms the field of each site in the window around the
+    site, without moving it back to the cell frame the real-space driver detects in.
+    Intensities in reciprocal space do not depend on the frame; a `WavesDetector`
+    would sum fields shifted by the offsets of the sites, and a real-space
+    `PixelatedDetector` would place the intensities wrongly.
+    """
+    if double_channel:
+        return
+
+    from abtem.detectors import PixelatedDetector, _AbstractRadialDetector
+
+    for detector in detectors:
+        if isinstance(detector, _AbstractRadialDetector) or (
+            isinstance(detector, PixelatedDetector) and detector.reciprocal_space
+        ):
+            continue
+        raise NotImplementedError(
+            f"{type(detector).__name__} reads the phase or the real-space frame of "
+            "the scattered field, which the single-channel beam-basis reduction does "
+            "not return to the cell frame. Use `double_channel=True` or "
+            "`reduction='real_space'`, or a detector of reciprocal-space intensities "
+            "(an annular, segmented or reciprocal-space pixelated detector)."
+        )
+
+
 def _check_collection_angle(s_matrix, detectors, collection_angle):
     """Refuse a ``collection_angle`` that drops beams a detector collects.
 
@@ -2991,6 +3020,7 @@ def prism_transition_potential_scan_beam_basis(
         s_matrix, transition_potentials, scan, detectors, sites,
         s1_wave_vectors=k_par1,
     )
+    _check_single_channel_detectors(ctx.detectors, double_channel)
     _check_collection_angle(s_matrix, ctx.detectors, collection_angle)
     transition_potential = ctx.transition_potential
     Z = ctx.Z
