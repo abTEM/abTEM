@@ -1,8 +1,9 @@
-"""An EBSD pattern on a detector, calculated directly for one orientation.
+"""EBSD patterns and ECPs calculated directly for one orientation.
 
 Instead of interpolating a reference pattern, the directions the detector
-pixels look along are calculated directly. An orientation also fixes the
-direction of the incident beam, so the atoms can be lit by it.
+pixels look along, or the beam directions of an ECP, are calculated directly.
+For EBSD, an orientation also fixes the direction of the incident beam, so the
+atoms can be lit by it.
 """
 
 from __future__ import annotations
@@ -22,8 +23,12 @@ from abtem.core.utils import CopyMixin, EqualityMixin, get_dtype
 from abtem.distributions import BaseDistribution
 from abtem.ebsd.detectors import BackscatterDetector
 from abtem.ebsd.emission import configuration_atoms
-from abtem.ebsd.geometry import EBSDGeometry, bunge_rotation
-from abtem.ebsd.measurements import EBSDPatternImages, _detector_to_image
+from abtem.ebsd.geometry import EBSDGeometry, ECPGeometry, bunge_rotation
+from abtem.ebsd.measurements import (
+    EBSDPatternImages,
+    ECPPatternImages,
+    _detector_to_image,
+)
 from abtem.ebsd.orientations import (
     _crystal_and_displacements,
     _displaced,
@@ -36,6 +41,7 @@ from abtem.ebsd.orientations import (
 )
 from abtem.ebsd.reciprocity import (
     EBSD,
+    ECP,
     DepthWeight,
     _averaged,
     _energy_metadata,
@@ -60,14 +66,14 @@ from abtem.scan import BaseScan, CustomScan
 from abtem.slicing import SliceIndexedAtoms
 from abtem.waves import PlaneWave, Probe
 
-__all__ = ["EBSDDetectorPattern"]
+__all__ = ["BaseOrientationPattern", "EBSDDetectorPattern", "ECPPattern"]
 
 # Margin between the incident beam's slab faces and the atoms the patches use [Å]
 _INCIDENT_MARGIN = 10.0
 
 
 def _detector_patch(
-    builder: "EBSDDetectorPattern",
+    builder: "BaseOrientationPattern",
     block: Atoms,
     slab_axis: np.ndarray,
     local: np.ndarray,
@@ -90,7 +96,7 @@ def _detector_patch(
     # A coarse sampling is warned about once, by the builder.
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", AntialiasLossWarning)
-        result = EBSD(
+        result = builder._engine(
             Potential(
                 _displaced(slab, rotation, builder._frozen_phonons),
                 gpts=gpts,
@@ -102,77 +108,26 @@ def _detector_patch(
                 device=builder._device,
             ),
             BackscatterDetector(directions=local),
-            energy=builder.energy,
-            illumination=illumination,
-            depth_weight=builder._depth_weight,
-            backscatter_energy=builder._backscatter_energy,
-            device=builder._device,
-            algorithm=builder._algorithm,
+            illumination,
         ).build(max_batch_directions=max_batch_directions, lazy=False)
 
     return np.asarray(result.array).reshape(-1, len(local))
 
 
-class EBSDDetectorPattern(CopyMixin, EqualityMixin):
-    """One orientation's EBSD pattern on a detector, calculated by reciprocity.
+class BaseOrientationPattern(CopyMixin, EqualityMixin):
+    """One orientation's pattern, calculated directly, pixel by pixel.
 
-    Takes the same detector geometry and Euler angles as
-    :meth:`~abtem.ebsd.measurements.SphericalPattern.project`, and returns the
-    same kind of image, but calculates each pixel's direction directly.
-
-    The pixels are tiled into patches as a reference pattern tiles the
-    hemisphere: each pixel belongs to its nearest of ``n_patches`` zone axes
-    and is calculated in a slab cut along it. Pixels looking into the southern
-    hemisphere are calculated in patches of their own.
-
-    :meth:`build` lights every atom alike, which gives the reference pattern at
-    those pixels. :meth:`scan` lights them with an incident
-    :class:`~abtem.PlaneWave` or :class:`~abtem.Probe`, which can be scanned.
-
-    Parameters
-    ----------
-    atoms : ase.Atoms or FrozenPhonons
-        The crystal's unit cell, or an atomic model of the specimen, in its own
-        frame. Give :class:`~abtem.FrozenPhonons` for thermal vibrations; every
-        slab, including the incident beam's, is then averaged over the
-        configurations.
-    geometry : EBSDGeometry
-        The detector geometry, in EMsoft's conventions. The incident beam comes
-        in along the microscope axis, at `geometry.sample_tilt` to the sample
-        normal.
-    euler : sequence of three float
-        Bunge Euler angles ``(phi1, Phi, phi2)`` of the crystal.
-    slab_cell : tuple of three float
-        Dimensions of each slab [Å]; the third entry is the thickness along the
-        slab's axis. See :class:`~abtem.ebsd.reference.EBSDReferencePattern`.
-    energy : float
-        Energy of the incident beam [eV].
-    n_patches : int or None, optional
-        Zone axes tiling each hemisphere, as for a reference pattern (default
-        400). Only the patches the pixels fall in are calculated. If None,
-        every pixel is calculated in one slab along the mean pixel direction,
-        which is cheaper but less accurate at the edges of a wide detector.
-    degrees : bool, optional
-        If True (default), `euler` is in degrees.
-    sampling : float, optional
-        Real-space sampling of the potentials [Å]. Defaults to
-        :func:`~abtem.ebsd.sampling.potential_sampling` for `atoms`.
-    slice_thickness : float, optional
-        Multislice slice thickness [Å] (default 1.0).
-    repetitions : tuple of three int, optional
-        Repetitions of `atoms` in the block every slab is cut from; see
-        :func:`~abtem.ebsd.orientations.rotated_slab`.
-    origin : np.ndarray, optional
-        Point of `atoms` at the centre of every slab, including the incident
-        beam's.
-    backscatter_energy : float or sequence of float or BaseDistribution, optional
-        Energies of the backscattered electrons [eV]; several add a leading
-        :class:`~abtem.core.axes.BackscatterEnergyAxis`, or are averaged over
-        when a distribution asks for it. See
-        :class:`~abtem.ebsd.reciprocity.EBSD`.
-    depth_weight, device, algorithm :
-        Passed to :class:`~abtem.ebsd.reciprocity.EBSD`.
+    The tiling of :class:`EBSDDetectorPattern` and :class:`ECPPattern`, which
+    differ in which way their waves travel and so in the slab each patch is cut
+    along. The parameters are those of :class:`EBSDDetectorPattern`.
     """
+
+    #: The pattern, recorded as ``metadata["technique"]``.
+    _technique: str
+    #: The direction of the wave of a pixel direction ``d``: ``-d`` for EBSD,
+    #: whose waves are the reciprocals of the electrons leaving along ``d``,
+    #: and ``d`` for ECP, whose waves are the beam.
+    _wave_sign: float
 
     def __init__(
         self,
@@ -243,8 +198,8 @@ class EBSDDetectorPattern(CopyMixin, EqualityMixin):
         return self._frozen_phonons
 
     @property
-    def geometry(self) -> EBSDGeometry:
-        """Where the detector is."""
+    def geometry(self) -> EBSDGeometry | ECPGeometry:
+        """Where the detector is, or the beam directions of an ECP."""
         return self._geometry
 
     @property
@@ -274,21 +229,11 @@ class EBSDDetectorPattern(CopyMixin, EqualityMixin):
 
     @property
     def directions(self) -> np.ndarray:
-        """The direction each pixel looks along, in the crystal frame.
+        """Each pixel's direction in the crystal frame, of ``geometry.shape + (3,)``.
 
-        Of shape ``(rows, columns, 3)``.
+        Where the pixel looks for EBSD, and the beam direction for ECP.
         """
         return self._geometry.rotated_directions(self._euler, degrees=self._degrees)
-
-    @property
-    def beam_direction(self) -> np.ndarray:
-        """The direction the incident beam travels, in the crystal frame.
-
-        In the sample frame it is ``(sin σ, 0, -cos σ)`` for a sample tilt σ.
-        """
-        tilt = np.radians(self._geometry.sample_tilt)
-        beam = np.array([np.sin(tilt), 0.0, -np.cos(tilt)])
-        return bunge_rotation(self._euler, degrees=self._degrees) @ beam
 
     def _assignment(self) -> tuple[np.ndarray, np.ndarray]:
         """The zone axes in use, and which of them each pixel belongs to."""
@@ -322,6 +267,172 @@ class EBSDDetectorPattern(CopyMixin, EqualityMixin):
         """Grid the patch potentials are built on, at a size the FFT likes."""
         return fft_friendly_gpts(self._slab_cell[:2], self._sampling)
 
+    def _cut_block(self, cell: tuple[float, float, float]):
+        """The block of `cell` every slab is cut from, its atoms tagged, and the
+        anchor."""
+        repetitions = (
+            estimate_repetitions(self._atoms, cell)
+            if self._repetitions is None
+            else self._repetitions
+        )
+        block = bulk_block(self._atoms, cell, repetitions)
+        block.set_array("block_index", np.arange(len(block)))
+
+        origin = (
+            None
+            if self._origin is None
+            else central_origin(self._atoms, repetitions, self._origin)
+        )
+        return block, origin
+
+    def _patches(
+        self,
+        block: Atoms,
+        origin: Optional[np.ndarray],
+        illumination,
+        n_sources: int,
+        max_batch_directions: int | str,
+        lazy: bool,
+        pbar: bool,
+    ):
+        """Calculate every patch, ``(n_sources, pixels)`` in pixel order."""
+        directions = self.directions.reshape(-1, 3)
+        axes, owner = self._assignment()
+        gpts = self.potential_gpts
+
+        if lazy:
+            import dask
+
+            # one node each in the graph, shared by every patch
+            block = dask.delayed(block)
+            if illumination is not None:
+                illumination = dask.delayed(illumination)
+
+        pieces, order = [], []
+        progress = TqdmWrapper(total=len(axes), enabled=pbar and not lazy, leave=False)
+        try:
+            for j, axis in enumerate(axes):
+                indices = np.where(owner == j)[0]
+                # waves along wave_sign * d, in a slab cut along them
+                slab_axis = self._wave_sign * axis
+                local = (
+                    self._wave_sign
+                    * directions[indices]
+                    @ zone_axis_rotation(slab_axis).T
+                )
+                arguments = dict(
+                    slab_axis=slab_axis,
+                    local=local,
+                    origin=origin,
+                    gpts=gpts,
+                    max_batch_directions=max_batch_directions,
+                    illumination=illumination,
+                )
+                if lazy:
+                    task = dask.delayed(_detector_patch, pure=True)(
+                        self, block, **arguments
+                    )
+                    piece = da.from_delayed(
+                        task,
+                        shape=(n_sources, len(indices)),
+                        dtype=get_dtype(complex=False),
+                    )
+                    _mark_device_work(piece, self._device)
+                    pieces.append(piece)
+                else:
+                    pieces.append(_detector_patch(self, block, **arguments))
+                order.append(indices)
+                progress.update_if_exists(1)
+        finally:
+            progress.close_if_exists()
+
+        # back from patch order to pixel order
+        inverse = np.argsort(np.concatenate(order))
+        array = (
+            da.concatenate(pieces, axis=-1) if lazy else np.concatenate(pieces, axis=-1)
+        )
+        array = array[..., inverse]
+
+        if isinstance(array, da.core.Array):
+            # the base axes have to be one chunk
+            array = array.rechunk(array.chunks[:-1] + (-1,))
+        return array
+
+
+class EBSDDetectorPattern(BaseOrientationPattern):
+    """One orientation's EBSD pattern on a detector, calculated by reciprocity.
+
+    Takes the same detector geometry and Euler angles as
+    :meth:`~abtem.ebsd.measurements.SphericalPattern.project`, and returns the
+    same kind of image, but calculates each pixel's direction directly.
+
+    The pixels are tiled into patches as a reference pattern tiles the
+    hemisphere: each pixel belongs to its nearest of ``n_patches`` zone axes
+    and is calculated in a slab cut along it. Pixels looking into the southern
+    hemisphere are calculated in patches of their own.
+
+    :meth:`build` lights every atom alike, which gives the reference pattern at
+    those pixels. :meth:`scan` lights them with an incident
+    :class:`~abtem.PlaneWave` or :class:`~abtem.Probe`, which can be scanned.
+
+    Parameters
+    ----------
+    atoms : ase.Atoms or FrozenPhonons
+        The crystal's unit cell, or an atomic model of the specimen, in its own
+        frame. Give :class:`~abtem.FrozenPhonons` for thermal vibrations; every
+        slab, including the incident beam's, is then averaged over the
+        configurations.
+    geometry : EBSDGeometry
+        The detector geometry, in EMsoft's conventions. The incident beam comes
+        in along the microscope axis, at `geometry.sample_tilt` to the sample
+        normal.
+    euler : sequence of three float
+        Bunge Euler angles ``(phi1, Phi, phi2)`` of the crystal.
+    slab_cell : tuple of three float
+        Dimensions of each slab [Å]; the third entry is the thickness along the
+        slab's axis. See :class:`~abtem.ebsd.reference.EBSDReferencePattern`.
+    energy : float
+        Energy of the incident beam [eV].
+    n_patches : int or None, optional
+        Zone axes tiling each hemisphere, as for a reference pattern (default
+        400). Only the patches the pixels fall in are calculated. If None,
+        every pixel is calculated in one slab along the mean pixel direction,
+        which is cheaper but less accurate at the edges of a wide detector.
+    degrees : bool, optional
+        If True (default), `euler` is in degrees.
+    sampling : float, optional
+        Real-space sampling of the potentials [Å]. Defaults to
+        :func:`~abtem.ebsd.sampling.potential_sampling` for `atoms`.
+    slice_thickness : float, optional
+        Multislice slice thickness [Å] (default 1.0).
+    repetitions : tuple of three int, optional
+        Repetitions of `atoms` in the block every slab is cut from; see
+        :func:`~abtem.ebsd.orientations.rotated_slab`.
+    origin : np.ndarray, optional
+        Point of `atoms` at the centre of every slab, including the incident
+        beam's.
+    backscatter_energy : float or sequence of float or BaseDistribution, optional
+        Energies of the backscattered electrons [eV]; several add a leading
+        :class:`~abtem.core.axes.BackscatterEnergyAxis`, or are averaged over
+        when a distribution asks for it. See
+        :class:`~abtem.ebsd.reciprocity.EBSD`.
+    depth_weight, device, algorithm :
+        Passed to :class:`~abtem.ebsd.reciprocity.EBSD`.
+    """
+
+    _technique = "EBSD"
+    _wave_sign = -1.0
+
+    @property
+    def beam_direction(self) -> np.ndarray:
+        """The direction the incident beam travels, in the crystal frame.
+
+        In the sample frame it is ``(sin σ, 0, -cos σ)`` for a sample tilt σ.
+        """
+        tilt = np.radians(self._geometry.sample_tilt)
+        beam = np.array([np.sin(tilt), 0.0, -np.cos(tilt)])
+        return bunge_rotation(self._euler, degrees=self._degrees) @ beam
+
     @property
     def incident_cell(self) -> tuple[float, float, float]:
         """The slab the incident beam is sent through [Å].
@@ -338,21 +449,19 @@ class EBSDDetectorPattern(CopyMixin, EqualityMixin):
 
         A block lit by an incident beam also holds the beam's slab.
         """
-        cell = self.incident_cell if lit else self._slab_cell
-        repetitions = (
-            estimate_repetitions(self._atoms, cell)
-            if self._repetitions is None
-            else self._repetitions
-        )
-        block = bulk_block(self._atoms, cell, repetitions)
-        block.set_array("block_index", np.arange(len(block)))
+        return self._cut_block(self.incident_cell if lit else self._slab_cell)
 
-        origin = (
-            None
-            if self._origin is None
-            else central_origin(self._atoms, repetitions, self._origin)
+    def _engine(self, potential, detector: BackscatterDetector, illumination) -> EBSD:
+        return EBSD(
+            potential,
+            detector,
+            energy=self._energy,
+            illumination=illumination,
+            depth_weight=self._depth_weight,
+            backscatter_energy=self._backscatter_energy,
+            device=self._device,
+            algorithm=self._algorithm,
         )
-        return block, origin
 
     def _illumination(
         self, source: PlaneWave | Probe, block: Atoms, origin, scan
@@ -556,10 +665,7 @@ class EBSDDetectorPattern(CopyMixin, EqualityMixin):
         lazy = validate_lazy(lazy)
 
         rows, columns = self._geometry.shape
-        directions = self.directions.reshape(-1, 3)
-        axes, owner = self._assignment()
         block, origin = self._block_and_origin(lit=source is not None)
-        gpts = self.potential_gpts
 
         illumination, ensemble_axes, output_shape = None, [], ()
         if source is not None:
@@ -594,64 +700,21 @@ class EBSDDetectorPattern(CopyMixin, EqualityMixin):
 
         n_sources = int(np.prod(output_shape)) if output_shape else 1
 
-        if lazy:
-            import dask
-
-            # one node each in the graph, shared by every patch
-            block_argument = dask.delayed(block)
-            if illumination is not None:
-                illumination = dask.delayed(illumination)
-        else:
-            block_argument = block
-
-        pieces, order = [], []
-        progress = TqdmWrapper(total=len(axes), enabled=pbar and not lazy, leave=False)
-        try:
-            for j, axis in enumerate(axes):
-                indices = np.where(owner == j)[0]
-                # electrons leaving along d: reciprocity waves along -d
-                local = -directions[indices] @ zone_axis_rotation(-axis).T
-                arguments = dict(
-                    slab_axis=-axis,
-                    local=local,
-                    origin=origin,
-                    gpts=gpts,
-                    max_batch_directions=max_batch_directions,
-                    illumination=illumination,
-                )
-                if lazy:
-                    task = dask.delayed(_detector_patch, pure=True)(
-                        self, block_argument, **arguments
-                    )
-                    piece = da.from_delayed(
-                        task,
-                        shape=(n_sources, len(indices)),
-                        dtype=get_dtype(complex=False),
-                    )
-                    _mark_device_work(piece, self._device)
-                    pieces.append(piece)
-                else:
-                    pieces.append(_detector_patch(self, block_argument, **arguments))
-                order.append(indices)
-                progress.update_if_exists(1)
-        finally:
-            progress.close_if_exists()
-
-        # back from patch order to pixel order
-        inverse = np.argsort(np.concatenate(order))
-        array = (
-            da.concatenate(pieces, axis=-1) if lazy else np.concatenate(pieces, axis=-1)
+        array = self._patches(
+            block,
+            origin,
+            illumination,
+            n_sources,
+            max_batch_directions,
+            lazy,
+            pbar,
         )
-        array = array[..., inverse]
-
-        if isinstance(array, da.core.Array):
-            # the base axes have to be one chunk
-            array = array.rechunk(array.chunks[:-1] + (-1,))
         array = _detector_to_image(array.reshape(output_shape + (rows, columns)))
 
         metadata = {
             **_energy_metadata(self._energy, energies, energy_axis),
             "label": "backscattered intensity",
+            "technique": self._technique,
             "source": "uniform" if source is None else type(source).__name__,
             "euler": [float(a) for a in self._euler],
             "n_patches": self._n_patches,
@@ -666,5 +729,142 @@ class EBSDDetectorPattern(CopyMixin, EqualityMixin):
             array,
             sampling=self._geometry.pixel_size,
             ensemble_axes_metadata=ensemble_axes,
+            metadata=metadata,
+        )
+
+
+class ECPPattern(BaseOrientationPattern):
+    """One orientation's electron channelling pattern, calculated directly.
+
+    Takes the same beam directions and Euler angles as
+    :meth:`~abtem.ebsd.measurements.SphericalPattern.project` with an
+    :class:`~abtem.ebsd.geometry.ECPGeometry`, and returns the same image, but
+    calculates each pixel's beam direction directly instead of interpolating a
+    reference pattern. Within EMsoft's default cone of 5°, one slab along the
+    central beam is accurate; a wider cone can be tiled into patches, as an
+    EBSD detector is.
+
+    Parameters
+    ----------
+    atoms : ase.Atoms or FrozenPhonons
+        The crystal's unit cell, or an atomic model of the specimen, in its own
+        frame. Give :class:`~abtem.FrozenPhonons` for thermal vibrations.
+    geometry : ECPGeometry
+        The beam directions, in EMsoft's conventions.
+    euler : sequence of three float
+        Bunge Euler angles ``(phi1, Phi, phi2)`` of the crystal.
+    slab_cell : tuple of three float
+        Dimensions of each slab [Å]; the third entry is the thickness along
+        the beam. See :class:`~abtem.ebsd.reference.ECPReferencePattern`.
+    energy : float
+        Energy of the incident beam [eV].
+    n_patches : int or None, optional
+        Zone axes tiling each hemisphere, as for a reference pattern. If None
+        (default), every pixel is calculated in one slab along the central beam.
+    degrees, sampling, slice_thickness, repetitions, origin :
+        As for :class:`EBSDDetectorPattern`.
+    depth_weight, device, algorithm :
+        Passed to :class:`~abtem.ebsd.reciprocity.ECP`.
+    """
+
+    _technique = "ECP"
+    _wave_sign = 1.0
+
+    def __init__(
+        self,
+        atoms: Atoms | FrozenPhonons,
+        geometry: ECPGeometry,
+        euler: Sequence[float],
+        slab_cell: tuple[float, float, float],
+        energy: float,
+        n_patches: Optional[int] = None,
+        degrees: bool = True,
+        sampling: Optional[float] = None,
+        slice_thickness: float = 1.0,
+        repetitions: Optional[tuple[int, int, int]] = None,
+        origin: Optional[np.ndarray] = None,
+        depth_weight: Optional[DepthWeight] = None,
+        device: Optional[str] = None,
+        algorithm: FourierMultislice = FourierMultislice(),
+    ):
+        if not isinstance(geometry, ECPGeometry):
+            raise TypeError(
+                f"geometry must be an ECPGeometry, got {type(geometry).__name__}"
+            )
+
+        super().__init__(
+            atoms,
+            geometry,
+            euler,
+            slab_cell,
+            energy,
+            n_patches=n_patches,
+            degrees=degrees,
+            sampling=sampling,
+            slice_thickness=slice_thickness,
+            repetitions=repetitions,
+            origin=origin,
+            depth_weight=depth_weight,
+            device=device,
+            algorithm=algorithm,
+        )
+
+    def _engine(self, potential, detector: BackscatterDetector, illumination) -> ECP:
+        # the detector collects every atom alike, so there is no illumination
+        return ECP(
+            potential,
+            detector,
+            self._energy,
+            depth_weight=self._depth_weight,
+            device=self._device,
+            algorithm=self._algorithm,
+        )
+
+    def build(
+        self,
+        max_batch_directions: int | str = "auto",
+        lazy: Optional[bool] = None,
+        pbar: bool = False,
+    ) -> ECPPatternImages:
+        """Calculate the pattern's pixels.
+
+        Parameters
+        ----------
+        max_batch_directions : int or str, optional
+            Directions propagated at once; passed to
+            :meth:`~abtem.ebsd.reciprocity.ECP.build`.
+        lazy : bool, optional
+            If True, return a pattern backed by a dask graph with one task per
+            patch. Defaults to the abTEM configuration.
+        pbar : bool, optional
+            If True, show a progress bar over the patches.
+
+        Returns
+        -------
+        pattern : ECPPatternImages
+            Of shape ``(npix, npix)``, pixel ``(i, j)`` as EMsoft's
+            ``ECPpattern(i, j)``.
+        """
+        lazy = validate_lazy(lazy)
+        block, origin = self._cut_block(self._slab_cell)
+        array = self._patches(block, origin, None, 1, max_batch_directions, lazy, pbar)
+
+        metadata = {
+            "energy": self._energy,
+            "label": "backscattered intensity",
+            "technique": self._technique,
+            "euler": [float(a) for a in self._euler],
+            "thetac": self._geometry.thetac,
+            "n_patches": self._n_patches,
+            "num_configs": (
+                1 if self._frozen_phonons is None else self._frozen_phonons.num_configs
+            ),
+            "max_angle": self.max_angle,
+            "sampling": self._sampling,
+        }
+
+        return ECPPatternImages(
+            array.reshape(self._geometry.shape),
+            sampling=self._geometry.pixel_size,
             metadata=metadata,
         )

@@ -20,6 +20,9 @@ from abtem.ebsd import (
     EBSDDetectorPattern,
     EBSDGeometry,
     EBSDPatternImages,
+    ECPGeometry,
+    ECPPattern,
+    ECPPatternImages,
     SparseProjectionWarning,
     SphericalPattern,
     SquareLambertProjection,
@@ -49,6 +52,7 @@ from abtem.ebsd.reciprocity import (
 )
 from abtem.ebsd.reference import (
     EBSDReferencePattern,
+    ECPReferencePattern,
     fft_friendly_gpts,
     patch_half_angle,
 )
@@ -127,13 +131,14 @@ def lightings(atoms):
 PARTIAL = "ignore:.*farther than max_angle:UserWarning"
 
 
-def tiny_reference(atoms=SILICON, **kwargs):
+def tiny_reference(atoms=SILICON, cls=None, **kwargs):
     """One patch about the pole: the smallest reference pattern there is."""
     defaults = dict(n_patches=1, slab_cell=(6.0, 6.0, 4.0), gpts=8, direction_gpts=30)
     defaults["max_angle"] = 200.0
     # known, so that only the tests of the symmetry search need spglib
     defaults["centrosymmetric"] = atoms is not GAN
-    return EBSDReferencePattern(atoms, 30e3, **{**defaults, **kwargs})
+    cls = EBSDReferencePattern if cls is None else cls
+    return cls(atoms, 30e3, **{**defaults, **kwargs})
 
 
 def detector_builder(**kwargs):
@@ -2458,6 +2463,150 @@ class TestEBSDDetectorPattern:
 # --------------------------------------------------------------------------
 # emsoft.py
 # --------------------------------------------------------------------------
+
+
+class TestECPPatterns:
+    """ECPs of a crystal: the beam directions, direct patterns and references."""
+
+    def test_the_beam_directions_are_emsofts(self):
+        # EMECP's GetVectorsCone: pixel (i, j) along (-t + i d, -t + j d, 1)
+        geometry = ECPGeometry(thetac=7.0, npix=5)
+        t = np.tan(np.radians(7.0))
+        d = 2.0 * t / 4.0
+        i, j = 1, 4
+        expected = np.array([-t + i * d, -t + j * d, 1.0])
+        expected /= np.linalg.norm(expected)
+        assert np.allclose(geometry.directions[i, j], expected)
+        assert geometry.pixel_size == pytest.approx(d)
+        corner = np.degrees(np.arctan(np.hypot(t, t)))
+        assert np.degrees(np.arccos(geometry.directions[0, 0, 2])) == pytest.approx(
+            corner
+        )
+
+        # the orientation turns the central beam onto R @ z in the crystal frame
+        euler = (20.0, 90.0, 35.0)
+        centre = geometry.rotated_directions(euler)[2, 2]
+        assert np.allclose(centre, bunge_rotation(euler) @ [0.0, 0.0, 1.0])
+
+        for kwargs, match in [({"thetac": 0.0}, "thetac"), ({"npix": 1}, "npix")]:
+            with pytest.raises(ValueError, match=match):
+                ECPGeometry(**kwargs)
+
+    def test_a_pattern_is_the_ecp_of_a_slab_along_the_beam(self):
+        # One slab cut along the central beam, with the beam directions sent
+        # into it as they are: the engine, not the reciprocal of an exit.
+        geometry = ECPGeometry(thetac=3.0, npix=3)
+        builder = ECPPattern(
+            SILICON, geometry, (0.0, 0.0, 0.0), (6.0, 6.0, 4.0), 30e3, sampling=0.15
+        )
+        pattern = builder.build()
+        assert isinstance(pattern, ECPPatternImages)
+        assert pattern.array.shape == (3, 3)
+        assert pattern.metadata["technique"] == "ECP"
+        assert pattern.sampling == pytest.approx((geometry.pixel_size,) * 2)
+
+        block, origin = builder._cut_block(builder.slab_cell)
+        axis = np.array([0.0, 0.0, 1.0])
+        slab, _ = rotated_slab(
+            block, axis, builder.slab_cell, repetitions=(1, 1, 1), origin=origin
+        )
+        potential = abtem.Potential(
+            slab,
+            gpts=builder.potential_gpts,
+            slice_thickness=1.0,
+            commensurate=False,
+            projection="finite",
+        )
+        local = geometry.directions.reshape(-1, 3) @ zone_axis_rotation(axis).T
+        expected = ECP(potential, local, 30e3).build()
+        assert np.allclose(pattern.array.ravel(), expected.array, rtol=1e-6)
+
+        with pytest.raises(TypeError, match="ECPGeometry"):
+            ECPPattern(SILICON, EBSDGeometry(), (0, 0, 0), (6.0, 6.0, 4.0), 30e3)
+
+    @pytest.mark.filterwarnings(PARTIAL)
+    def test_the_reference_is_the_ebsd_of_the_reversed_exit(self):
+        # GaN has no inversion centre, so the ECP along b equals the EBSD
+        # leaving along -b, and differs from the EBSD leaving along b.
+        ecp = tiny_reference(GAN, cls=ECPReferencePattern, hemisphere="both").build()
+        ebsd = tiny_reference(GAN, hemisphere="both").build()
+        assert ecp.metadata["technique"] == "ECP"
+        assert "backscatter_energy" not in ecp.metadata
+
+        directions = ecp.directions
+        assert len(directions) > 10
+        ecp_values = ecp.interpolate_directions(directions)
+        assert np.allclose(
+            ecp_values, ebsd.interpolate_directions(-directions), rtol=2e-3
+        )
+        assert not np.allclose(
+            ecp_values, ebsd.interpolate_directions(directions), rtol=2e-2
+        )
+
+    def test_projects_only_onto_its_own_geometry(self):
+        ecp = sampled_in("lambert", 41, metadata={"technique": "ECP"})
+        images = ecp.project(ECPGeometry(thetac=5.0, npix=4), euler=(10, 20, 30))
+        assert isinstance(images, ECPPatternImages)
+        assert images.array.shape == (4, 4)
+
+        with pytest.raises(ValueError, match="EBSDGeometry"):
+            ecp.project(EBSDGeometry(shape=(4, 4)))
+        with pytest.raises(ValueError, match="ECPGeometry"):
+            sampled_in("lambert", 41).project(ECPGeometry(npix=4))
+
+    def test_writes_and_reads_emsoft_ecp_master_patterns(self, tmp_path):
+        h5py = pytest.importorskip("h5py")
+        pytest.importorskip("spglib")
+        pattern = sampled_in(
+            "lambert",
+            41,
+            lambda d: 1.0 + 0.5 * d[:, 0] * d[:, 2],
+            metadata={"energy": 20e3, "technique": "ECP"},
+        )
+        path = str(tmp_path / "ecp.h5")
+        pattern.to_emsoft(path, SILICON, npx=20)
+
+        # as EMECPmaster writes it, which EMsoft's ECPreadMasterfile reads
+        with h5py.File(path) as f:
+            master = f["EMData/ECPmaster"]
+            assert master["mLPNH"].shape == master["mLPSH"].shape == (1, 41, 41)
+            assert master["EkeV"][()] == pytest.approx([20.0])
+            assert f["NMLparameters/ECPMasterNameList/npx"][()] == [20]
+            assert "EMData/EBSDmaster" not in f
+            assert f["EMheader/ECPmaster/ProgramName"][0] == b"EMECPmaster.f90"
+
+        read = SphericalPattern.from_emsoft(path)
+        assert read.metadata["technique"] == "ECP"
+        assert read.metadata["energy"] == pytest.approx(20e3)
+        northern = read.directions[:, 2] >= 0.0
+        assert np.allclose(
+            np.asarray(read.array)[northern],
+            pattern.interpolate_directions(read.directions[northern]),
+            atol=1e-6,
+        )
+
+    def test_reads_back_ebsd_master_patterns(self, tmp_path):
+        pytest.importorskip("h5py")
+        pytest.importorskip("spglib")
+        pattern = sampled_in(
+            "lambert",
+            41,
+            lambda d: 1.0 + 0.5 * d[:, 2] ** 2,
+            metadata={"energy": 30e3, "backscatter_energy": 28e3},
+        )
+        path = str(tmp_path / "ebsd.h5")
+        pattern.to_emsoft(path, SILICON, npx=20)
+
+        read = SphericalPattern.from_emsoft(path)
+        assert read.technique == "EBSD"
+        assert read.metadata["energy"] == pytest.approx(30e3)
+        assert read.metadata["backscatter_energy"] == pytest.approx(28e3)
+        northern = read.directions[:, 2] >= 0.0
+        assert np.allclose(
+            np.asarray(read.array)[northern],
+            pattern.interpolate_directions(read.directions[northern]),
+            atol=1e-6,
+        )
 
 
 class TestEMsoftWriter:
