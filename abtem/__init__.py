@@ -31,6 +31,8 @@ from abtem.ebsd import (
     BackscatterDetector,
     EBSDPatternImages,
     EBSDReferencePattern,
+    ECPPatternImages,
+    ECPReferencePattern,
     ReferencePatternImages,
 )
 from abtem.inelastic.core_loss import TransitionPotentialArray
@@ -135,6 +137,8 @@ __all__ = [
     "EBSDReferencePattern",
     "BackscatterDetector",
     "EBSDPatternImages",
+    "ECPReferencePattern",
+    "ECPPatternImages",
     "ReferencePatternImages",
     "StructureFactorArray",
 ]

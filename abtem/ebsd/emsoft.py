@@ -1,4 +1,4 @@
-"""Write reference patterns in EMsoft's EBSD master pattern format.
+"""Write reference patterns in EMsoft's EBSD and ECP master pattern formats.
 
 EMsoft master pattern files are read by EMsoft and kikuchipy, among others. The
 file holds the pattern on a square Lambert grid. It carries no Monte Carlo
@@ -17,6 +17,7 @@ import numpy as np
 from ase import Atoms
 from ase.cell import Cell
 
+from abtem.core.axes import BackscatterEnergyAxis
 from abtem.ebsd.measurements import (
     SparseProjectionWarning,
     SphericalPattern,
@@ -25,7 +26,7 @@ from abtem.ebsd.measurements import (
 from abtem.ebsd.orientations import _spglib_errors
 from abtem.ebsd.projections import SquareLambertProjection, validate_projection
 
-__all__ = ["write_emsoft_master_pattern"]
+__all__ = ["write_emsoft_master_pattern", "read_emsoft_master_pattern"]
 
 #: EMsoft's integer code for each crystal system, by space group number.
 _CRYSTAL_SYSTEMS = [
@@ -202,7 +203,12 @@ def write_emsoft_master_pattern(
     name: str = "abTEM reciprocity multislice",
     overwrite: bool = False,
 ) -> None:
-    """Write a reference pattern as an EMsoft EBSD master pattern file.
+    """Write a reference pattern as an EMsoft EBSD or ECP master pattern file.
+
+    An EBSD pattern is written as EMEBSDmaster writes it, and an ECP pattern
+    (``metadata["technique"] == "ECP"``) as EMECPmaster does, so that EMsoft's
+    EMECP can calculate patterns from it, with the background of its own Monte
+    Carlo file.
 
     Parameters
     ----------
@@ -221,14 +227,15 @@ def write_emsoft_master_pattern(
         of points per side, as a reference pattern's has by default.
     energy : float, optional
         Beam energy [eV], recorded as the Monte Carlo ``EkeV``. Defaults to
-        ``metadata["energy"]``. The master pattern's energy bin, ``EkeVs``, is
-        its backscattered electrons' energy, ``metadata["backscatter_energy"]``
-        (their mean, for a pattern averaged over energies), or the beam energy
-        if it has none.
+        ``metadata["energy"]``. The energy bin of an EBSD master pattern,
+        ``EkeVs``, is its backscattered electrons' energy,
+        ``metadata["backscatter_energy"]`` (their mean, for a pattern averaged
+        over energies), or the beam energy if it has none. An ECP master
+        pattern has the beam energy alone.
     space_group : int, optional
         Space group number. Determined with spglib if not given.
     sample_tilt : float, optional
-        Sample tilt [degrees] recorded in the file (default 70.0).
+        Sample tilt [degrees] recorded in an EBSD file (default 70.0).
     debye_waller : float or sequence of float, optional
         Debye-Waller factor per atom [nm²] (default 0.005, i.e. 0.5 Å²),
         recorded in the file. It does not change the pattern.
@@ -326,6 +333,38 @@ def write_emsoft_master_pattern(
         crystal.create_dataset("Source", data=_string(name))
         crystal.create_dataset("ProgramName", data=_string("abtem.ebsd"))
 
+        nml = f.create_group("NMLparameters")
+        bethe = nml.create_group("BetheList")
+        for key, value in [("c1", 4.0), ("c2", 8.0), ("c3", 50.0), ("sgdbdiff", 1.0)]:
+            bethe.create_dataset(key, data=_scalar(value, np.float32))
+
+        if pattern.technique == "ECP":
+            # as EMECPmaster writes it, and ECPreadMasterfile reads it
+            master = f.create_group("EMData/ECPmaster")
+            master.create_dataset("EkeV", data=_scalar(energy / 1e3, np.float64))
+            # (numset, ny, nx)
+            master.create_dataset("mLPNH", data=northern[None].astype(np.float32))
+            master.create_dataset("mLPSH", data=southern[None].astype(np.float32))
+            master.create_dataset(
+                "masterSPNH", data=stereographic_n[None].astype(np.float32)
+            )
+            master.create_dataset(
+                "masterSPSH", data=stereographic_s[None].astype(np.float32)
+            )
+            master.create_dataset("numset", data=_scalar(1, np.int32))
+            master.create_dataset("xtalname", data=_string(f"{name}.xtal"))
+
+            master_nml = nml.create_group("ECPMasterNameList")
+            master_nml.create_dataset("dmin", data=_scalar(0.05, np.float32))
+            master_nml.create_dataset("npx", data=_scalar(npx, np.int32))
+            master_nml.create_dataset("combinesites", data=_scalar(0, np.int32))
+            master_nml.create_dataset("energyfile", data=_string(path))
+
+            header = f.create_group("EMheader/ECPmaster")
+            header.create_dataset("ProgramName", data=_string("EMECPmaster.f90"))
+            header.create_dataset("Version", data=_string("abTEM"))
+            return
+
         master = f.create_group("EMData/EBSDmaster")
         master.create_dataset(
             "BetheParameters", data=np.array([4.0, 8.0, 50.0, 1.0], dtype=np.float32)
@@ -346,7 +385,6 @@ def write_emsoft_master_pattern(
         master.create_dataset("lastEnergy", data=_scalar(1, np.int32))
         master.create_dataset("xtalname", data=_string(f"{name}.xtal"))
 
-        nml = f.create_group("NMLparameters")
         master_nml = nml.create_group("EBSDMasterNameList")
         master_nml.create_dataset("dmin", data=_scalar(0.05, np.float32))
         master_nml.create_dataset("latgridtype", data=_string("Lambert"))
@@ -372,10 +410,94 @@ def write_emsoft_master_pattern(
         mc_nml.create_dataset("multiplier", data=_scalar(1, np.int32))
         mc_nml.create_dataset("xtalname", data=_string(f"{name}.xtal"))
 
-        bethe = nml.create_group("BetheList")
-        for key, value in [("c1", 4.0), ("c2", 8.0), ("c3", 50.0), ("sgdbdiff", 1.0)]:
-            bethe.create_dataset(key, data=_scalar(value, np.float32))
-
         header = f.create_group("EMheader/EBSDmaster")
         header.create_dataset("ProgramName", data=_string("EMEBSDmaster.f90"))
         header.create_dataset("Version", data=_string("abTEM"))
+
+
+def _first(dataset) -> float:
+    """A scalar EMsoft writes as a one-element array."""
+    return float(np.asarray(dataset).ravel()[0])
+
+
+def read_emsoft_master_pattern(path: str) -> SphericalPattern:
+    """Read an EMsoft EBSD or ECP master pattern file.
+
+    The square Lambert arrays of both hemispheres, summed over the atomic
+    sites, become a pattern on their nodes. An EBSD file with several energy
+    bins gives a leading :class:`~abtem.core.axes.BackscatterEnergyAxis`. A
+    file written by :func:`write_emsoft_master_pattern` reads back as written,
+    in the frame of the lattice it records.
+
+    Parameters
+    ----------
+    path : str
+        The ``.h5`` file.
+
+    Returns
+    -------
+    pattern : SphericalPattern
+        With ``metadata["technique"]`` 'EBSD' or 'ECP', and the beam energy.
+    """
+    try:
+        import h5py  # type: ignore[import-untyped]
+    except ImportError as error:
+        raise ImportError(
+            "reading EMsoft master patterns requires h5py; install it with "
+            "'pip install h5py', or install abtem[ebsd]"
+        ) from error
+
+    with h5py.File(path, "r") as f:
+        if "EMData/ECPmaster" in f:
+            technique = "ECP"
+            master = f["EMData/ECPmaster"]
+            # (numset, ny, nx)
+            northern = np.asarray(master["mLPNH"], dtype=float).sum(axis=0)
+            southern = np.asarray(master["mLPSH"], dtype=float).sum(axis=0)
+            energy = _first(master["EkeV"]) * 1e3
+            energies = None
+        elif "EMData/EBSDmaster" in f:
+            technique = "EBSD"
+            master = f["EMData/EBSDmaster"]
+            # (numset, numEbins, ny, nx)
+            northern = np.asarray(master["mLPNH"], dtype=float).sum(axis=0)
+            southern = np.asarray(master["mLPSH"], dtype=float).sum(axis=0)
+            energies = np.atleast_1d(np.asarray(master["EkeVs"], dtype=float)) * 1e3
+            mc = "NMLparameters/MCCLNameList/EkeV"
+            energy = _first(f[mc]) * 1e3 if mc in f else energies.max()
+        else:
+            raise ValueError(f"{path} holds neither an EBSD nor an ECP master pattern")
+
+    # the nodes of the stored grid, as write_emsoft_master_pattern lays them out
+    gpts = northern.shape[-1]
+    nodes = np.linspace(-1.0, 1.0, gpts)
+    x, y = np.meshgrid(nodes, nodes, indexing="ij")
+    directions = SquareLambertProjection().unproject(
+        np.stack([x.ravel(), y.ravel()], axis=1)
+    )
+
+    def values(stored):
+        # stored as (y, x); the nodes are (x, y)
+        return stored.swapaxes(-1, -2).reshape(stored.shape[:-2] + (gpts * gpts,))
+
+    array = np.concatenate([values(northern), values(southern)], axis=-1)
+    # -0.0 on the equator, so that it counts as southern
+    directions = np.concatenate([directions, directions * np.array([1.0, 1.0, -1.0])])
+
+    metadata: dict = {
+        "energy": energy,
+        "technique": technique,
+        "label": "backscattered intensity",
+        "hemisphere": "both",
+        "projection": "lambert",
+    }
+    axes: list = []
+    if energies is not None and len(energies) > 1:
+        axes = [BackscatterEnergyAxis(values=tuple(float(e) for e in energies))]
+    elif energies is not None:
+        array = array[0]
+        metadata["backscatter_energy"] = float(energies[0])
+
+    return SphericalPattern(
+        array, directions, ensemble_axes_metadata=axes, metadata=metadata
+    )

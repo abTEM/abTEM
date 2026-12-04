@@ -75,11 +75,13 @@ def _transition_potential_array():
     )
 
 
-def _spherical_pattern():
+def _spherical_pattern(technique="EBSD"):
     from abtem.ebsd import SphericalPattern, SquareLambertProjection
 
     directions = SquareLambertProjection().grid(21)
-    return SphericalPattern(1.0 + 0.3 * directions[:, 0], directions)
+    return SphericalPattern(
+        1.0 + 0.3 * directions[:, 0], directions, metadata={"technique": technique}
+    )
 
 
 def _momentum_resolved_spectrum():
@@ -135,6 +137,9 @@ CASES = {
         abtem.ebsd.EBSDGeometry(shape=(8, 6)), euler=(30.0, 54.7, 45.0)
     ),
     "ReferencePatternImages": lambda: _spherical_pattern().interpolate(9, "lambert"),
+    "ECPPatternImages": lambda: _spherical_pattern("ECP").project(
+        abtem.ebsd.ECPGeometry(thetac=5.0, npix=7), euler=(30.0, 54.7, 45.0)
+    ),
     "StructureFactorArray": lambda: abtem.StructureFactor(
         bulk("Si", cubic=True), g_max=2.0
     ).build(lazy=False),
