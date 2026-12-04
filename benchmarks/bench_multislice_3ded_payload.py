@@ -428,12 +428,12 @@ def instrument(profiler):
     wrap(AntialiasAperture, "bandlimit", "propagation: antialias (fft convolve)")
     wrap(iam.TransmissionFunction, "transmit", "propagation: transmit")
     wrap(
-        multislice.FresnelPropagator,
+        multislice.FreeSpacePropagator,
         "propagate",
         "propagation: propagate (fft convolve)",
     )
     wrap(
-        multislice.FresnelPropagator,
+        multislice.FreeSpacePropagator,
         "_calculate_array",
         "propagation: propagator kernel (cache miss)",
     )

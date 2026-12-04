@@ -680,3 +680,14 @@ def test_bloch_waves_match_multislice(device):
     assert r1 < 1.5e-2, r1
     correlation = np.corrcoef(bloch_friedel, multislice_friedel)[0, 1]
     assert correlation > 0.95, correlation
+
+
+def test_fresnel_propagator_is_a_deprecated_name_of_free_space_propagator():
+    import abtem.multislice as multislice
+
+    with pytest.warns(FutureWarning, match="use FreeSpacePropagator"):
+        from abtem.multislice import FresnelPropagator
+    assert FresnelPropagator is multislice.FreeSpacePropagator
+
+    with pytest.raises(AttributeError, match="no attribute 'NoSuchName'"):
+        multislice.NoSuchName  # noqa: B018
