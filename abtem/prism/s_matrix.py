@@ -4431,7 +4431,7 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
 
     @property
     def tilt(self):
-        """The small-angle tilt of applied to the Fresnel propagator [mrad]."""
+        """The small-angle tilt of applied to the free-space propagator [mrad]."""
         return 0.0, 0.0
 
     def round_gpts_to_interpolation(self) -> SMatrix:

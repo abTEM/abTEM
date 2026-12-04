@@ -1906,7 +1906,7 @@ def _prism_eels_common_setup(
 
     from abtem.antialias import AntialiasAperture
     from abtem.detectors import FlexibleAnnularDetector, validate_detectors
-    from abtem.multislice import FresnelPropagator, conventional_multislice_step
+    from abtem.multislice import FreeSpacePropagator, conventional_multislice_step
     from abtem.prism.utils import plane_waves
     from abtem.scan import validate_scan
     from abtem.transfer import CTF
@@ -1954,7 +1954,7 @@ def _prism_eels_common_setup(
     )
 
     antialias_aperture = AntialiasAperture()
-    propagator = FresnelPropagator()
+    propagator = FreeSpacePropagator()
 
     transmissions = [
         antialias_aperture.bandlimit(
@@ -2136,7 +2136,7 @@ def prism_transition_potential_scan(
     from abtem.core.fft import fft_interpolate
     from abtem.core.utils import safe_ceiling_int
     from abtem.multislice import (
-        FresnelPropagator,
+        FreeSpacePropagator,
         _potential_ensemble_shape_and_metadata,
         _validate_potential_ensemble_indices,
         allocate_multislice_measurements,
@@ -2268,7 +2268,7 @@ def prism_transition_potential_scan(
         _tp_real_origin, _tp_crop_corner, inelastic_window_gpts
     )
     _tp_window_k = fft2(_tp_window_real)
-    _window_propagator = FresnelPropagator()
+    _window_propagator = FreeSpacePropagator()
 
     _dummy_window_waves = Waves(
         xp.zeros((1,) + tuple(inelastic_window_gpts), dtype=complex_dtype),
@@ -2984,7 +2984,7 @@ def prism_transition_potential_scan_beam_basis(
         allocate_multislice_measurements,
         conventional_multislice_step,
     )
-    from abtem.multislice import _fresnel_propagator_array
+    from abtem.multislice import _free_space_propagator_array
     from abtem.prism import _bipartite as bipartite
     from abtem.prism import _eels_contract as eels_contract
     from abtem.prism._bipartite import (
@@ -3313,7 +3313,7 @@ def prism_transition_potential_scan_beam_basis(
                 float(fb_cumthick[slice_index]), focal_backprop
             )
             if back_distance:
-                back_kernel = _fresnel_propagator_array(
+                back_kernel = _free_space_propagator_array(
                     -back_distance, tuple(gpts), full_sampling, energy,
                     s_matrix.device,
                 )
@@ -3327,7 +3327,7 @@ def prism_transition_potential_scan_beam_basis(
                     len(pad_window(0, w, fb_margin, n)[0])
                     for w, n in zip(window_gpts, gpts)
                 )
-                fwd_kernel = _fresnel_propagator_array(
+                fwd_kernel = _free_space_propagator_array(
                     back_distance, fb_pad_gpts, full_sampling, energy,
                     s_matrix.device,
                 )
@@ -3365,7 +3365,7 @@ def prism_transition_potential_scan_beam_basis(
                 remaining_depth = float(
                     np.sum(potential.slice_thickness[slice_index + 1:])
                 )
-                kernel = _fresnel_propagator_array(
+                kernel = _free_space_propagator_array(
                     -remaining_depth, tuple(gpts), full_sampling, energy,
                     s_matrix.device,
                 )

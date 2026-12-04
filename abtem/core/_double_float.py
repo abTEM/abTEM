@@ -9,7 +9,7 @@ accuracy against float32's ~1e-7, with the exponent range of float32.
 Only what the multislice inner loop needs is provided -- a complex array type
 (four float32 numbers per element), an FFT over the last two axes, and an elementwise
 product with a broadcast kernel. Everything around it (the transmission
-function, the Fresnel propagator, detectors) stays on the host in float64 and
+function, the free-space propagator, detectors) stays on the host in float64 and
 meets this module only at the boundaries, through :func:`from_numpy` and
 :func:`to_numpy`.
 
@@ -776,7 +776,7 @@ def fft2(
     ``b * fft2(a * x)`` without the two products as passes of their own over the
     data. ``pre`` is an array of one image; ``post`` may have leading axes too,
     broadcast against those of ``x`` as NumPy does, so that each image of a batch
-    can have a factor of its own (a Fresnel propagator for every tilt).
+    can have a factor of its own (a free-space propagator for every tilt).
 
     The input is left untouched.
     """
