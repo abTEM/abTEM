@@ -6202,8 +6202,12 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
         lazy = validate_lazy(lazy)
 
         if reduction != "real_space":
-            from abtem.inelastic.core_loss import _check_collection_angle
+            from abtem.inelastic.core_loss import (
+                _check_collection_angle,
+                _check_single_channel_detectors,
+            )
 
+            _check_single_channel_detectors(detectors, double_channel)
             _check_collection_angle(self, detectors, collection_angle)
 
         if not lazy:

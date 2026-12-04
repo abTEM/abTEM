@@ -677,3 +677,49 @@ def test_prism_eels_vacuum_detector_normalization(interpolation, inelastic_crop,
         # Single channel shares the real-space driver's cell detection grid,
         # including when the transition-potential crop is smaller than the cell.
         np.testing.assert_allclose(results["beam_basis", False], expected, rtol=1e-5, atol=1e-16)
+
+
+@pytest.mark.parametrize("reduction", ["beam_basis", "bipartite"])
+@pytest.mark.parametrize(
+    "detector",
+    [abtem.WavesDetector(), abtem.PixelatedDetector(reciprocal_space=False)],
+    ids=["waves", "real-space-pixelated"],
+)
+def test_single_channel_beam_basis_refuses_detectors_of_the_phase_or_real_space(
+    detector, reduction
+):
+    # The field of each site is Fourier transformed in the window around the site,
+    # not in the cell frame the real-space reduction detects in: only intensities in
+    # reciprocal space agree. The other detectors returned shifted fields.
+    sm, tp, scan, _, atoms = _vacuum_eels_setup()
+    for lazy in (False, True):
+        with pytest.raises(NotImplementedError, match="single-channel beam-basis"):
+            sm.transition_potential_scan(
+                tp,
+                scan=scan,
+                detectors=detector,
+                sites=atoms,
+                reduction=reduction,
+                partitions_s1=2 if reduction == "bipartite" else None,
+                double_channel=False,
+                lazy=lazy,
+            )
+
+
+def test_beam_basis_still_serves_every_detector_where_the_frame_is_irrelevant():
+    sm, tp, scan, pixelated, atoms = _vacuum_eels_setup()
+    for detector, double_channel in [
+        (pixelated, False),
+        (abtem.AnnularDetector(0, 20), False),
+        (abtem.SegmentedDetector(2, 2, inner=0, outer=20), False),
+        (abtem.WavesDetector(), True),
+        (abtem.PixelatedDetector(reciprocal_space=False), True),
+    ]:
+        sm.transition_potential_scan(
+            tp,
+            scan=scan,
+            detectors=detector,
+            sites=atoms,
+            reduction="beam_basis",
+            double_channel=double_channel,
+        )
