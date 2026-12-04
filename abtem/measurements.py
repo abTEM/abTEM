@@ -717,18 +717,11 @@ def _integrated_dtype(dtype, weighted: bool) -> np.dtype:
 
 
 def _averaged_dtype(dtype) -> np.dtype:
-    """The dtype of an average of an array of `dtype`: its own if floating point or
-    complex, otherwise the configured precision (averaging integer counts must not
-    truncate them, nor ignore the configured precision)."""
+    """The dtype of an average, or of binned sums, of an array of `dtype`: its own if
+    floating point or complex, otherwise the configured precision (integer counts
+    must not be truncated or wrap around, nor ignore the configured precision)."""
     dtype = np.dtype(dtype)
     return dtype if _is_inexact(dtype) else get_dtype(complex=False)
-
-
-def _binned_dtype(dtype) -> np.dtype:
-    """The dtype of the bin sums of a polar or radial binning of an array of `dtype`:
-    its own if floating point or complex, otherwise the configured precision (the sum
-    of integer counts must not wrap around in the dtype of the pixels)."""
-    return _averaged_dtype(dtype)
 
 
 def _sum_runs(array, separators):
@@ -5030,6 +5023,7 @@ class DiffractionPatterns(_BaseMeasurement2D):
         sensitivity=None,
     ):
         xp = get_array_module(array)
+        dtype = _averaged_dtype(array.dtype)
 
         if sensitivity is not None:
             weights = _radial_weight_map(
@@ -5068,18 +5062,18 @@ class DiffractionPatterns(_BaseMeasurement2D):
         )[..., flat_indices]
 
         # The sums keep the precision of the patterns, as _AbstractRadialDetector's
-        # declared output dtype does (the real counterpart of the waves' precision).
-        # Integer counts are summed in the configured precision, not in their own
-        # type, which wraps around (uint8, uint16).
-        fp_dtype = _binned_dtype(array.dtype)
-        if array.dtype != fp_dtype:
-            array = array.astype(fp_dtype)
+        # declared output dtype does (the real counterpart of the waves' precision),
+        # whatever the precision of a sensitivity. Integer counts are summed in the
+        # configured precision: their own type wraps around (uint8, uint16), and the
+        # GPU kernel reads floating point.
+        if array.dtype != dtype:
+            array = array.astype(dtype)
         result = xp.zeros(
             (
                 array.shape[0],
                 n_bins,
             ),
-            dtype=fp_dtype,
+            dtype=dtype,
         )
 
         if xp is cp:
@@ -5188,7 +5182,7 @@ class DiffractionPatterns(_BaseMeasurement2D):
                     len(self.shape) - 2,
                     len(self.shape) - 1,
                 ),
-                meta=xp.array((), dtype=_binned_dtype(self.array.dtype)),
+                meta=xp.array((), dtype=_averaged_dtype(self.array.dtype)),
             )
         else:
             array = self._radial_binning(

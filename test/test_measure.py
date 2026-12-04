@@ -4423,6 +4423,10 @@ _RADIAL_OPERATIONS = {
     "azimuthal_average_gaussian": lambda m: m.azimuthal_average(
         weighting_function="gaussian"
     ),
+    "polar_binning": lambda m: m.polar_binning(2, 4, inner=0, outer=10),
+    "polar_binning_weighted": lambda m: m.polar_binning(
+        2, 4, inner=0, outer=10, sensitivity=lambda r: 1.0 + 0.0 * r
+    ),
 }
 
 
@@ -4444,10 +4448,10 @@ def test_radial_integrals_and_averages_declare_the_dtype_they_compute(
 
     assert lazy.array.dtype == computed.dtype == eager.array.dtype
     if not np.issubdtype(dtype, np.inexact):
-        if "weighted" in operation or "average" in operation:
-            assert computed.dtype == np.dtype(precision)
-        else:
+        if operation == "integrate_radial":
             assert computed.dtype == np.int64  # integer counts sum exactly
+        else:
+            assert computed.dtype == np.dtype(precision)
     else:
         assert computed.dtype == np.dtype(dtype)  # floating point counts keep theirs
     np.testing.assert_allclose(asnumpy(computed), asnumpy(eager.array), rtol=1e-5)
@@ -4518,6 +4522,52 @@ def test_azimuthal_average_of_small_integer_counts_does_not_overflow(
     occupied = values != 0  # a bin with no pixel is zero
     assert occupied.sum() > 5
     np.testing.assert_allclose(values[occupied], value, rtol=1e-6)
+
+
+@devices
+@pytest.mark.parametrize("lazy", [False, True], ids=["eager", "lazy"])
+@pytest.mark.parametrize(
+    "sensitivity", [None, lambda r: 1.0 + 0.0 * r], ids=["unweighted", "weighted"]
+)
+@pytest.mark.parametrize(
+    "dtype, value",
+    [
+        (np.uint8, 200),
+        (np.int16, 16383),
+        (np.uint16, 60000),
+        (np.int32, 2**30),  # the integer type of the torch backend
+    ],
+)
+def test_polar_binning_of_integer_counts_does_not_overflow(
+    dtype, value, sensitivity, lazy, device
+):
+    # The bins were summed in the type of the counts, which wraps around; the
+    # exact int64 sum of integrate_radial over the same pixels is the reference.
+    patterns = DiffractionPatterns(
+        np.full((1, 64, 64), value, dtype=dtype),
+        sampling=(0.05, 0.05),
+        metadata={"energy": 100e3},
+        ensemble_axes_metadata=[OrdinalAxis(values=(0,))],
+    )
+    expected = asnumpy(patterns.integrate_radial(0, 40).array)
+    try:
+        patterns = patterns.copy_to_device(device)
+    except RuntimeError as error:
+        # the torch backend holds no 8 or 16 bit integers
+        if "is not supported on Metal" not in str(error):
+            raise
+        pytest.skip(str(error))
+    if lazy:
+        patterns = patterns.ensure_lazy(chunks=(1, -1, -1))
+
+    binned = patterns.polar_binning(
+        1, 1, inner=0, outer=40, sensitivity=sensitivity
+    ).compute()
+
+    assert_array_matches_device(binned.array, device)
+    assert binned.array.dtype == np.dtype(get_dtype())
+    assert expected[0] > np.iinfo(dtype).max  # the sum overflows the counts' type
+    np.testing.assert_allclose(asnumpy(binned.array)[:, 0, 0], expected, rtol=1e-6)
 
 
 @pytest.mark.parametrize(
