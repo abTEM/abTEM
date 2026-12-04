@@ -2950,10 +2950,14 @@ class CrystalPotential(_PotentialBuilder):
         random phases, divided by their number (the phase scrambling algorithm of
         B.G. Mendis, Microsc. Microanal. 29 (2023) 1111). A single pass then
         samples all frozen-phonon pathways at once, so a small pool gives a
-        smooth thermal diffuse background. The pool is the unit's own: it is not
-        enlarged to the number of lateral tiles, and a unit without frozen
-        phonons is not mixed. The configurations should not be displaced along
-        the beam (``directions="xy"``), since an atom that crosses a slice
+        smooth thermal diffuse background. The pool is the unit's own, and a
+        unit without frozen phonons is not mixed. One set of phases mixes the
+        whole slice, so tiles of a mixed unit would be identical and put all
+        the scattering on the unit's reciprocal lattice: the unit must span the
+        lateral cell, and ``repetitions[:2]`` other than ``(1, 1)`` raise a
+        ValueError for a unit of more than one configuration. The
+        configurations should not be displaced along the beam
+        (``directions="xy"``), since an atom that crosses a slice
         boundary in some configurations but not others adds pathways that do
         not conserve the atoms, which strongly suppresses the Bragg-disk
         contrast. A warning is given for frozen phonons with a z direction and
@@ -3107,6 +3111,14 @@ class CrystalPotential(_PotentialBuilder):
                     )
                 unit = unit.potential_unit
         self._mixing = mixing
+        if self._phase_scrambles and tuple(repetitions[:2]) != (1, 1):
+            raise ValueError(
+                "mixing='phase_scramble' mixes every slice with one set of phases, "
+                "so the lateral tiles of the unit would be identical and all the "
+                "scattering would lie on the unit's reciprocal lattice. Give the "
+                "crystal a unit that spans the lateral cell (repetitions[:2] == "
+                f"(1, 1), got {tuple(repetitions[:2])}) or use mixing='random'."
+            )
         if self._phase_scrambles and _displaced_along_beam(potential_unit):
             warnings.warn(
                 "mixing='phase_scramble' combines the configurations of the unit "
@@ -3615,10 +3627,9 @@ class CrystalPotential(_PotentialBuilder):
     @property
     def _min_pool_size(self) -> int:
         """The number of configurations the pool is enlarged to (see `_pool_unit`):
-        the number of lateral tiles, or 1 for phase scrambling, which mixes the
-        unit's own configurations in every tile."""
-        if self._mixing == "phase_scramble":
-            return 1
+        the number of lateral tiles, which is 1 for a phase-scrambled crystal, since
+        `__init__` refuses its lateral repetitions. A unit of one configuration is
+        not enlarged, whatever this returns."""
         return self.repetitions[0] * self.repetitions[1]
 
     @classmethod
@@ -4059,45 +4070,30 @@ class CrystalPotential(_PotentialBuilder):
         if use_phase_scramble:
             sigma = float(energy2sigma(energy))
             antialias = AntialiasAperture()
-            unit_extent = (
-                self.extent[0] / tile_xy[0],
-                self.extent[1] / tile_xy[1],
-            )
-            # The transmission functions of the configurations of a pool slice, on
-            # the unit cell, made when the slice is first needed.
-            unit_transmissions: dict[int, np.ndarray] = {}
 
             def _phase_scrambled_slice(global_idx: int, j: int) -> TransmissionFunction:
-                # Mendis 2023, eq. 7c: Q'(r) = (1 / N) sum_n exp(i theta_n) Q_n(r).
-                # The phases are the same in every lateral tile, so the sum is
-                # formed on the unit cell and then tiled.
-                if j not in unit_transmissions:
-                    unit_transmissions[j] = complex_exponential(
-                        sigma * _pool_array[:, j]
-                    )
-                transmissions = unit_transmissions[j]
-                combined = transmissions[0].copy()
+                # Mendis 2023, eq. 7c: Q'(r) = (1 / N) sum_n exp(i theta_n) Q_n(r),
+                # one set of phases over the whole slice (`__init__` refuses
+                # lateral tiles). The Q_n are made one at a time and not kept:
+                # each lazy block runs its own generator, so a cache of them would
+                # be held once per block computed at the same time.
+                combined = complex_exponential(sigma * _pool_array[0, j])
                 for n, phase in enumerate(scramble_phases[global_idx], start=1):
                     # a Python scalar keeps the precision of the array on every
                     # backend
-                    combined += complex(np.exp(2j * np.pi * phase)) * transmissions[n]
+                    combined += complex(np.exp(2j * np.pi * phase)) * (
+                        complex_exponential(sigma * _pool_array[n, j])
+                    )
                 combined = combined[None] / n_configs
-                # the multislice step does not bandlimit a TransmissionFunction; the
-                # tiled slice is periodic in the unit cell, so it is bandlimited there
-                combined = antialias.bandlimit(
+                # the multislice step does not bandlimit a TransmissionFunction
+                return antialias.bandlimit(
                     TransmissionFunction(
                         combined,
                         slice_thickness=(potentials.slice_thickness[j],),
-                        extent=unit_extent,
+                        extent=self.extent,
                         energy=energy,
                     ),
                     in_place=True,
-                ).array
-                return TransmissionFunction(
-                    xp.tile(combined, (1,) + tuple(tile_xy)),
-                    slice_thickness=(potentials.slice_thickness[j],),
-                    extent=self.extent,
-                    energy=energy,
                 )
 
         def _mosaic_slice(config_tiles: np.ndarray, j: int) -> PotentialArray:

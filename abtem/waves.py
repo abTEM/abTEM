@@ -69,6 +69,7 @@ from abtem.multislice import (
     _FULL_EXPANSION_SCOPE_MESSAGE,
     MultisliceTransform,
     _is_full_expansion_scope,
+    _uses_phase_scramble_mixing,
     transition_potential_multislice_and_detect,
 )
 from abtem.potentials.iam import BasePotential, PotentialArray, validate_potential
@@ -206,10 +207,15 @@ def _prebuild_reused_potential(
     within the same per-chunk memory budget that ``generate_chunked_slices``
     already uses, so this never risks exceeding memory for potentials too
     large to build in one piece.
+
+    A phase-scrambled crystal is not built (`CrystalPotential.build` refuses it):
+    every chunk generates its mixed slices itself, from the same seeds (see
+    `CrystalPotential._draw_scramble_phases`).
     """
     if (
         potential is None
         or isinstance(potential, PotentialArray)
+        or _uses_phase_scramble_mixing(potential)
         or not waves.is_lazy
     ):
         return potential
