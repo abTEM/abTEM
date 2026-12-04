@@ -3634,7 +3634,9 @@ class CrystalPotential(_PotentialBuilder):
     @property
     def _min_pool_size(self) -> int:
         """The number of configurations the pool is enlarged to (see `_pool_unit`):
-        the number of lateral tiles, which is 1 for phase scrambling."""
+        the number of lateral tiles, which is 1 for a phase-scrambled crystal, since
+        `__init__` refuses its lateral repetitions. A unit of one configuration is
+        not enlarged, whatever this returns."""
         return self.repetitions[0] * self.repetitions[1]
 
     @classmethod
