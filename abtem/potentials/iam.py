@@ -3076,6 +3076,13 @@ class CrystalPotential(_PotentialBuilder):
             periodic=True,
         )
 
+        # A unit without a `gpts` or `sampling` of its own has a default grid, which
+        # waves with a `gpts` or `sampling` of their own override (see `Grid.match`):
+        # so does the grid of the crystal made of it.
+        self.grid._gpts_is_default = bool(
+            getattr(potential_unit.grid, "gpts_is_default", False)
+        )
+
         if mixing not in ("random", "phase_scramble"):
             raise ValueError(
                 f"mixing must be 'random' or 'phase_scramble', got '{mixing}'"
