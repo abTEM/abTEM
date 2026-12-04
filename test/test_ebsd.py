@@ -1382,9 +1382,9 @@ class TestEnvelopePropagator:
 
     def abtems(self):
         from abtem.antialias import antialias_aperture
-        from abtem.multislice import _fresnel_propagator_array
+        from abtem.multislice import _free_space_propagator_array
 
-        plain = _fresnel_propagator_array(
+        plain = _free_space_propagator_array(
             self.THICKNESS, self.GPTS, self.SAMPLING, 30e3, "cpu", order="exact"
         )
         return plain, antialias_aperture(self.GPTS, self.SAMPLING, np)

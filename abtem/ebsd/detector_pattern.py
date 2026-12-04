@@ -49,7 +49,7 @@ from abtem.ebsd.sampling import (
     potential_sampling,
 )
 from abtem.inelastic.phonons import FrozenPhonons
-from abtem.multislice import FresnelPropagator, conventional_multislice_step
+from abtem.multislice import FreeSpacePropagator, conventional_multislice_step
 from abtem.potentials.iam import Potential
 from abtem.scan import BaseScan, CustomScan
 from abtem.slicing import SliceIndexedAtoms
@@ -386,7 +386,7 @@ class EBSDDetectorPattern(CopyMixin, EqualityMixin):
         n_sources = int(np.prod(shape)) if shape else 1
 
         sampling = np.array(potential.sampling)
-        propagator = FresnelPropagator()
+        propagator = FreeSpacePropagator()
         aperture = AntialiasAperture()
 
         from scipy.ndimage import map_coordinates  # type: ignore[import-untyped]
