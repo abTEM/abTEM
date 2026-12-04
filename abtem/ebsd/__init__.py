@@ -1,4 +1,5 @@
-"""Electron backscatter diffraction (EBSD) by multislice reciprocity."""
+"""Electron backscatter diffraction (EBSD) and electron channelling patterns (ECP)
+by multislice."""
 
 from abtem.ebsd.detector_pattern import EBSDDetectorPattern
 from abtem.ebsd.detectors import BackscatterDetector, small_angle_error
@@ -25,7 +26,7 @@ from abtem.ebsd.projections import (
     pixel_centers,
     validate_projection,
 )
-from abtem.ebsd.reciprocity import EBSD
+from abtem.ebsd.reciprocity import EBSD, ECP, BaseBackscatterYield
 from abtem.ebsd.reference import (
     EBSDReferencePattern,
     fft_friendly_gpts,
@@ -39,6 +40,8 @@ from abtem.ebsd.sampling import (
 
 __all__ = [
     "EBSD",
+    "ECP",
+    "BaseBackscatterYield",
     "AntialiasLossWarning",
     "EBSDReferencePattern",
     "EBSDDetectorPattern",
