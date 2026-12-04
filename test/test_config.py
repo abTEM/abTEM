@@ -63,6 +63,32 @@ class TestPaths:
         assert str(tmp_path) not in config._get_paths()
 
 
+class TestLegacyDaskYamlFiles:
+    """abTEM keys in dask's configuration files are not read, and said so."""
+
+    def test_abtem_keys_in_a_dask_config_file_warn_and_are_not_read(
+        self, tmp_path, fresh_config
+    ):
+        path = tmp_path / "dask.yaml"
+        path.write_text("precision: float64\nfft: numpy\narray:\n  slicing: true\n")
+
+        with pytest.warns(FutureWarning, match="precision, fft") as record:
+            refresh_into(fresh_config, env={"DASK_CONFIG": str(tmp_path)})
+
+        assert str(path) in str(record[0].message)
+        assert config.get("precision", config=fresh_config) == "float32"
+        assert config.get("fft", config=fresh_config) == "fftw"
+
+    def test_dask_keys_in_a_dask_config_file_do_not_warn(self, tmp_path, fresh_config):
+        (tmp_path / "dask.yaml").write_text(
+            "array:\n  chunk-size: 128MiB\ndistributed:\n  worker:\n    memory: {}\n"
+        )
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            refresh_into(fresh_config, env={"DASK_CONFIG": str(tmp_path)})
+
+
 class TestYamlFiles:
     def test_config_file_in_abtem_path_is_read(self, tmp_path, fresh_config):
         write_config(tmp_path, "device: gpu")
