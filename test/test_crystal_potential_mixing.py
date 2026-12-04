@@ -75,13 +75,11 @@ def _pattern(crystal, device="cpu", lazy=False):
 
 
 @devices
-def test_mixed_slices_of_a_laterally_tiled_crystal(device):
-    """The mixture is formed on the unit cell and tiled, and the pool is the
-    unit's own: it is not enlarged to the four lateral tiles."""
+def test_mixed_slices_are_transmission_functions_of_the_units_pool(device):
     unit = _unit(device, num_configs=2).build(lazy=False)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        crystal = _crystal(unit, (2, 2, 4))
+        crystal = _crystal(unit, (1, 1, 4))
         slices = list(crystal.generate_slices(energy=ENERGY))
 
     assert crystal._built_pool().shape[0] == 2
@@ -89,11 +87,21 @@ def test_mixed_slices_of_a_laterally_tiled_crystal(device):
     assert len(slices) == 4 * unit.num_slices
     for slic in slices:
         assert isinstance(slic, TransmissionFunction)
+        assert slic.extent == crystal.extent
         array = asnumpy(slic.array)
         assert np.all(np.isfinite(array))
-        assert np.array_equal(array[:, :48], array[:, 48:])
-        assert np.array_equal(array[:, :, :48], array[:, :, 48:])
         assert array.dtype == get_dtype(complex=True)
+
+
+@pytest.mark.parametrize("repetitions", [(2, 1, 2), (1, 2, 2), (2, 2, 2)])
+def test_lateral_tiles_of_a_mixed_unit_are_refused(repetitions):
+    """One set of phases mixes the whole slice, so lateral tiles of a mixed unit
+    would be identical; a unit without frozen phonons is not mixed and tiles.
+    Only the construction is checked, which does not depend on the device."""
+    with pytest.raises(ValueError, match=r"repetitions\[:2\] == \(1, 1\), got"):
+        _crystal(_unit(), repetitions)
+    static = _unit(num_configs=1, sigmas=0.0)
+    _crystal(static, repetitions, num_frozen_phonons=None, seeds=None)
 
 
 @devices
