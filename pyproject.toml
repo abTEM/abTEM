@@ -108,7 +108,6 @@ docs = [
 ]
 test = [
     "deepdiff>=8.6.1",
-    "h5py",
     "hyperspy",
     "hypothesis>=6.151.5",
     "imageio>=2.37.2",
@@ -116,7 +115,6 @@ test = [
     "py>=1.11.0",
     "pytest-cov>=7.0.0",
     "pytest-xdist>=3.8.0",
-    "spglib",
     "sympy",
     "tox>=4.34.1",
     "xarray",
@@ -155,7 +153,6 @@ profile = "black"
 fix = false
 line-length = 88
 exclude = [
-    "abtem/reconstruct.py",
     "test",
     "*ipynb",
 ]
