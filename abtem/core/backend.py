@@ -568,6 +568,14 @@ def is_gpu_dask_client(client) -> bool:
     return len(nthreads) > 0 and all(n == 1 for n in nthreads.values())
 
 
+def canonical_device_name(device: str) -> str:
+    """The name abTEM compares devices by: 'mps' for the aliases of the Metal
+    backend ('metal' and 'torch', in any case), and the name unchanged otherwise."""
+    if isinstance(device, str) and device.lower() in ("mps", "metal", "torch"):
+        return "mps"
+    return device
+
+
 def validate_device(device: str | None = None) -> str:
     """
     Validate the device string.
@@ -575,8 +583,9 @@ def validate_device(device: str | None = None) -> str:
     Parameters
     ----------
     device : str, None
-        The device string to validate. Must be either 'cpu' or 'gpu'. If None, the
-        device from the configuration is used.
+        The device string to validate. Must be either 'cpu', 'gpu' or 'mps'; 'metal'
+        and 'torch' are aliases of 'mps'. If None, the device from the configuration
+        is used.
 
     Returns
     -------
@@ -587,9 +596,8 @@ def validate_device(device: str | None = None) -> str:
     if device is None:
         device = config.get("device")
         assert isinstance(device, str)
-        return device
 
-    return device
+    return canonical_device_name(device)
 
 
 def get_array_module(

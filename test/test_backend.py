@@ -10,6 +10,7 @@ import pytest
 
 import abtem
 from abtem.core import backend
+from utils import requires_mps
 
 
 # Functions in the Metal backend that touch torch without taking _TORCH_LOCK,
@@ -201,3 +202,36 @@ def test_a_mac_is_left_to_torch_to_answer(monkeypatch, machine):
             backend.check_mps_is_available()
 
     assert FakeTorchBackend.asked
+
+
+@pytest.mark.parametrize(
+    "name, expected",
+    [
+        ("mps", "mps"),
+        ("metal", "mps"),
+        ("torch", "mps"),
+        ("MPS", "mps"),
+        ("Metal", "mps"),
+        ("cpu", "cpu"),
+        ("gpu", "gpu"),
+    ],
+)
+def test_the_device_names_of_the_metal_backend_are_aliases_of_mps(name, expected):
+    # abtem.yaml documents 'mps', 'metal' or 'torch', and get_array_module accepts
+    # them, but the chunk sizes and schedulers compare with 'mps' alone.
+    assert backend.validate_device(name) == expected
+    with abtem.config.set({"device": name}):
+        assert backend.validate_device(None) == expected
+
+
+@pytest.mark.parametrize(
+    "device",
+    [pytest.param(name, marks=requires_mps) for name in ("metal", "torch", "MPS")],
+)
+def test_a_scan_runs_on_every_name_of_the_metal_backend(device):
+    probe = abtem.Probe(
+        energy=100e3, semiangle_cutoff=20, gpts=64, extent=10, device=device
+    )
+    scan = abtem.GridScan(start=(0, 0), end=(2, 2), gpts=4)
+    patterns = probe.build(scan=scan, lazy=True).diffraction_patterns().compute()
+    assert patterns.shape[:2] == (4, 4)
