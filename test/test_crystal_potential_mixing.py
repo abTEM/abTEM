@@ -8,12 +8,15 @@ from ase.build import bulk
 from utils import devices, requires_mps
 
 from abtem import (
+    AnnularDetector,
     AtomsEnsemble,
     CrystalPotential,
     FrozenPhonons,
+    GridScan,
     PixelatedDetector,
     PlaneWave,
     Potential,
+    Probe,
     SMatrix,
     TransmissionFunction,
 )
@@ -140,6 +143,95 @@ def test_mixing_of_a_lazy_ensemble_matches_the_eager_one():
     eager = _pattern(crystal, lazy=False)
     assert np.allclose(lazy, eager, atol=1e-6 * eager.max())
     assert not np.allclose(eager[0], eager[1])
+
+
+def _ensemble_unit(device="cpu", num_configs=3):
+    """A unit that is not a `FrozenPhonons`, so a crystal without seeds draws its
+    root seed from fresh entropy."""
+    si = bulk("Si", crystalstructure="diamond", a=5.43, cubic=True)
+    rng = np.random.default_rng(0)
+    snapshots = []
+    for _ in range(num_configs):
+        atoms = si.copy()
+        atoms.positions[:, :2] += rng.normal(0.0, 0.078, (len(atoms), 2))
+        snapshots.append(atoms)
+    return Potential(
+        AtomsEnsemble(snapshots), gpts=(48, 48), slice_thickness=5.43 / 4, device=device
+    )
+
+
+# a crystal with a seed, one without seeds on a FrozenPhonons unit, and one
+# without seeds on a unit whose root seed is fresh entropy
+_CRYSTALS = {
+    "seeded": lambda device: _crystal(_unit(device), (1, 1, 3)),
+    "unseeded": lambda device: _crystal(
+        _unit(device), (1, 1, 3), num_frozen_phonons=None, seeds=None
+    ),
+    "unseeded_fresh_root_seed": lambda device: _crystal(
+        _ensemble_unit(device), (1, 1, 3), num_frozen_phonons=None, seeds=None
+    ),
+}
+
+
+def _scan_inputs(device):
+    # 3 x 4 positions with a batch of 5: 2 x 2 blocks of different sizes
+    scan = GridScan((0, 0), (2, 2), gpts=(3, 4))
+    probe = Probe(energy=ENERGY, semiangle_cutoff=20, device=device)
+    return probe, scan, AnnularDetector(30, 100)
+
+
+def _assert_lazy_matches_eager(lazy, eager):
+    """The tolerance leaves room for float32 rounding that depends on the batch
+    size (FFT plans, cuFFT) and builds up over the slices, each followed by a
+    rescale; blocks that drew other phases differ by 0.2 to 1 of the maximum."""
+    assert eager.max() - eager.min() > 1e-2 * eager.max()
+    assert np.abs(lazy - eager).max() <= 1e-4 * eager.max()
+
+
+@devices
+@pytest.mark.parametrize("crystal", _CRYSTALS.values(), ids=_CRYSTALS.keys())
+def test_a_lazy_scan_in_several_blocks_matches_the_eager_one(device, crystal):
+    """Every block builds its own mixed slices, so they all have to draw the
+    crystal's phases (from its seed or root seed, whichever way it travels into
+    the block) for the lazy scan to give the eager result."""
+    crystal = crystal(device)
+    probe, scan, detector = _scan_inputs(device)
+    eager = probe.scan(crystal, scan=scan, detectors=detector, lazy=False)
+    lazy = probe.scan(crystal, scan=scan, detectors=detector, lazy=True, max_batch=5)
+    assert lazy.is_lazy and lazy.array.numblocks[:2] == (2, 2)
+    _assert_lazy_matches_eager(asnumpy(lazy.compute().array), asnumpy(eager.array))
+
+
+@devices
+def test_the_scan_of_a_mixed_crystal_depends_on_its_phases(device):
+    """Guards the comparison above: other phases give another scan."""
+    probe, scan, detector = _scan_inputs(device)
+    results = [
+        asnumpy(
+            probe.scan(
+                _crystal(_unit(device), (1, 1, 3), seeds=(seed,)),
+                scan=scan,
+                detectors=detector,
+                lazy=False,
+            ).array
+        )
+        for seed in (0, 1)
+    ]
+    assert np.abs(results[0] - results[1]).max() > 1e-3 * results[0].max()
+
+
+@devices
+def test_lazy_waves_in_several_blocks_multislice_through_a_mixed_crystal(device):
+    crystal = _crystal(_unit(device), (1, 1, 3))
+    probe, scan, detector = _scan_inputs(device)
+    probe.grid.match(crystal)
+    kwargs = dict(scan=scan, max_batch=5)
+    lazy_waves = probe.build(lazy=True, **kwargs)
+    assert lazy_waves.array.numblocks[:2] == (2, 2)
+    eager_waves = probe.build(lazy=False, **kwargs)
+    lazy = lazy_waves.multislice(crystal, detector).compute()
+    eager = eager_waves.multislice(crystal, detector)
+    _assert_lazy_matches_eager(asnumpy(lazy.array), asnumpy(eager.array))
 
 
 def test_a_unit_without_frozen_phonons_is_not_mixed():
