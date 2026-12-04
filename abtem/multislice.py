@@ -86,9 +86,12 @@ def _free_space_propagator_array(
         phase[propagating] = (2.0 * np.pi * thickness / wavelength) * (
             -x_prop / (xp.sqrt(1.0 - x_prop) + 1.0)
         )
-        # Evaluate imaginary part of √(1-x) as i √(x-1)
-        phase[evanescent] = (2.0 * np.pi * thickness / wavelength) * (
-            1.0j * xp.sqrt(x_evan - 1.0) - 1.0
+        # Evaluate imaginary part of √(1-x) as i √(x-1), which decays with the
+        # thickness for either sign of it, so that the propagator of a negative
+        # thickness is the adjoint of that of the positive one, not an inverse that
+        # grows without bound for the evanescent waves.
+        phase[evanescent] = (2.0 * np.pi / wavelength) * (
+            1.0j * abs(thickness) * xp.sqrt(x_evan - 1.0) - thickness
         )
 
         f = complex_exponential(phase)
@@ -194,7 +197,10 @@ def _tilted_exact_free_space_propagator_array(
     # makes the evanescent components decay
     dk2 = kx * (kx + 2 * ktx) + ky * (ky + 2 * kty)
     kz = xp.sqrt((K**2 - (kx + ktx) ** 2 - (ky + kty) ** 2).astype(complex_dtype))
-    phase = -(2.0 * np.pi * thickness) * dk2 / (kz + kzt)
+    q = dk2 / (kz + kzt)
+    # The evanescent components decay with the thickness for either sign of it, so that
+    # a negative thickness gives the adjoint of the propagator of the positive one.
+    phase = -(2.0 * np.pi) * (thickness * q.real + 1.0j * abs(thickness) * q.imag)
 
     return complex_exponential(phase.astype(complex_dtype))
 
