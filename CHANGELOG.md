@@ -61,6 +61,7 @@ A feature release on top of 1.0.12. It contains all fixes of 1.0.11 and 1.0.12. 
 
 - `RealSpaceMultislice(expansion_scope="full")` is not reliable yet. Its backscatter source is not linear in the incident wave, and unequal slice thicknesses add spurious reflections; the source is subtracted from the forward wave, so the transmitted wave is affected too, with or without `return_backscattered`. The backscattered waves (`return_backscattered=True`) are in addition back-propagated without their round-trip phase ([#685](https://github.com/abTEM/abTEM/pull/685), [#690](https://github.com/abTEM/abTEM/pull/690)). The fixes belong to a later release.
 - `SMatrix` and `Probe` order the energy and frozen-phonon axes differently with `ensemble_mean=False`.
+- A built `CrystalPotential` with corrected surfaces (a `PotentialArray` from `build()`) used as the unit of a crystal stacked along z is wrong at every junction between the repetitions, and is not refused; stack the unbuilt crystal, or pass `correct_surfaces=False`.
 
 ## 1.0.12
 
