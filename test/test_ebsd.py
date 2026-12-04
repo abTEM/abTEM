@@ -14,6 +14,7 @@ from abtem.core.utils import safe_ceiling_int
 from abtem.core.energy import energy2wavelength
 from abtem.ebsd import (
     EBSD,
+    ECP,
     AntialiasLossWarning,
     BackscatterDetector,
     EBSDDetectorPattern,
@@ -103,6 +104,14 @@ def make_ebsd(atoms, detector, sampling=0.15, slice_thickness=1.0, **kwargs):
         atoms, projection="finite", **plain_grid(atoms, sampling, slice_thickness)
     )
     return EBSD(potential, detector, 30e3, **kwargs)
+
+
+def make_ecp(atoms, directions, sampling=0.15, slice_thickness=1.0, **kwargs):
+    """ECP of `atoms` at 30 keV, on the plain grid and equal slices."""
+    potential = abtem.Potential(
+        atoms, projection="finite", **plain_grid(atoms, sampling, slice_thickness)
+    )
+    return ECP(potential, directions, 30e3, **kwargs)
 
 
 def lightings(atoms):
@@ -1501,6 +1510,64 @@ class TestPropagator:
             ):
                 with pytest.raises(ValueError, match=match):
                     make()
+
+
+class TestECP:
+    """The EBSD calculation read the other way round: the wave is the beam."""
+
+    def test_is_the_ebsd_of_the_reversed_exit_at_the_beam_energy(self):
+        # The same waves and sums, so the arrays are identical; only the
+        # reading of the directions and the metadata differ.
+        slab = silicon_slab()
+        grid = BackscatterDetector(max_angle=100, gpts=5)
+        ecp = make_ecp(slab, grid, depth_weight=4.0).build()
+        ebsd = make_ebsd(slab, grid, depth_weight=4.0).build()
+        assert isinstance(ecp, abtem.DiffractionPatterns)
+        assert np.array_equal(np.asarray(ecp.array), np.asarray(ebsd.array))
+
+        assert ecp.metadata["technique"] == "ECP"
+        assert ebsd.metadata["technique"] == "EBSD"
+        # one energy, the beam's, and no lighting of the atoms to record
+        assert ecp.metadata["energy"] == 30e3
+        assert "backscatter_energy" not in ecp.metadata
+        assert "source" not in ecp.metadata
+
+    def test_takes_directions_as_unit_vectors(self):
+        directions = random_hemisphere_directions(7) * 2.0
+        slab = silicon_slab()
+        ecp = make_ecp(slab, directions)
+        assert np.allclose(ecp.directions, directions / 2.0)
+
+        patterns = ecp.build()
+        assert isinstance(patterns, SphericalPattern)
+        detector = BackscatterDetector(directions=directions)
+        assert np.array_equal(
+            np.asarray(patterns.array),
+            np.asarray(make_ecp(slab, detector).build().array),
+        )
+
+    def test_a_featureless_specimen_yields_one(self, featureless):
+        patterns = make_ecp(
+            silicon_slab(), BackscatterDetector(max_angle=150, gpts=4)
+        ).build()
+        assert np.allclose(patterns.array, 1.0, atol=1e-5)
+
+    def test_lazily_and_by_depth(self):
+        slab = silicon_slab()
+        grid = BackscatterDetector(max_angle=50, gpts=4)
+        eager = make_ecp(slab, grid, depth_bins=2).build(lazy=False)
+        lazy = make_ecp(slab, grid, depth_bins=2).build(
+            lazy=True, max_batch_directions=4
+        )
+        assert lazy.is_lazy and eager.array.shape == (2, 4, 4)
+        assert eager.ensemble_axes_metadata[0].label == "depth"
+        assert np.allclose(np.asarray(lazy.compute().array), np.asarray(eager.array))
+
+    def test_has_the_beam_energy_and_every_atom_lit_alike(self):
+        grid = BackscatterDetector(max_angle=50, gpts=4)
+        for keyword in ("backscatter_energy", "illumination"):
+            with pytest.raises(TypeError, match=keyword):
+                make_ecp(silicon_slab(), grid, **{keyword: 20e3})
 
 
 class TestDepth:

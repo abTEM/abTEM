@@ -1,10 +1,16 @@
-"""EBSD patterns from multislice reciprocity.
+"""EBSD and electron channelling patterns from multislice.
 
 By reciprocity, the amplitude for an electron backscattered at
 :math:`(\\mathbf{r}, z)` to leave in direction :math:`\\mathbf{k}` equals the
 amplitude at :math:`(\\mathbf{r}, z)` of a plane wave travelling along
 :math:`-\\mathbf{k}` that entered at the surface. One multislice calculation
 per direction therefore covers every point where backscattering happens.
+
+The same calculation gives an electron channelling pattern (ECP), where the
+plane wave is the incident beam itself and a large detector collects the
+electrons backscattered from every atom alike: :class:`ECP` along
+:math:`\\mathbf{k}` is :class:`EBSD` leaving along :math:`-\\mathbf{k}`, at the
+beam energy.
 
 The collected intensity for direction :math:`\\mathbf{k}` is
 
@@ -13,10 +19,11 @@ The collected intensity for direction :math:`\\mathbf{k}` is
     |\\psi_{\\mathbf{k}}(\\mathbf{r}, z)|^2 \\, s(\\mathbf{r}, z)}
     {\\sum_z w_z \\sum_{\\mathbf{r}} s(\\mathbf{r}, z)}
 
-where :math:`\\psi_{\\mathbf{k}}` is the reciprocity wave, :math:`s` the emission
-of the atoms (see :mod:`abtem.ebsd.emission`), and :math:`w_z` the weight of
-depth :math:`z`. A specimen that does not scatter gives :math:`I = 1` in every
-direction, so the values are yields relative to a featureless specimen.
+where :math:`\\psi_{\\mathbf{k}}` is the wave along :math:`\\mathbf{k}`,
+:math:`s` the emission of the atoms (see :mod:`abtem.ebsd.emission`), and
+:math:`w_z` the weight of depth :math:`z`. A specimen that does not scatter
+gives :math:`I = 1` in every direction, so the values are yields relative to a
+featureless specimen.
 
 The reciprocity waves are tilted :class:`~abtem.Waves`, one tilt per
 direction, which abTEM carries as periodic envelopes in Bloch's form
@@ -72,7 +79,7 @@ from abtem.multislice import (
 from abtem.potentials.iam import BasePotential, validate_potential
 from abtem.waves import Waves
 
-__all__ = ["EBSD", "AntialiasLossWarning"]
+__all__ = ["BaseBackscatterYield", "EBSD", "ECP", "AntialiasLossWarning"]
 
 
 DepthWeight = float | Sequence[float] | np.ndarray | Callable[[np.ndarray], np.ndarray]
@@ -372,10 +379,10 @@ def _potential_configurations(
 
 
 def _propagate_block_intensities(
-    ebsd: "EBSD", prepared: tuple, arguments: dict
+    engine: "BaseBackscatterYield", prepared: tuple, arguments: dict
 ) -> np.ndarray:
     """One block of directions, as a dask task."""
-    return asnumpy(ebsd._propagate_block(prepared=prepared, **arguments))
+    return asnumpy(engine._propagate_block(prepared=prepared, **arguments))
 
 
 def _validate_algorithm(algorithm: Optional[FourierMultislice]) -> FourierMultislice:
@@ -430,81 +437,19 @@ def _reciprocity_waves(
     )
 
 
-class EBSD(CopyMixin, EqualityMixin):
-    """Backscatter diffraction patterns from one slab, by reciprocity.
+class BaseBackscatterYield(CopyMixin, EqualityMixin):
+    """The backscattered yield of plane waves sent into one slab.
 
-    The engine the pattern builders run in each slab. It takes a slab and
-    directions in the slab's frame; for a pattern on a detector, see
-    :class:`~abtem.ebsd.detector_pattern.EBSDDetectorPattern`.
-
-    Parameters
-    ----------
-    potential : BasePotential or Atoms
-        The specimen: ``Atoms``, :class:`~abtem.FrozenPhonons`, or a
-        :class:`~abtem.Potential` of either. A ``PotentialArray`` does not
-        carry the atoms, which are the emitters. The reciprocity waves travel
-        along ``z`` (see :func:`abtem.ebsd.rotated_slab`). Frozen phonons smear
-        the emitters as well as the scattering.
-    detector : BackscatterDetector
-        The directions of the reciprocity waves in the slab's frame, ``+z``
-        pointing into the slab. Each gives the electrons leaving in the
-        opposite direction, so to collect electrons leaving a crystal along
-        ``d``, cut the slab along ``-d``.
-    energy : float
-        Energy of the incident beam [eV]. Sets the cross-sections, and the
-        reciprocity waves' energy unless `backscatter_energy` is given.
-    illumination : np.ndarray, optional
-        How brightly the incident beam lights each atom of the potential, of
-        shape ``(atoms,)``, or ``(sources, atoms)`` for several, which adds a
-        leading axis. The values are for the atoms as given; a potential that
-        transforms them, for example by orthogonalizing their cell, lights each
-        copy as the atom it came from. Only relative values matter. By default
-        every atom is lit alike, as in EMsoft.
-    depth_weight : float or array or callable, optional
-        How much the electrons generated at each depth count. The depth of a
-        slice is that of its centre, the mean depth of its atoms, as for
-        `depth_bins`. A float weights depth ``z`` by ``exp(-z / escape_depth)``
-        [Å]; an array gives one weight per slice, and a callable maps the
-        slices' depths to weights. With several
-        `backscatter_energy`, the weights may depend on the energy: a callable
-        of ``(depths, energy)``, or one row per energy, as from a Monte Carlo
-        simulation. Normalized to sum to one. By default every depth counts
-        equally.
-    backscatter_energy : float or sequence of float or BaseDistribution, optional
-        Energies of the backscattered electrons [eV], at most `energy`, at
-        which the reciprocity waves travel. Defaults to `energy`. Several add a
-        leading :class:`~abtem.core.axes.BackscatterEnergyAxis`. A distribution
-        keeps its weights on the axis, and one with ``ensemble_mean=True``, as
-        :func:`abtem.distributions.gaussian` makes by default, is averaged over
-        with them instead; :meth:`~abtem.measurements.BaseMeasurements.reduce_ensemble`
-        averages a kept axis afterwards.
-
-        ``metadata["energy"]`` is the beam's energy, as everywhere in abTEM, and
-        ``metadata["backscatter_energy"]`` that of the backscattered electrons
-        when there is one, or their weighted mean when they are averaged over.
-        A :class:`.DiffractionPatterns` is calibrated with the beam energy,
-        which gives the detector grid's angles at every backscattered energy.
-    depth_tolerance : float, optional
-        Stop propagating once the depth weight still to be collected falls
-        below this fraction of the total (default 1e-4); the error in a
-        direction can be a few times larger. Set to 0 to disable.
-    depth_bins : int or array, optional
-        Resolve the pattern by depth: a number of equal bins, or bin edges
-        [Å]. Adds a ``depth`` axis after any backscatter-energy axis. The
-        emission of each bin is recorded as ``metadata["depth_emission"]``, so
-        a depth weighting ``W`` can be applied afterwards::
-
-            E = np.array(patterns.metadata["depth_emission"])
-            pattern = np.tensordot(W * E, patterns.array, (0, 0)) / (W * E).sum()
-
-        Slices outside the edges are left out.
-    device : str, optional
-        'cpu', 'gpu' or 'mps'. Defaults to the user configuration.
-    algorithm : FourierMultislice, optional
-        The propagator, of order 1, 2 or 'exact' (default). Orders 1 and 2 are
-        expansions about the slab's axis, which misplace the features of steep
-        directions, less so at order 2.
+    The engine of :class:`EBSD` and :class:`ECP`: a plane wave along each
+    direction is propagated through the slab, and the emission of the atoms is
+    collected, weighted by the wave's intensity and the depth weight (see the
+    module docstring). The two read the waves differently, which sets their
+    energies and what lights the atoms; the parameters are those of
+    :class:`EBSD`.
     """
+
+    #: The pattern, recorded as ``metadata["technique"]``.
+    _technique: str
 
     def __init__(
         self,
@@ -573,16 +518,6 @@ class EBSD(CopyMixin, EqualityMixin):
     def energy(self) -> float:
         """Energy of the incident beam [eV]."""
         return self._energy
-
-    @property
-    def detector(self) -> BackscatterDetector:
-        """The collected directions."""
-        return self._detector
-
-    @property
-    def illumination(self) -> Optional[np.ndarray]:
-        """How brightly each atom is lit, or None for all alike."""
-        return self._illumination
 
     @property
     def device(self) -> str:
@@ -986,6 +921,17 @@ class EBSD(CopyMixin, EqualityMixin):
 
         return (real_view * real_view) @ source_interleaved.T
 
+    def _source_metadata(
+        self,
+        backscatter_energies: np.ndarray,
+        energy_axis: Optional[BackscatterEnergyAxis],
+    ) -> dict:
+        """The energies of the waves, and how the atoms are lit."""
+        return {
+            **_energy_metadata(self._energy, backscatter_energies, energy_axis),
+            "source": "uniform" if self._illumination is None else "illumination",
+        }
+
     def _to_measurement(
         self,
         intensities,
@@ -1001,9 +947,9 @@ class EBSD(CopyMixin, EqualityMixin):
         else:
             array = asnumpy(intensities)
         metadata = {
-            **_energy_metadata(self._energy, backscatter_energies, energy_axis),
+            **self._source_metadata(backscatter_energies, energy_axis),
             "label": "backscattered intensity",
-            "source": "uniform" if self._illumination is None else "illumination",
+            "technique": self._technique,
             **(extra_metadata or {}),
         }
 
@@ -1026,3 +972,159 @@ class EBSD(CopyMixin, EqualityMixin):
             ensemble_axes_metadata=ensemble_axes_metadata,
             metadata=metadata,
         )
+
+
+class EBSD(BaseBackscatterYield):
+    """Backscatter diffraction patterns from one slab, by reciprocity.
+
+    The engine the pattern builders run in each slab. It takes a slab and
+    directions in the slab's frame; for a pattern on a detector, see
+    :class:`~abtem.ebsd.detector_pattern.EBSDDetectorPattern`.
+
+    Parameters
+    ----------
+    potential : BasePotential or Atoms
+        The specimen: ``Atoms``, :class:`~abtem.FrozenPhonons`, or a
+        :class:`~abtem.Potential` of either. A ``PotentialArray`` does not
+        carry the atoms, which are the emitters. The reciprocity waves travel
+        along ``z`` (see :func:`abtem.ebsd.rotated_slab`). Frozen phonons smear
+        the emitters as well as the scattering.
+    detector : BackscatterDetector
+        The directions of the reciprocity waves in the slab's frame, ``+z``
+        pointing into the slab. Each gives the electrons leaving in the
+        opposite direction, so to collect electrons leaving a crystal along
+        ``d``, cut the slab along ``-d``.
+    energy : float
+        Energy of the incident beam [eV]. Sets the cross-sections, and the
+        reciprocity waves' energy unless `backscatter_energy` is given.
+    illumination : np.ndarray, optional
+        How brightly the incident beam lights each atom of the potential, of
+        shape ``(atoms,)``, or ``(sources, atoms)`` for several, which adds a
+        leading axis. The values are for the atoms as given; a potential that
+        transforms them, for example by orthogonalizing their cell, lights each
+        copy as the atom it came from. Only relative values matter. By default
+        every atom is lit alike, as in EMsoft.
+    depth_weight : float or array or callable, optional
+        How much the electrons generated at each depth count. The depth of a
+        slice is that of its centre, the mean depth of its atoms, as for
+        `depth_bins`. A float weights depth ``z`` by ``exp(-z / escape_depth)``
+        [Å]; an array gives one weight per slice, and a callable maps the
+        slices' depths to weights. With several
+        `backscatter_energy`, the weights may depend on the energy: a callable
+        of ``(depths, energy)``, or one row per energy, as from a Monte Carlo
+        simulation. Normalized to sum to one. By default every depth counts
+        equally.
+    backscatter_energy : float or sequence of float or BaseDistribution, optional
+        Energies of the backscattered electrons [eV], at most `energy`, at
+        which the reciprocity waves travel. Defaults to `energy`. Several add a
+        leading :class:`~abtem.core.axes.BackscatterEnergyAxis`. A distribution
+        keeps its weights on the axis, and one with ``ensemble_mean=True``, as
+        :func:`abtem.distributions.gaussian` makes by default, is averaged over
+        with them instead; :meth:`~abtem.measurements.BaseMeasurements.reduce_ensemble`
+        averages a kept axis afterwards.
+
+        ``metadata["energy"]`` is the beam's energy, as everywhere in abTEM, and
+        ``metadata["backscatter_energy"]`` that of the backscattered electrons
+        when there is one, or their weighted mean when they are averaged over.
+        A :class:`.DiffractionPatterns` is calibrated with the beam energy,
+        which gives the detector grid's angles at every backscattered energy.
+    depth_tolerance : float, optional
+        Stop propagating once the depth weight still to be collected falls
+        below this fraction of the total (default 1e-4); the error in a
+        direction can be a few times larger. Set to 0 to disable.
+    depth_bins : int or array, optional
+        Resolve the pattern by depth: a number of equal bins, or bin edges
+        [Å]. Adds a ``depth`` axis after any backscatter-energy axis. The
+        emission of each bin is recorded as ``metadata["depth_emission"]``, so
+        a depth weighting ``W`` can be applied afterwards::
+
+            E = np.array(patterns.metadata["depth_emission"])
+            pattern = np.tensordot(W * E, patterns.array, (0, 0)) / (W * E).sum()
+
+        Slices outside the edges are left out.
+    device : str, optional
+        'cpu', 'gpu' or 'mps'. Defaults to the user configuration.
+    algorithm : FourierMultislice, optional
+        The propagator, of order 1, 2 or 'exact' (default). Orders 1 and 2 are
+        expansions about the slab's axis, which misplace the features of steep
+        directions, less so at order 2.
+    """
+
+    _technique = "EBSD"
+
+    @property
+    def detector(self) -> BackscatterDetector:
+        """The collected directions."""
+        return self._detector
+
+    @property
+    def illumination(self) -> Optional[np.ndarray]:
+        """How brightly each atom is lit, or None for all alike."""
+        return self._illumination
+
+
+class ECP(BaseBackscatterYield):
+    """Electron channelling patterns from one slab.
+
+    The backscattered yield for an incident beam along each direction: the
+    beam's intensity at the atoms, weighted by their backscattering
+    cross-sections and by the depth weight. It is the calculation of
+    :class:`EBSD` read the other way round. The wave is the incident beam
+    itself, at the beam energy, and a large detector collects the electrons
+    backscattered from every atom alike. The ECP along ``b`` is therefore the
+    EBSD of electrons leaving along ``-b`` at the beam energy.
+
+    Parameters
+    ----------
+    potential : BasePotential or Atoms
+        The specimen, as for :class:`EBSD`: ``Atoms``,
+        :class:`~abtem.FrozenPhonons`, or a :class:`~abtem.Potential` of either.
+    directions : BackscatterDetector or np.ndarray
+        Directions of the incident beam in the slab's frame, ``+z`` pointing
+        into the slab: a grid, ``BackscatterDetector(max_angle=..., gpts=...)``,
+        or unit vectors of shape ``(N, 3)``.
+    energy : float
+        Energy of the incident beam [eV], at which the waves travel.
+    depth_weight : float or array or callable, optional
+        How much the electrons backscattered at each depth count, as for
+        :class:`EBSD`. EMsoft takes it from a Monte Carlo simulation of the
+        electrons backscattered in a single event.
+    depth_tolerance, depth_bins, device, algorithm :
+        As for :class:`EBSD`.
+    """
+
+    _technique = "ECP"
+
+    def __init__(
+        self,
+        potential: BasePotential | Atoms,
+        directions: BackscatterDetector | np.ndarray,
+        energy: float,
+        depth_weight: Optional[DepthWeight] = None,
+        depth_tolerance: float = 1e-4,
+        depth_bins: Optional[int | Sequence[float] | np.ndarray] = None,
+        device: Optional[str] = None,
+        algorithm: FourierMultislice = FourierMultislice(),
+    ):
+        if not isinstance(directions, BackscatterDetector):
+            directions = BackscatterDetector(directions=directions)
+
+        super().__init__(
+            potential,
+            directions,
+            energy,
+            depth_weight=depth_weight,
+            depth_tolerance=depth_tolerance,
+            depth_bins=depth_bins,
+            device=device,
+            algorithm=algorithm,
+        )
+
+    @property
+    def directions(self) -> np.ndarray:
+        """Directions of the incident beam, unit vectors of shape ``(N, 3)``."""
+        return self._detector.directions
+
+    def _source_metadata(self, backscatter_energies, energy_axis) -> dict:
+        # the waves are the beam, and the detector collects every atom alike
+        return {"energy": self._energy}
