@@ -4070,24 +4070,20 @@ class CrystalPotential(_PotentialBuilder):
         if use_phase_scramble:
             sigma = float(energy2sigma(energy))
             antialias = AntialiasAperture()
-            # The transmission functions of the configurations of a pool slice,
-            # made when the slice is first needed.
-            unit_transmissions: dict[int, np.ndarray] = {}
 
             def _phase_scrambled_slice(global_idx: int, j: int) -> TransmissionFunction:
                 # Mendis 2023, eq. 7c: Q'(r) = (1 / N) sum_n exp(i theta_n) Q_n(r),
                 # one set of phases over the whole slice (`__init__` refuses
-                # lateral tiles).
-                if j not in unit_transmissions:
-                    unit_transmissions[j] = complex_exponential(
-                        sigma * _pool_array[:, j]
-                    )
-                transmissions = unit_transmissions[j]
-                combined = transmissions[0].copy()
+                # lateral tiles). The Q_n are made one at a time and not kept:
+                # each lazy block runs its own generator, so a cache of them would
+                # be held once per block computed at the same time.
+                combined = complex_exponential(sigma * _pool_array[0, j])
                 for n, phase in enumerate(scramble_phases[global_idx], start=1):
                     # a Python scalar keeps the precision of the array on every
                     # backend
-                    combined += complex(np.exp(2j * np.pi * phase)) * transmissions[n]
+                    combined += complex(np.exp(2j * np.pi * phase)) * (
+                        complex_exponential(sigma * _pool_array[n, j])
+                    )
                 combined = combined[None] / n_configs
                 # the multislice step does not bandlimit a TransmissionFunction
                 return antialias.bandlimit(
