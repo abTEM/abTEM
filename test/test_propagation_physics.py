@@ -680,3 +680,34 @@ def test_bloch_waves_match_multislice(device):
     assert r1 < 1.5e-2, r1
     correlation = np.corrcoef(bloch_friedel, multislice_friedel)[0, 1]
     assert correlation > 0.95, correlation
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+@pytest.mark.parametrize("tilted", [False, True], ids=["untilted", "tilted"])
+def test_exact_propagator_of_a_negative_thickness_is_the_adjoint_of_the_positive(
+    precision, tilted
+):
+    # The evanescent factor exp(-2 pi dz sqrt(x - 1) / lambda) decayed for a positive
+    # thickness and grew for a negative one, giving NaN or inf at fine sampling
+    # (below about 0.021 A in float32 at 100 keV) in FourierMultislice(conjugate=True),
+    # the PRISM-EELS S2 build and the focal back-propagation.
+    from abtem.multislice import (
+        _fresnel_propagator_array,
+        _tilted_exact_fresnel_propagator_array,
+    )
+
+    gpts, sampling, energy, dz = (256, 256), (0.0094, 0.0094), 100e3, 2.0
+    with abtem.config.set({"precision": precision}):
+
+        def propagator(thickness):
+            if tilted:
+                return _tilted_exact_fresnel_propagator_array(
+                    thickness, gpts, sampling, energy, [(5.0, -3.0)], "cpu"
+                )
+            return _fresnel_propagator_array(thickness, gpts, sampling, energy, "cpu")
+
+        forward, backward = np.asarray(propagator(dz)), np.asarray(propagator(-dz))
+
+    assert np.isfinite(backward).all()
+    assert np.abs(backward).max() < 1 + 1e-5
+    np.testing.assert_allclose(backward, np.conj(forward), atol=1e-6)
