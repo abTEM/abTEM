@@ -40,6 +40,7 @@ from abtem.ebsd.reciprocity import (
     _averaged,
     _energy_metadata,
     _potential_configurations,
+    _validate_algorithm,
     _validate_backscatter_energy,
 )
 from abtem.ebsd.reference import fft_friendly_gpts
@@ -49,7 +50,11 @@ from abtem.ebsd.sampling import (
     potential_sampling,
 )
 from abtem.inelastic.phonons import FrozenPhonons
-from abtem.multislice import FreeSpacePropagator, conventional_multislice_step
+from abtem.multislice import (
+    FourierMultislice,
+    FreeSpacePropagator,
+    conventional_multislice_step,
+)
 from abtem.potentials.iam import Potential
 from abtem.scan import BaseScan, CustomScan
 from abtem.slicing import SliceIndexedAtoms
@@ -102,6 +107,7 @@ def _detector_patch(
             depth_weight=builder._depth_weight,
             backscatter_energy=builder._backscatter_energy,
             device=builder._device,
+            algorithm=builder._algorithm,
         ).build(max_batch_directions=max_batch_directions, lazy=False)
 
     return np.asarray(result.array).reshape(-1, len(local))
@@ -164,7 +170,7 @@ class EBSDDetectorPattern(CopyMixin, EqualityMixin):
         :class:`~abtem.core.axes.BackscatterEnergyAxis`, or are averaged over
         when a distribution asks for it. See
         :class:`~abtem.ebsd.reciprocity.EBSD`.
-    depth_weight, device :
+    depth_weight, device, algorithm :
         Passed to :class:`~abtem.ebsd.reciprocity.EBSD`.
     """
 
@@ -184,6 +190,7 @@ class EBSDDetectorPattern(CopyMixin, EqualityMixin):
         backscatter_energy=None,
         depth_weight: Optional[DepthWeight] = None,
         device: Optional[str] = None,
+        algorithm: FourierMultislice = FourierMultislice(),
     ):
         slab_cell = tuple(float(x) for x in slab_cell)
         if len(slab_cell) != 3 or min(slab_cell) <= 0.0:
@@ -217,6 +224,7 @@ class EBSDDetectorPattern(CopyMixin, EqualityMixin):
         self._backscatter_energy = backscatter_energy
         self._depth_weight = depth_weight
         self._device = device
+        self._algorithm = _validate_algorithm(algorithm)
 
         if sampling is None:
             self._sampling = potential_sampling(self._atoms)
@@ -427,6 +435,7 @@ class EBSDDetectorPattern(CopyMixin, EqualityMixin):
                     transmission,
                     propagator=propagator,
                     antialias_aperture=aperture,
+                    order=self._algorithm.order,
                 )
 
         # the atoms outside the incident slab are in no patch
