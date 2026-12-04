@@ -55,7 +55,7 @@ if TYPE_CHECKING:
     from abtem.waves import Waves
 
 
-def _fresnel_propagator_array(
+def _free_space_propagator_array(
     thickness: float,
     gpts: tuple[int, int],
     sampling: tuple[float, float],
@@ -133,7 +133,7 @@ def _fresnel_propagator_array(
     return f
 
 
-def _tilted_exact_fresnel_propagator_array(
+def _tilted_exact_free_space_propagator_array(
     thickness: float,
     gpts: tuple[int, int],
     sampling: tuple[float, float],
@@ -199,7 +199,7 @@ def _tilted_exact_fresnel_propagator_array(
     return complex_exponential(phase.astype(complex_dtype))
 
 
-def _apply_tilt_to_fresnel_propagator_array(
+def _apply_tilt_to_free_space_propagator_array(
     array: np.ndarray,
     sampling: tuple[float, float],
     thickness: float,
@@ -237,7 +237,7 @@ def _apply_tilt_of_waves(array: np.ndarray, waves: Waves, thickness: float):
     ``tan(tilt) * thickness``, for the base tilt and every tilt axis. The array gets
     the ensemble axes of the tilts; without tilt it is returned as it is."""
     if waves.base_tilt != (0.0, 0.0):
-        array = _apply_tilt_to_fresnel_propagator_array(
+        array = _apply_tilt_to_free_space_propagator_array(
             array,
             sampling=waves._valid_sampling,
             thickness=thickness,
@@ -253,7 +253,7 @@ def _apply_tilt_of_waves(array: np.ndarray, waves: Waves, thickness: float):
     for axis in reversed(waves.ensemble_axes_metadata):
         if hasattr(axis, "tilt"):
             tilt = xp.asarray(axis.tilt)
-            array = _apply_tilt_to_fresnel_propagator_array(
+            array = _apply_tilt_to_free_space_propagator_array(
                 array,
                 sampling=waves._valid_sampling,
                 tilt=tilt,
@@ -280,15 +280,17 @@ def _translate_tilted_waves(waves: Waves, thickness: float) -> Waves:
     return waves
 
 
-class FresnelPropagator:
+class FreeSpacePropagator:
     """
-    The Fresnel propagator is used for propagating wave functions using the near-field
-    approximation (Fresnel diffraction).
+    Propagates wave functions through free space, in Fourier space.
 
-    With ``order="exact"`` every plane-wave component advances with its exact
-    longitudinal wave number, also for tilted beams, whose components are the plane
-    waves k + k_t; ``order=1`` and ``2`` are the paraxial expansions, with tilt
-    applied as a translation.
+    With ``order="exact"`` (the angular spectrum method) every plane-wave component
+    advances with its exact longitudinal wave number, also for tilted beams, whose
+    components are the plane waves k + k_t. ``order=1`` is the Fresnel (paraxial)
+    approximation and ``order=2`` adds the next term of its expansion; both apply
+    tilt as a translation.
+
+    Formerly ``FresnelPropagator``, a name that is deprecated.
     """
 
     def __init__(self):
@@ -303,7 +305,7 @@ class FresnelPropagator:
         order: Literal[1, 2, "exact"] = "exact",
     ) -> np.ndarray:
         """
-        Get the Fresnel propagator as an array for the given wave functions and
+        Get the free-space propagator as an array for the given wave functions and
         thickness.
 
         Parameters
@@ -316,7 +318,7 @@ class FresnelPropagator:
         Returns
         -------
         array : numpy.ndarray
-            The Fresnel propagator as an array.
+            The free-space propagator as an array.
         """
         key: tuple[Any, ...] = (
             waves._valid_gpts,
@@ -347,9 +349,9 @@ class FresnelPropagator:
     ) -> np.ndarray:
         tilted = waves.base_tilt != (0.0, 0.0) or bool(_get_tilt_axes(waves))
         if order == "exact" and tilted:
-            return FresnelPropagator._calculate_tilted_exact_array(waves, thickness)
+            return FreeSpacePropagator._calculate_tilted_exact_array(waves, thickness)
 
-        array = _fresnel_propagator_array(
+        array = _free_space_propagator_array(
             thickness=thickness,
             gpts=waves._valid_gpts,
             sampling=waves._valid_sampling,
@@ -385,7 +387,7 @@ class FresnelPropagator:
                     shape[i] = len(values)
                     tilt = tilt + values.reshape(shape)
 
-        array = _tilted_exact_fresnel_propagator_array(
+        array = _tilted_exact_free_space_propagator_array(
             thickness=thickness,
             gpts=waves._valid_gpts,
             sampling=waves._valid_sampling,
@@ -439,6 +441,33 @@ class FresnelPropagator:
             waves = waves.__class__(array, **kwargs)
 
         return waves
+
+
+#: Names renamed since the exact order is not a Fresnel propagator, and their new
+#: names; the old ones resolve, with a warning, for one release. They are left
+#: out of dir(), so that introspecting the module does not warn.
+_RENAMED = {
+    "FresnelPropagator": "FreeSpacePropagator",
+    "_fresnel_propagator_array": "_free_space_propagator_array",
+    "_tilted_exact_fresnel_propagator_array": (
+        "_tilted_exact_free_space_propagator_array"
+    ),
+    "_apply_tilt_to_fresnel_propagator_array": (
+        "_apply_tilt_to_free_space_propagator_array"
+    ),
+}
+
+
+def __getattr__(name: str):
+    if name in _RENAMED:
+        warnings.warn(
+            f"{name} is deprecated and will be removed in a future release; use "
+            f"{_RENAMED[name]}, the same object under its new name.",
+            FutureWarning,
+            stacklevel=2,
+        )
+        return globals()[_RENAMED[name]]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def allocate_measurement(
@@ -581,7 +610,7 @@ class _EmulatedDoubleMultislice:
     the host only where something reads them (:meth:`sync`), so the host-to-device
     copies are paid once per run of steps, not once per slice. The transmission
     function is formed on the host in float64, and everything the slice loop adds
-    (the antialiasing aperture, the Fresnel propagator) is uploaded from float64
+    (the antialiasing aperture, the free-space propagator) is uploaded from float64
     arrays, so the only approximation is the arithmetic of
     :mod:`abtem.core._double_float`.
 
@@ -742,7 +771,7 @@ class _EmulatedDoubleMultislice:
 def conventional_multislice_step(
     waves: Waves,
     potential_slice: PotentialArray | TransmissionFunction,
-    propagator: FresnelPropagator,
+    propagator: FreeSpacePropagator,
     antialias_aperture: AntialiasAperture,
     conjugate: bool = False,
     transpose: bool = False,
@@ -759,8 +788,8 @@ def conventional_multislice_step(
     potential_slice : PotentialArray or TransmissionFunction
         A potential slice as a :class:`.PotentialArray` or
         :class:`.TransmissionFunction`.
-    propagator : FresnelPropagator, optional
-        A Fresnel propagator type matching the wave functions. The main reason for using
+    propagator : FreeSpacePropagator, optional
+        A free-space propagator matching the wave functions. The main reason for using
         this argument is to reuse a previously calculated propagator. If not provided a
         new propagator is created.
     antialias_aperture : AntialiasAperture, optional
@@ -1077,7 +1106,7 @@ def multislice_and_detect(
 
     if isinstance(algorithm, FourierMultislice):
         antialias_aperture = AntialiasAperture()
-        propagator = FresnelPropagator()
+        propagator = FreeSpacePropagator()
 
         def multislice_step(waves, potential_slice, next_slice=None):
             return conventional_multislice_step(
@@ -1412,7 +1441,7 @@ def transition_potential_multislice_and_detect(
 
     if isinstance(algorithm, FourierMultislice):
         antialias_aperture = AntialiasAperture()
-        propagator = FresnelPropagator()
+        propagator = FreeSpacePropagator()
 
         def multislice_step(waves, potential_slice):
             return conventional_multislice_step(

@@ -707,7 +707,7 @@ def test_an_fft_of_an_empty_array_with_an_explicit_size_reaches_the_backend(devi
 def test_cached_fftw_convolution_of_an_array_numpy_flags_contiguous_with_other_strides(
     kind,
 ):
-    """As the transforms above, for the convolution of the Fresnel propagator.
+    """As the transforms above, for the convolution of the free-space propagator.
     Device-independent: the FFTW path runs on the CPU."""
     array = _aligned_with_strides_numpy_calls_contiguous(kind)
     kx = np.arange(48)[:, None] / 48
@@ -857,7 +857,7 @@ def test_cached_fftw_convolution_respects_config_changes(setting, count_fftw_pla
 def test_cached_fftw_convolution_is_picklable_before_first_use():
     # threading.local is not picklable, so storing the cache in one made every
     # instance unpicklable -- including one that has never built a plan.
-    # FresnelPropagator's documented `propagator=` reuse argument invites
+    # FreeSpacePropagator's documented `propagator=` reuse argument invites
     # sending exactly such an unused instance to a dask.distributed worker.
     cloudpickle = pytest.importorskip("cloudpickle")
 
