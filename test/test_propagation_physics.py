@@ -682,12 +682,21 @@ def test_bloch_waves_match_multislice(device):
     assert correlation > 0.95, correlation
 
 
-def test_fresnel_propagator_is_a_deprecated_name_of_free_space_propagator():
+def test_the_fresnel_names_are_deprecated_names_of_the_free_space_ones():
     import abtem.multislice as multislice
 
-    with pytest.warns(FutureWarning, match="use FreeSpacePropagator"):
+    # the warning points at the code that uses the old name
+    with pytest.warns(FutureWarning, match="use FreeSpacePropagator") as record:
         from abtem.multislice import FresnelPropagator
     assert FresnelPropagator is multislice.FreeSpacePropagator
+    assert record[0].filename == __file__
+
+    for old, new in multislice._RENAMED.items():
+        with pytest.warns(FutureWarning, match=f"use {new}") as record:
+            assert getattr(multislice, old) is getattr(multislice, new)
+        assert record[0].filename == __file__, old
+        # and introspecting the module does not warn
+        assert old not in dir(multislice)
 
     with pytest.raises(AttributeError, match="no attribute 'NoSuchName'"):
         multislice.NoSuchName  # noqa: B018
