@@ -4740,3 +4740,31 @@ def test_common_log_limits_of_complex_profiles_cover_the_real_and_imaginary_line
             )
     finally:
         plt.close("all")
+
+
+@requires_gpu
+@pytest.mark.parametrize("lazy", [False, True], ids=["eager", "lazy"])
+def test_azimuthal_average_of_patterns_detected_on_a_gpu_but_held_on_the_host(lazy):
+    # `apply_transform` labels every output of a GPU source with the GPU, also when
+    # the detector's `to_cpu` has moved the array to NumPy; the step bins were then
+    # built on the GPU and met the host pattern, which CuPy refuses to convert.
+    values = np.random.default_rng(7).random((2, 32, 32)).astype(np.float32)
+
+    def patterns():
+        dp = DiffractionPatterns(
+            values.copy(),
+            sampling=(0.1, 0.1),
+            fftshift=True,
+            metadata={"energy": 100e3},
+            ensemble_axes_metadata=[OrdinalAxis(values=(0, 1))],
+        )
+        return dp.ensure_lazy(chunks=(1, -1, -1)) if lazy else dp
+
+    expected = patterns().azimuthal_average().compute()
+
+    labelled = patterns()
+    labelled._device = "gpu"
+    assert isinstance(labelled.array, (np.ndarray, da.Array))
+    actual = labelled.azimuthal_average().compute()
+
+    np.testing.assert_allclose(actual.array, expected.array, rtol=1e-6)
