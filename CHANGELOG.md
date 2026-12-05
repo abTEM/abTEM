@@ -231,7 +231,7 @@ Features:
   `SphericalPattern.project` takes an `ECPGeometry` for an ECP pattern and gives `ECPPatternImages`; `to_emsoft` writes
   an ECP pattern as EMsoft's ECP master pattern, which EMECP reads with its own Monte Carlo background, and
   `SphericalPattern.from_emsoft` reads EMsoft's EBSD and ECP master patterns. Every pattern records
-  `metadata["technique"]`
+  `metadata["technique"]` ([PR #727](https://github.com/abTEM/abTEM/pull/727))
 - Electron channelling contrast images (ECCI). `ECCI(potential).scan(probe, scan)` gives the backscattered yield of a
   `Probe` at each scan position: the ECP calculation with the probe in place of the plane waves, its `tilt` setting the
   channelling condition. Like abTEM's detectors, a grid scan gives `Images`, a line scan `RealSpaceLineProfiles` and
@@ -239,6 +239,7 @@ Features:
   specimen that does not scatter, a local reference that atoms out of the probe's reach, such as the edges of a window
   cut from a larger model, do not change. In a perfect crystal, averaged over the probe positions, it is the ECP of the
   probe's cone, weighted by the aperture. The loop that collects the emission is shared with `EBSD` and `ECP`
+  ([PR #727](https://github.com/abTEM/abTEM/pull/727))
 
 Performance:
 
