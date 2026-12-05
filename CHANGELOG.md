@@ -221,6 +221,7 @@ Features:
   applies orders 1 and 2 to a tilted beam as a whole, as to a beam whose tilt is in the wave function, so that the
   error falls with the order; the default `"translation"` moves the beam by `tan(theta)` per unit depth, as before.
   The propagator's cache now tells the orders apart, and a tilt series builds its exact kernel 64 tilts at a time
+  ([PR #726](https://github.com/abTEM/abTEM/pull/726))
 
 Performance:
 
