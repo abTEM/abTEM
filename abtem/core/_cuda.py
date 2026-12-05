@@ -300,7 +300,9 @@ def interpolate_radial_functions(
     if len(positions) > _MAX_ATOMS_PER_LAUNCH:
         # The atoms are on the y axis of the grid, whose size CUDA limits to 65535
         # blocks. The kernel adds into the array atomically, so the chunks of atoms
-        # of successive launches add up to the result of one.
+        # of successive launches add up to the result of one. The kernel indexes the
+        # radial functions and their derivatives by the atom's place in the launch,
+        # so these are sliced with the atoms.
         for start in range(0, len(positions), _MAX_ATOMS_PER_LAUNCH):
             stop = start + _MAX_ATOMS_PER_LAUNCH
             interpolate_radial_functions(
@@ -310,8 +312,8 @@ def interpolate_radial_functions(
                 disk_counts[start:stop],
                 sampling,
                 radial_gpts,
-                radial_functions,
-                radial_derivative,
+                radial_functions[start:stop],
+                radial_derivative[start:stop],
                 chunk_offset=chunk_offset,
             )
         return array
