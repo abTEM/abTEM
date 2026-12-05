@@ -27,9 +27,13 @@ from abtem.detectors import (
 )
 from abtem.ebsd import (
     EBSD,
+    ECCI,
+    ECP,
     BackscatterDetector,
     EBSDPatternImages,
     EBSDReferencePattern,
+    ECPPatternImages,
+    ECPReferencePattern,
     ReferencePatternImages,
 )
 from abtem.inelastic.core_loss import TransitionPotentialArray
@@ -130,9 +134,13 @@ __all__ = [
     "BlochWaves",
     "StructureFactor",
     "EBSD",
+    "ECP",
+    "ECCI",
     "EBSDReferencePattern",
     "BackscatterDetector",
     "EBSDPatternImages",
+    "ECPReferencePattern",
+    "ECPPatternImages",
     "ReferencePatternImages",
     "StructureFactorArray",
 ]

@@ -14,11 +14,16 @@ from abtem.core.utils import safe_ceiling_int
 from abtem.core.energy import energy2wavelength
 from abtem.ebsd import (
     EBSD,
+    ECCI,
+    ECP,
     AntialiasLossWarning,
     BackscatterDetector,
     EBSDDetectorPattern,
     EBSDGeometry,
     EBSDPatternImages,
+    ECPGeometry,
+    ECPPattern,
+    ECPPatternImages,
     SparseProjectionWarning,
     SphericalPattern,
     SquareLambertProjection,
@@ -48,6 +53,7 @@ from abtem.ebsd.reciprocity import (
 )
 from abtem.ebsd.reference import (
     EBSDReferencePattern,
+    ECPReferencePattern,
     fft_friendly_gpts,
     patch_half_angle,
 )
@@ -105,6 +111,14 @@ def make_ebsd(atoms, detector, sampling=0.15, slice_thickness=1.0, **kwargs):
     return EBSD(potential, detector, 30e3, **kwargs)
 
 
+def make_ecp(atoms, directions, sampling=0.15, slice_thickness=1.0, **kwargs):
+    """ECP of `atoms` at 30 keV, on the plain grid and equal slices."""
+    potential = abtem.Potential(
+        atoms, projection="finite", **plain_grid(atoms, sampling, slice_thickness)
+    )
+    return ECP(potential, directions, 30e3, **kwargs)
+
+
 def lightings(atoms):
     """Every atom lit alike, and a random but fixed lighting of `atoms`."""
     return {
@@ -118,13 +132,14 @@ def lightings(atoms):
 PARTIAL = "ignore:.*farther than max_angle:UserWarning"
 
 
-def tiny_reference(atoms=SILICON, **kwargs):
+def tiny_reference(atoms=SILICON, cls=None, **kwargs):
     """One patch about the pole: the smallest reference pattern there is."""
     defaults = dict(n_patches=1, slab_cell=(6.0, 6.0, 4.0), gpts=8, direction_gpts=30)
     defaults["max_angle"] = 200.0
     # known, so that only the tests of the symmetry search need spglib
     defaults["centrosymmetric"] = atoms is not GAN
-    return EBSDReferencePattern(atoms, 30e3, **{**defaults, **kwargs})
+    cls = EBSDReferencePattern if cls is None else cls
+    return cls(atoms, 30e3, **{**defaults, **kwargs})
 
 
 def detector_builder(**kwargs):
@@ -1503,6 +1518,192 @@ class TestPropagator:
                     make()
 
 
+class TestECP:
+    """The EBSD calculation read the other way round: the wave is the beam."""
+
+    def test_is_the_ebsd_of_the_reversed_exit_at_the_beam_energy(self):
+        # The same waves and sums, so the arrays are identical; only the
+        # reading of the directions and the metadata differ.
+        slab = silicon_slab()
+        grid = BackscatterDetector(max_angle=100, gpts=5)
+        ecp = make_ecp(slab, grid, depth_weight=4.0).build()
+        ebsd = make_ebsd(slab, grid, depth_weight=4.0).build()
+        assert isinstance(ecp, abtem.DiffractionPatterns)
+        assert np.array_equal(np.asarray(ecp.array), np.asarray(ebsd.array))
+
+        assert ecp.metadata["technique"] == "ECP"
+        assert ebsd.metadata["technique"] == "EBSD"
+        # one energy, the beam's, and no lighting of the atoms to record
+        assert ecp.metadata["energy"] == 30e3
+        assert "backscatter_energy" not in ecp.metadata
+        assert "source" not in ecp.metadata
+
+    def test_takes_directions_as_unit_vectors(self):
+        directions = random_hemisphere_directions(7) * 2.0
+        slab = silicon_slab()
+        ecp = make_ecp(slab, directions)
+        assert np.allclose(ecp.directions, directions / 2.0)
+
+        patterns = ecp.build()
+        assert isinstance(patterns, SphericalPattern)
+        detector = BackscatterDetector(directions=directions)
+        assert np.array_equal(
+            np.asarray(patterns.array),
+            np.asarray(make_ecp(slab, detector).build().array),
+        )
+
+    def test_a_featureless_specimen_yields_one(self, featureless):
+        patterns = make_ecp(
+            silicon_slab(), BackscatterDetector(max_angle=150, gpts=4)
+        ).build()
+        assert np.allclose(patterns.array, 1.0, atol=1e-5)
+
+    def test_lazily_and_by_depth(self):
+        slab = silicon_slab()
+        grid = BackscatterDetector(max_angle=50, gpts=4)
+        eager = make_ecp(slab, grid, depth_bins=2).build(lazy=False)
+        lazy = make_ecp(slab, grid, depth_bins=2).build(
+            lazy=True, max_batch_directions=4
+        )
+        assert lazy.is_lazy and eager.array.shape == (2, 4, 4)
+        assert eager.ensemble_axes_metadata[0].label == "depth"
+        assert np.allclose(np.asarray(lazy.compute().array), np.asarray(eager.array))
+
+    def test_has_the_beam_energy_and_every_atom_lit_alike(self):
+        grid = BackscatterDetector(max_angle=50, gpts=4)
+        for keyword in ("backscatter_energy", "illumination"):
+            with pytest.raises(TypeError, match=keyword):
+                make_ecp(silicon_slab(), grid, **{keyword: 20e3})
+
+
+def tilted_probe(semiangle_cutoff=20.0, tilt=(0.0, 0.0), **kwargs):
+    """A probe at 30 keV, as the other calculations here."""
+    return abtem.Probe(
+        energy=30e3, semiangle_cutoff=semiangle_cutoff, tilt=tilt, **kwargs
+    )
+
+
+def window(width, thickness=16.0):
+    """A square of silicon cut about [001], not periodic in x and y."""
+    zone_axis = np.array([0.0, 0.0, 1.0])
+    return rotated_slab(SILICON, zone_axis, (width, width, thickness))[0]
+
+
+def make_ecci(atoms, sampling=0.15, slice_thickness=1.0, **kwargs):
+    """ECCI of `atoms`, on the plain grid and equal slices."""
+    potential = abtem.Potential(
+        atoms, projection="finite", **plain_grid(atoms, sampling, slice_thickness)
+    )
+    return ECCI(potential, **kwargs)
+
+
+class TestECCI:
+    """The ECP of a scanned probe, relative to the same probe without scattering."""
+
+    def test_a_featureless_specimen_yields_one(self, featureless):
+        images = make_ecci(window(10.0)).scan(
+            tilted_probe(tilt=(30.0, -10.0)), [[1.3, 4.1], [5.0, 5.0], [9.2, 0.4]]
+        )
+        assert np.allclose(np.asarray(images.array), 1.0, atol=1e-5)
+
+    def test_a_probe_of_one_plane_wave_is_the_ecp(self):
+        # the window holds plane waves 7 mrad apart: the cone holds one
+        slab = window(10.0)
+        tilt = (40.0, -25.0)
+        yields = make_ecci(slab).scan(
+            tilted_probe(semiangle_cutoff=1.0, tilt=tilt), [[2.0, 3.0], [7.5, 1.0]]
+        )
+        # a tilt travels along (tan theta_x, tan theta_y, 1)
+        direction = np.append(np.tan(np.array(tilt) / 1e3), 1.0)
+        ecp = make_ecp(slab, direction[None] / np.linalg.norm(direction)).build()
+        expected = np.asarray(ecp.array)[0]
+        assert np.allclose(np.asarray(yields.array), expected, rtol=1e-4)
+
+    def test_in_a_perfect_crystal_is_the_ecp_of_its_cone(self):
+        # a periodic crystal: averaged over the cell, the probe's plane waves add
+        # incoherently, weighted by the aperture
+        cell = ase.build.bulk("Si", "diamond", a=5.431, cubic=True) * (2, 2, 3)
+        ecci = make_ecci(cell, sampling=0.1)
+        probe = tilted_probe(semiangle_cutoff=12.0, tilt=(15.0, 5.0))
+        scan = abtem.GridScan((0, 0), (5.431, 5.431), gpts=(3, 3), endpoint=False)
+        images = ecci.scan(probe, scan)
+
+        matched = probe.copy()
+        matched.grid.match(ecci.potential)
+        weight = np.abs(np.fft.fft2(np.asarray(matched.build(lazy=False).array))) ** 2
+        kx, ky = np.meshgrid(
+            *(np.fft.fftfreq(n, d) for n, d in zip(matched.gpts, matched.sampling)),
+            indexing="ij",
+        )
+        held = weight > 1e-8 * weight.max()
+        wavelength = energy2wavelength(30e3)
+        carrier = np.tan(np.array([15.0, 5.0]) / 1e3)
+        carrier = carrier / np.sqrt(1 + (carrier**2).sum())
+        transverse = carrier + wavelength * np.column_stack([kx[held], ky[held]])
+        directions = np.column_stack(
+            [transverse, np.sqrt(1 - (transverse**2).sum(axis=1))]
+        )
+        ecp = np.asarray(ECP(ecci.potential, directions, 30e3).build().array)
+        expected = (weight[held] * ecp).sum() / weight[held].sum()
+        assert held.sum() > 5
+        assert np.isclose(np.asarray(images.array).mean(), expected, rtol=5e-3)
+
+    def test_does_not_depend_on_atoms_out_of_the_probes_reach(self):
+        # windows cut from the crystal hold different shares of the atoms at
+        # their edges, which a whole-window normalization would follow
+        probe = tilted_probe(semiangle_cutoff=20.0)
+        density = len(SILICON) / SILICON.get_volume()
+        yields, shares = [], []
+        for width in (12.0, 18.0, 24.0):
+            slab = window(width)
+            shares.append(len(slab) / (density * width**2 * 16.0))
+            centre = width / 2 + np.array([[0.0, 0.0], [0.7, -0.4]])
+            yields.append(np.asarray(make_ecci(slab).scan(probe, centre).array))
+        assert np.ptp(shares) > 0.1
+        assert np.ptp(yields, axis=0).max() < 0.01 * np.mean(yields)
+        # channelling down [001] makes the yield differ from one
+        assert abs(np.mean(yields) - 1.0) > 0.05
+
+    def test_scans_give_images_profiles_and_ensembles(self):
+        ecci = make_ecci(window(10.0))
+        probe = tilted_probe(semiangle_cutoff=[10.0, 20.0])
+        images = ecci.scan(probe, abtem.GridScan((2, 2), (6, 5), gpts=(3, 2)))
+        assert isinstance(images, abtem.Images)
+        assert images.shape == (2, 3, 2)
+        assert np.allclose(images.sampling, (4 / 3, 1.5))
+        assert images.metadata["technique"] == "ECCI"
+        assert images.metadata["energy"] == 30e3
+
+        profiles = ecci.scan(probe, abtem.LineScan((1, 1), (8, 1), gpts=4))
+        assert isinstance(profiles, abtem.RealSpaceLineProfiles)
+        assert profiles.shape == (2, 4)
+
+        ensemble = ecci.scan(tilted_probe(), [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
+        assert isinstance(ensemble, abtem.MeasurementsEnsemble)
+        assert ensemble.shape == (3,)
+
+        # the same positions give the same yields whatever the scan
+        grid = images.array[1]
+        positions = abtem.GridScan((2, 2), (6, 5), gpts=(3, 2)).get_positions()
+        single = ecci.scan(tilted_probe(), np.asarray(positions).reshape(-1, 2))
+        assert np.allclose(np.asarray(single.array).reshape(3, 2), grid, rtol=1e-5)
+
+    def test_lazily_and_in_batches(self):
+        ecci = make_ecci(window(10.0))
+        scan = abtem.GridScan((2, 2), (6, 6), gpts=(3, 3))
+        eager = ecci.scan(tilted_probe(), scan, lazy=False)
+        lazy = ecci.scan(tilted_probe(), scan, lazy=True, max_batch=2)
+        assert lazy.is_lazy
+        assert np.allclose(np.asarray(lazy.compute().array), np.asarray(eager.array))
+
+    def test_takes_a_probe_at_one_energy(self):
+        ecci = make_ecci(window(10.0))
+        with pytest.raises(ValueError, match="Probe"):
+            ecci.scan(abtem.PlaneWave(energy=30e3), [[1.0, 1.0]])
+        with pytest.raises(ValueError, match="single energy"):
+            ecci.scan(abtem.Probe(semiangle_cutoff=20.0), [[1.0, 1.0]])
+
+
 class TestDepth:
     @pytest.fixture
     def setup(self):
@@ -2391,6 +2592,150 @@ class TestEBSDDetectorPattern:
 # --------------------------------------------------------------------------
 # emsoft.py
 # --------------------------------------------------------------------------
+
+
+class TestECPPatterns:
+    """ECPs of a crystal: the beam directions, direct patterns and references."""
+
+    def test_the_beam_directions_are_emsofts(self):
+        # EMECP's GetVectorsCone: pixel (i, j) along (-t + i d, -t + j d, 1)
+        geometry = ECPGeometry(thetac=7.0, npix=5)
+        t = np.tan(np.radians(7.0))
+        d = 2.0 * t / 4.0
+        i, j = 1, 4
+        expected = np.array([-t + i * d, -t + j * d, 1.0])
+        expected /= np.linalg.norm(expected)
+        assert np.allclose(geometry.directions[i, j], expected)
+        assert geometry.pixel_size == pytest.approx(d)
+        corner = np.degrees(np.arctan(np.hypot(t, t)))
+        assert np.degrees(np.arccos(geometry.directions[0, 0, 2])) == pytest.approx(
+            corner
+        )
+
+        # the orientation turns the central beam onto R @ z in the crystal frame
+        euler = (20.0, 90.0, 35.0)
+        centre = geometry.rotated_directions(euler)[2, 2]
+        assert np.allclose(centre, bunge_rotation(euler) @ [0.0, 0.0, 1.0])
+
+        for kwargs, match in [({"thetac": 0.0}, "thetac"), ({"npix": 1}, "npix")]:
+            with pytest.raises(ValueError, match=match):
+                ECPGeometry(**kwargs)
+
+    def test_a_pattern_is_the_ecp_of_a_slab_along_the_beam(self):
+        # One slab cut along the central beam, with the beam directions sent
+        # into it as they are: the engine, not the reciprocal of an exit.
+        geometry = ECPGeometry(thetac=3.0, npix=3)
+        builder = ECPPattern(
+            SILICON, geometry, (0.0, 0.0, 0.0), (6.0, 6.0, 4.0), 30e3, sampling=0.15
+        )
+        pattern = builder.build()
+        assert isinstance(pattern, ECPPatternImages)
+        assert pattern.array.shape == (3, 3)
+        assert pattern.metadata["technique"] == "ECP"
+        assert pattern.sampling == pytest.approx((geometry.pixel_size,) * 2)
+
+        block, origin = builder._cut_block(builder.slab_cell)
+        axis = np.array([0.0, 0.0, 1.0])
+        slab, _ = rotated_slab(
+            block, axis, builder.slab_cell, repetitions=(1, 1, 1), origin=origin
+        )
+        potential = abtem.Potential(
+            slab,
+            gpts=builder.potential_gpts,
+            slice_thickness=1.0,
+            commensurate=False,
+            projection="finite",
+        )
+        local = geometry.directions.reshape(-1, 3) @ zone_axis_rotation(axis).T
+        expected = ECP(potential, local, 30e3).build()
+        assert np.allclose(pattern.array.ravel(), expected.array, rtol=1e-6)
+
+        with pytest.raises(TypeError, match="ECPGeometry"):
+            ECPPattern(SILICON, EBSDGeometry(), (0, 0, 0), (6.0, 6.0, 4.0), 30e3)
+
+    @pytest.mark.filterwarnings(PARTIAL)
+    def test_the_reference_is_the_ebsd_of_the_reversed_exit(self):
+        # GaN has no inversion centre, so the ECP along b equals the EBSD
+        # leaving along -b, and differs from the EBSD leaving along b.
+        ecp = tiny_reference(GAN, cls=ECPReferencePattern, hemisphere="both").build()
+        ebsd = tiny_reference(GAN, hemisphere="both").build()
+        assert ecp.metadata["technique"] == "ECP"
+        assert "backscatter_energy" not in ecp.metadata
+
+        directions = ecp.directions
+        assert len(directions) > 10
+        ecp_values = ecp.interpolate_directions(directions)
+        assert np.allclose(
+            ecp_values, ebsd.interpolate_directions(-directions), rtol=2e-3
+        )
+        assert not np.allclose(
+            ecp_values, ebsd.interpolate_directions(directions), rtol=2e-2
+        )
+
+    def test_projects_only_onto_its_own_geometry(self):
+        ecp = sampled_in("lambert", 41, metadata={"technique": "ECP"})
+        images = ecp.project(ECPGeometry(thetac=5.0, npix=4), euler=(10, 20, 30))
+        assert isinstance(images, ECPPatternImages)
+        assert images.array.shape == (4, 4)
+
+        with pytest.raises(ValueError, match="EBSDGeometry"):
+            ecp.project(EBSDGeometry(shape=(4, 4)))
+        with pytest.raises(ValueError, match="ECPGeometry"):
+            sampled_in("lambert", 41).project(ECPGeometry(npix=4))
+
+    def test_writes_and_reads_emsoft_ecp_master_patterns(self, tmp_path):
+        h5py = pytest.importorskip("h5py")
+        pytest.importorskip("spglib")
+        pattern = sampled_in(
+            "lambert",
+            41,
+            lambda d: 1.0 + 0.5 * d[:, 0] * d[:, 2],
+            metadata={"energy": 20e3, "technique": "ECP"},
+        )
+        path = str(tmp_path / "ecp.h5")
+        pattern.to_emsoft(path, SILICON, npx=20)
+
+        # as EMECPmaster writes it, which EMsoft's ECPreadMasterfile reads
+        with h5py.File(path) as f:
+            master = f["EMData/ECPmaster"]
+            assert master["mLPNH"].shape == master["mLPSH"].shape == (1, 41, 41)
+            assert master["EkeV"][()] == pytest.approx([20.0])
+            assert f["NMLparameters/ECPMasterNameList/npx"][()] == [20]
+            assert "EMData/EBSDmaster" not in f
+            assert f["EMheader/ECPmaster/ProgramName"][0] == b"EMECPmaster.f90"
+
+        read = SphericalPattern.from_emsoft(path)
+        assert read.metadata["technique"] == "ECP"
+        assert read.metadata["energy"] == pytest.approx(20e3)
+        northern = read.directions[:, 2] >= 0.0
+        assert np.allclose(
+            np.asarray(read.array)[northern],
+            pattern.interpolate_directions(read.directions[northern]),
+            atol=1e-6,
+        )
+
+    def test_reads_back_ebsd_master_patterns(self, tmp_path):
+        pytest.importorskip("h5py")
+        pytest.importorskip("spglib")
+        pattern = sampled_in(
+            "lambert",
+            41,
+            lambda d: 1.0 + 0.5 * d[:, 2] ** 2,
+            metadata={"energy": 30e3, "backscatter_energy": 28e3},
+        )
+        path = str(tmp_path / "ebsd.h5")
+        pattern.to_emsoft(path, SILICON, npx=20)
+
+        read = SphericalPattern.from_emsoft(path)
+        assert read.technique == "EBSD"
+        assert read.metadata["energy"] == pytest.approx(30e3)
+        assert read.metadata["backscatter_energy"] == pytest.approx(28e3)
+        northern = read.directions[:, 2] >= 0.0
+        assert np.allclose(
+            np.asarray(read.array)[northern],
+            pattern.interpolate_directions(read.directions[northern]),
+            atol=1e-6,
+        )
 
 
 class TestEMsoftWriter:

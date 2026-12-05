@@ -1,4 +1,4 @@
-"""The geometry of an EBSD detector, in EMsoft's conventions.
+"""The geometry of an EBSD detector and of an ECP, in EMsoft's conventions.
 
 Each pixel of the flat detector looks along the ray from the illuminated point
 through it, a gnomonic projection. The sample and camera tilts rotate these
@@ -9,6 +9,9 @@ The parameters are EMsoft's, so a geometry calibrated for EMsoft or kikuchipy
 can be used unchanged. Lengths are in micrometres and angles in degrees. The
 arithmetic follows kikuchipy's ``_get_direction_cosines_for_fixed_pc``, which
 works in the sample frame throughout.
+
+An electron channelling pattern (:class:`ECPGeometry`) has a beam direction in
+each pixel instead, laid out as by EMsoft's EMECP.
 """
 
 from __future__ import annotations
@@ -19,7 +22,7 @@ import numpy as np
 
 from abtem.core.utils import CopyMixin, EqualityMixin
 
-__all__ = ["EBSDGeometry", "bunge_rotation"]
+__all__ = ["EBSDGeometry", "ECPGeometry", "bunge_rotation"]
 
 
 def bunge_rotation(
@@ -242,10 +245,96 @@ class EBSDGeometry(CopyMixin, EqualityMixin):
         directions : np.ndarray
             Of shape ``(rows, columns, 3)``, or ``(N, rows, columns, 3)``.
         """
-        rotation = bunge_rotation(euler, degrees=degrees)
-        directions = self.directions
+        return _rotated(self.directions, euler, degrees)
 
-        if rotation.ndim == 2:
-            return directions @ rotation.T
 
-        return np.einsum("nij,rcj->nrci", rotation, directions)
+def _rotated(directions: np.ndarray, euler, degrees: bool) -> np.ndarray:
+    """Directions of shape ``(rows, columns, 3)`` in the crystal frame, with a
+    leading axis for several orientations."""
+    rotation = bunge_rotation(euler, degrees=degrees)
+
+    if rotation.ndim == 2:
+        return directions @ rotation.T
+
+    return np.einsum("nij,rcj->nrci", rotation, directions)
+
+
+class ECPGeometry(CopyMixin, EqualityMixin):
+    """The incident beam directions of an electron channelling pattern.
+
+    As in EMsoft's EMECP, the beam is rocked over a cone of half-angle `thetac`
+    about the microscope axis ``z``, and each of the ``npix`` by ``npix`` pixels
+    holds one beam direction. Pixel ``(i, j)`` has the beam travelling along
+    ``(-t + i d, -t + j d, 1)``, normalized, with ``t = tan(thetac)`` and
+    ``d = 2 t / (npix - 1)``: the pixels are even in ``tan``, as for a beam
+    scanned over a flat field. The crystal orientation rotates these directions
+    into the crystal frame, where a reference pattern is defined.
+
+    EMsoft's sample tilt and annular detector set only its background, the
+    fraction of backscattered electrons that reach the detector, which abTEM
+    does not calculate; they are not parameters here.
+
+    Parameters
+    ----------
+    thetac : float, optional
+        Half-angle of the cone of beam directions [degrees], EMsoft's
+        ``thetac`` (default 5.0).
+    npix : int, optional
+        Pixels along each side of the pattern, EMsoft's ``npix`` (default 256).
+    """
+
+    def __init__(self, thetac: float = 5.0, npix: int = 256):
+        if not 0.0 < thetac < 90.0:
+            raise ValueError(f"thetac must be between 0 and 90 degrees, got {thetac}")
+
+        if int(npix) < 2:
+            raise ValueError(f"npix must be at least 2, got {npix}")
+
+        self._thetac = float(thetac)
+        self._npix = int(npix)
+
+    @property
+    def thetac(self) -> float:
+        """Half-angle of the cone of beam directions [degrees]."""
+        return self._thetac
+
+    @property
+    def npix(self) -> int:
+        """Pixels along each side of the pattern."""
+        return self._npix
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        """Pixels of the pattern, ``(npix, npix)``."""
+        return (self._npix, self._npix)
+
+    @property
+    def pixel_size(self) -> float:
+        """Step in ``tan`` of the beam angle between pixels, ``d``."""
+        return 2.0 * np.tan(np.radians(self._thetac)) / (self._npix - 1)
+
+    @property
+    def directions(self) -> np.ndarray:
+        """The beam direction of each pixel, of shape ``(npix, npix, 3)``."""
+        steps = (np.arange(self._npix) - (self._npix - 1) / 2.0) * self.pixel_size
+        x, y = np.meshgrid(steps, steps, indexing="ij")
+        directions = np.stack([x, y, np.ones_like(x)], axis=-1)
+        return directions / np.linalg.norm(directions, axis=-1, keepdims=True)
+
+    def rotated_directions(self, euler: np.ndarray, degrees: bool = True) -> np.ndarray:
+        """The beam directions expressed in the crystal frame.
+
+        Parameters
+        ----------
+        euler : np.ndarray
+            Bunge Euler angles of shape ``(3,)`` or ``(N, 3)``, in EMsoft's TSL
+            convention; add 90° to ``phi1`` of EMsoft's ``'hkl'`` angles.
+        degrees : bool, optional
+            If True (default), `euler` is in degrees.
+
+        Returns
+        -------
+        directions : np.ndarray
+            Of shape ``(npix, npix, 3)``, or ``(N, npix, npix, 3)``.
+        """
+        return _rotated(self.directions, euler, degrees)
