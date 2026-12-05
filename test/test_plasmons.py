@@ -134,12 +134,7 @@ def test_cumulative_scattering_events_plot_the_requested_excitation_number():
     # an integer `num_excitations` was replaced by 1, and a debug print left in
     import matplotlib.pyplot as plt
 
-    class Events(PlasmonScatteringEvents):
-        # 1.0.11 leaves the transform abstract; only the plot is tested here
-        def _calculate_new_array(self, waves):
-            raise NotImplementedError
-
-    events = Events(
+    events = PlasmonScatteringEvents(
         depths=((), (1.0,), (1.0, 2.0), (1.5, 3.0)),
         radial_angles=((),) + ((1.0,),) + ((1.0, 1.0),) * 2,
         azimuthal_angles=((),) + ((0.0,),) + ((0.0, 0.0),) * 2,

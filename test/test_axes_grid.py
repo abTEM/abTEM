@@ -19,6 +19,7 @@ import abtem
 @pytest.fixture
 def two_by_two_diffraction_patterns():
     """A 2x2 exploded grid (defocus x spherical aberration), cheap to build."""
+    abtem.config.set({"diagnostics.progress_bar": False})
     probe = abtem.Probe(
         gpts=32,
         extent=10,

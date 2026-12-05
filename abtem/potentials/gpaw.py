@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import io
+import os
 import threading
+import traceback
 import warnings
 from collections import defaultdict
 from dataclasses import dataclass
 from functools import partial
 from numbers import Number
+from pathlib import Path
 from typing import Any, List, Tuple, Union
 
 import dask
@@ -19,7 +22,12 @@ from ase.data import atomic_numbers, chemical_symbols
 from dask.delayed import Delayed
 from scipy.interpolate import interp1d
 
-from abtem.atoms import is_cell_orthogonal, plane_to_axes
+from abtem.atoms import (
+    _box_strain_warning_silenced,
+    _grid_to_plane,
+    is_cell_orthogonal,
+    plane_to_axes,
+)
 from abtem.core.axes import AxisMetadata
 from abtem.core.backend import copy_to_device
 from abtem.core.electron_configurations import (
@@ -28,23 +36,26 @@ from abtem.core.electron_configurations import (
 )
 from abtem.core.ensemble import _wrap_with_array
 from abtem.core.fft import fft_crop
-from abtem.core.utils import itemset
+from abtem.core.utils import EqualityMixin, values_equal, itemset
 from abtem.inelastic.phonons import (
+    SOURCE_INDEX,
     BaseFrozenPhonons,
     DummyFrozenPhonons,
     FrozenPhonons,
-    _displace_repeated_atoms,
     _safe_read_atoms,
 )
-from abtem.parametrizations import EwaldParametrization, LobatoParametrization
+from abtem.parametrizations import LobatoParametrization
 from abtem.potentials.charge_density import _interpolate_slice
 from abtem.potentials.iam import Potential, PotentialArray, _PotentialBuilder
 from abtem.slicing import _integrate_planes
 
+# The import error is kept and chained into the error raised when GPAW is used.
+_gpaw_import_error: ImportError | None = None
 try:
     from gpaw import GPAW
-except ImportError:
+except ImportError as error:
     GPAW = None
+    _gpaw_import_error = error
 
 
 if GPAW is not None:
@@ -69,8 +80,23 @@ if GPAW is not None:
 _GPAW_LOCK = threading.RLock()
 
 
-@dataclass
-class _DummyGPAW:
+def _settings(value):
+    """The settings of a GPAW mode or xc object, else the value itself."""
+    return value.todict() if hasattr(value, "todict") else value
+
+
+@dataclass(eq=False)
+class _DummyGPAW(EqualityMixin):
+    # GPAW's grid descriptor and its mode and xc parameter objects define no
+    # __eq__, so a copy would differ from the original by identity. `gd` is the
+    # density's grid, fixed by `nt_sG`'s shape and the atoms' cell, and is not
+    # compared; the mode and xc are compared by their `todict()`, the settings
+    # that both the old-style and the new-style GPAW objects define, or by
+    # themselves when they are plain values, by the rules of `safe_equality`.
+    # Settings that are spelled differently (an old-style and a new-style
+    # `PW(250)`, `XC("PBE")` and `"PBE"`) differ.
+    _eq_exclude = ("gd", "setup_mode", "setup_xc")
+
     setup_mode: str
     setup_xc: str
     nt_sG: np.ndarray
@@ -79,6 +105,14 @@ class _DummyGPAW:
     atoms: Atoms
     Q_aL: dict
     valence_potential: np.ndarray
+
+    def __eq__(self, other):
+        return (
+            isinstance(other, _DummyGPAW)
+            and values_equal(_settings(self.setup_mode), _settings(other.setup_mode))
+            and values_equal(_settings(self.setup_xc), _settings(other.setup_xc))
+            and super().__eq__(other)
+        )
 
     def __len__(self):
         return 1
@@ -103,15 +137,26 @@ class _DummyGPAW:
         atoms = gpaw.atoms.copy()
         atoms.calc = None
 
-        valence_potential = gpaw.get_electrostatic_potential()
-
         # GPAW's new-style calculator (default since GPAW 26) renames the
-        # compensation charge coefficients from Q_aL to ccc_aL. Read it after
-        # get_electrostatic_potential(), which fills in Q_aL on a restarted
-        # old-style calculator.
+        # compensation charge coefficients from Q_aL to ccc_aL.
         Q_aL = getattr(gpaw.density, "Q_aL", None)
         if Q_aL is None:
-            Q_aL = gpaw.density.ccc_aL
+            Q_aL = getattr(gpaw.density, "ccc_aL", None)
+        if Q_aL is None:
+            # Neither attribute is populated: on old-style GPAW (Density.Q_aL
+            # starts as None) this happens for a calculator restarted from a
+            # .gpw file without rerunning the SCF loop, since Q_aL is filled
+            # in as a side effect of calculate() rather than eagerly on load.
+            # Compute it explicitly instead of assuming it is already cached.
+            if hasattr(gpaw.density, "calculate_multipole_moments"):
+                _, Q_aL = gpaw.density.calculate_multipole_moments()
+            elif hasattr(gpaw.density, "calculate_compensation_charge_coefficients"):
+                Q_aL = gpaw.density.calculate_compensation_charge_coefficients()
+            else:
+                raise AttributeError(
+                    "could not find or compute GPAW's compensation charge "
+                    "coefficients (Q_aL/ccc_aL) on this density object"
+                )
 
         kwargs = {
             "setup_mode": gpaw.parameters.mode,
@@ -120,7 +165,7 @@ class _DummyGPAW:
             "gd": gpaw.density.gd.new_descriptor(comm=SerialCommunicator()),
             "D_asp": dict(gpaw.density.D_asp),
             "atoms": atoms,
-            "valence_potential": valence_potential,
+            "valence_potential": gpaw.get_electrostatic_potential(),
             "Q_aL": dict(Q_aL),
         }
 
@@ -129,7 +174,9 @@ class _DummyGPAW:
     @classmethod
     def from_file(cls, path: str, lazy: bool = True):
         if lazy:
-            return dask.delayed(_read_gpw)(path)
+            # pure, on the resolved path: the key follows the file, so reads of
+            # one file compare equal however its path is spelled.
+            return dask.delayed(_read_gpw, pure=True)(os.fspath(Path(path).resolve()))
 
         return _read_gpw(path)
 
@@ -251,7 +298,7 @@ def _same_elements_and_cell(atoms, other):
     )
 
 
-def integrate_slice(array, gpts, a, b, thickness):
+def integrate_slice(array, gpts, a, b, thickness, repetitions=(1, 1, 1)):
     """
     Integrate the planes of `array` along its last axis between the heights `a`
     and `b`, and Fourier interpolate the result to `gpts`.
@@ -265,16 +312,24 @@ def integrate_slice(array, gpts, a, b, thickness):
     slices on either side (the trapezoidal rule), so the integral of a slice is
     centred on the slice. Taking the planes from floor(a / dz) to floor(b / dz)
     whole (a left Riemann sum) put it dz / 2 below the slice.
+
+    `array` is one period of a grid repeated `repetitions` times along its three
+    axes, and `thickness` is the length of the repeated grid along the last axis.
+    The planes are taken from the one period and the integral is repeated in the
+    plane, which gives the same values as integrating the repeated grid, up to
+    the order of the float sum.
     """
-    nz = array.shape[2]
+    nz = array.shape[2] * repetitions[2]
     dz = thickness / nz
-    # The limits in plane spacings; the grid ends at plane nz.
+    # The limits in plane spacings; the repeated grid ends at plane nz.
     start, stop = a / dz, min(b / dz, nz)
 
     if stop <= start:
         return np.zeros(gpts, dtype=array.dtype)
 
-    slice_array = _integrate_planes(array, start, stop) * dz
+    summed = _integrate_planes(array, start, stop)
+
+    slice_array = np.tile(summed * dz, repetitions[:2])
     old_shape = slice_array.shape
     slice_array = np.fft.fftn(slice_array)
     slice_array = fft_crop(slice_array, gpts)
@@ -295,6 +350,27 @@ class _DummyParametrization:
         return {}
 
 
+def _drops_directions(frozen_phonons: BaseFrozenPhonons) -> bool:
+    """Whether the frozen phonons displace the atoms along fewer than three axes."""
+    return (
+        isinstance(frozen_phonons, FrozenPhonons)
+        and len(set(frozen_phonons.directions.lower())) < 3
+    )
+
+
+def _slice_axes_frame(atoms: Atoms, plane, gpts) -> np.ndarray:
+    """The linear map from the Cartesian axes of `atoms` to those of the potentials
+    `_generate_slices` builds from them, acting on row vectors."""
+    # The default box was reported when the GPAWPotential was constructed.
+    with _box_strain_warning_silenced():
+        potential = Potential(
+            atoms=atoms[:1], gpts=gpts, projection="finite", plane=plane
+        )
+    if potential.plane != "xy" and not is_cell_orthogonal(atoms.cell):
+        raise NotImplementedError
+    return potential._transform_atoms()[2]
+
+
 def _generate_slices(
     interpolators,
     valence_potential,
@@ -305,23 +381,27 @@ def _generate_slices(
     first_slice=0,
     last_slice=None,
     device=None,
+    repetitions=(1, 1, 1),
 ):
     # `atoms` is the calculator's atoms or whole copies of them one after another
     # (`atoms * repetitions`), so atom i of every copy, atoms[i::n], takes the core
-    # correction of atom i of the calculator.
+    # correction of atom i of the calculator. `valence_potential` is that of one
+    # calculator cell.
     n = len(interpolators)
     potentials = []
     for i, interpolator in enumerate(interpolators):
         parametrization = _DummyParametrization(interpolator)
-        potential = Potential(
-            gpts=gpts,
-            atoms=atoms[i::n],
-            parametrization=parametrization,
-            slice_thickness=slice_thickness,
-            projection="finite",
-            plane=plane,
-            device=device,
-        )
+        # The default box was reported when the GPAWPotential was constructed.
+        with _box_strain_warning_silenced():
+            potential = Potential(
+                gpts=gpts,
+                atoms=atoms[i::n],
+                parametrization=parametrization,
+                slice_thickness=slice_thickness,
+                projection="finite",
+                plane=plane,
+                device=device,
+            )
         potentials.append(potential)
 
     if last_slice is None:
@@ -336,8 +416,11 @@ def _generate_slices(
         if not is_cell_orthogonal(atoms.cell):
             raise NotImplementedError
 
+        # The valence potential is rotated with the atoms, including the reversal
+        # of the axis that `_plane_rotation` reverses for the planes that need it.
         axes = plane_to_axes(potential.plane)
-        valence_potential = np.moveaxis(valence_potential, axes[:2], (0, 1))
+        valence_potential = _grid_to_plane(valence_potential, potential.plane)
+        repetitions = tuple(repetitions[axis] for axis in axes)
         transform_valence_potential = False
     # else:
     #    atoms = ewald_potential.frozen_phonons.atoms
@@ -348,6 +431,11 @@ def _generate_slices(
         transform_valence_potential = False
     elif transform_valence_potential is None:
         transform_valence_potential = True
+
+    if transform_valence_potential and repetitions != (1, 1, 1):
+        # `_interpolate_slice` maps the grid points of the slice into the cell of
+        # `atoms`, so it takes the valence potential of the repeated cell.
+        valence_potential = np.tile(valence_potential, repetitions)
 
     for i, slice_idx in enumerate(range(first_slice, last_slice)):
         slic = next(potential_generators[0])
@@ -365,7 +453,12 @@ def _generate_slices(
             )
         else:
             valence_slice = integrate_slice(
-                valence_potential, potential.gpts, a, b, potential.thickness
+                valence_potential,
+                potential.gpts,
+                a,
+                b,
+                potential.thickness,
+                repetitions,
             )
         slic.array[:] -= copy_to_device(valence_slice, slic.array)
 
@@ -402,27 +495,35 @@ class GPAWPotential(_PotentialBuilder):
         The `exit_planes` argument can be used to calculate thickness series.
         Providing `exit_planes` as a tuple of int indicates that the tuple contains the
         slice indices after which an exit plane is desired, and hence during a
-        multislice simulation a measurement is created. If `exit_planes` is an integer a
-        measurement will be collected every `exit_planes` number of slices.
+        multislice simulation a measurement is created. If `exit_planes` is an integer
+        `n`, a measurement is collected every `n` slices and after the last slice. The
+        first measurement is then taken at the entrance surface (zero thickness),
+        before any scattering, so the thickness series has ``1 + ceil(num_slices / n)``
+        planes; index it with ``[-1]`` for the exit surface. If `n` exceeds the number
+        of slices, only the exit surface is returned and no thickness axis is added.
     plane : str or two tuples of three float, optional
         The plane relative to the provided atoms mapped to `xy` plane of the potential,
         i.e. provided plane is perpendicular to the propagation direction. If string,
         it must be a concatenation of two of 'x', 'y' and 'z';
         the default value 'xy' indicates that potential slices are cuts along the
-        `xy`-plane of the atoms. The plane may also be specified with two arbitrary
-        3D vectors, which are mapped to the `x` and `y` directions of the potential.
-        The length of the vectors has no influence. If the vectors are not
-        perpendicular, the second vector is rotated in the plane to become perpendicular
-        to the first. Providing a value of ((1., 0., 0.), (0., 1., 0.)) is equivalent to
-        providing 'xy'.
+        `xy`-plane of the atoms. The atoms are rotated to the plane, never mirrored,
+        so for 'xz', 'yx' and 'zy' the second axis is reversed (see
+        `abtem.atoms.rotate_atoms_to_plane`). The plane may also
+        be specified with two arbitrary 3D vectors, which are mapped to the `x` and
+        `y` directions of the potential. The length of the vectors has no influence.
+        If the vectors are not perpendicular, the second vector is rotated in the
+        plane to become perpendicular to the first. Providing a value of
+        ((1., 0., 0.), (0., 1., 0.)) is equivalent to providing 'xy'.
     origin : three float, optional
         The origin relative to the provided Atoms mapped to the origin of the Potential.
-        This is equivalent to translating the atoms. The default is (0., 0., 0.)
+        Only the default (0., 0., 0.) is supported; any other origin raises a
+        `NotImplementedError`, because the potential is interpolated from the
+        calculator's grid of the atoms' own cell.
     box : three float, optional
-        The extent of the potential in `x`, `y` and `z`. If not given this is determined
-        from the atoms' cell. If the box size does not match an integer number of the
-        atoms' supercell, an affine transformation may be necessary to preserve
-        periodicity, determined by the `periodic` keyword
+        The extent of the potential in `x`, `y` and `z`. Only the default is
+        supported, the atoms' cell repeated by `repetitions` (rotated to `plane`, and
+        for a non-orthogonal cell its best orthogonal cell); any other box raises a
+        `NotImplementedError`.
     periodic : bool
         If a transformation of the atomic structure is required, `periodic` determines
         how the atomic structure is transformed. If True (default), the periodicity of
@@ -431,9 +532,17 @@ class GPAWPotential(_PotentialBuilder):
         cut out of a larger repeated potential, which may not preserve periodicity.
     frozen_phonons : abtem.AbstractFrozenPhonons, optional
         Approximates frozen phonons for a single GPAW calculator by displacing only the
-        nuclear core potentials. Supercedes the atoms from the calculator. A
-        trajectory (:class:`~abtem.inelastic.phonons.AtomsEnsemble`) is not accepted:
-        pass one calculator per frame instead.
+        nuclear core potentials. Supercedes the atoms from the calculator. The atoms are
+        displaced along their own axes before the slices transform them to `plane`
+        (with the default box and origin; `box` and `origin` do not move the atoms),
+        so every displacement gets the linear map of that transform: anisotropic ones
+        as in :class:`~abtem.potentials.iam.Potential`, and isotropic
+        ones too, which therefore get the small strain of a non-orthogonal cell's
+        orthogonalization, while :class:`~abtem.potentials.iam.Potential` applies
+        isotropic displacements without it. `directions` refers to the axes of the
+        potential, as in :class:`~abtem.potentials.iam.Potential`. A trajectory
+        (:class:`~abtem.inelastic.phonons.AtomsEnsemble`) is not accepted: pass one
+        calculator per frame instead.
     repetitions : tuple of int
         Repeats the atoms by integer amounts in the `x`, `y` and `z` directions before
         applying frozen phonon displacements to calculate the potential contribution of
@@ -445,6 +554,8 @@ class GPAWPotential(_PotentialBuilder):
         The device used for calculating the potential, 'cpu' or 'gpu'. The default is
         determined by the user configuration file.
     """
+
+    _supports_box_and_origin = False
 
     def __init__(
         self,
@@ -465,7 +576,7 @@ class GPAWPotential(_PotentialBuilder):
         if GPAW is None:
             raise RuntimeError(
                 "This functionality of abTEM requires GPAW, see https://wiki.fysik.dtu.dk/gpaw/."
-            )
+            ) from _gpaw_import_error
 
         if isinstance(calculators, (tuple, list)):
             atoms = _safe_read_atoms(calculators[0])
@@ -507,7 +618,12 @@ class GPAWPotential(_PotentialBuilder):
         self._gridrefinement = gridrefinement
         self._repetitions = tuple(repetitions)
 
-        cell = frozen_phonons.atoms.cell * repetitions
+        # ``Cell * repetitions`` broadcasts over columns, which only scales lattice
+        # vectors correctly for an orthogonal cell. For a skewed cell with
+        # anisotropic repetitions, each row (lattice vector) must be scaled by its
+        # own repetition factor instead.
+        cell = np.array(frozen_phonons.atoms.cell, dtype=float)
+        cell = cell * np.array(repetitions, dtype=float)[:, None]
         frozen_phonons.atoms.calc = None
 
         super().__init__(
@@ -545,72 +661,6 @@ class GPAWPotential(_PotentialBuilder):
     def calculators(self):
         return self._calculators
 
-    def _get_all_electron_density(self):
-        calculator = (
-            self.calculators[0]
-            if isinstance(self.calculators, list)
-            else self.calculators
-        )
-
-        try:
-            calculator = calculator.compute()
-        except AttributeError:
-            pass
-
-        # assert len(self.calculators) == 1
-
-        calculator = _DummyGPAW.from_generic(calculator)
-
-        atoms = self.frozen_phonons.atoms
-
-        if self.repetitions != (1, 1, 1):
-            cell_cv = calculator.gd.cell_cv * self.repetitions
-            N_c = tuple(
-                n_c * rep for n_c, rep in zip(calculator.gd.N_c, self.repetitions)
-            )
-            gd = calculator.gd.new_descriptor(N_c=N_c, cell_cv=cell_cv)
-            atoms = atoms * self.repetitions
-            nt_sG = np.tile(calculator.nt_sG, self.repetitions)
-        else:
-            gd = calculator.gd
-            nt_sG = calculator.nt_sG
-
-        random_atoms = _displace_repeated_atoms(self.frozen_phonons, self.repetitions)
-
-        calc = GPAW(txt=None, mode=calculator.setup_mode, xc=calculator.setup_xc)
-        calc.initialize(random_atoms)
-
-        return self._get_all_electron_density(
-            nt_sG=nt_sG,
-            gd=gd,
-            D_asp=calculator.D_asp,
-            setups=calc.setups,
-            gridrefinement=self.gridrefinement,
-            atoms=random_atoms,
-        )
-
-    def _get_ewald_potential(self):
-        ewald_parametrization = EwaldParametrization(width=3)
-
-        atoms = _displace_repeated_atoms(self.frozen_phonons, self.repetitions)
-
-        ewald_potential = Potential(
-            atoms=atoms,
-            gpts=self.gpts,
-            sampling=self.sampling,
-            parametrization=ewald_parametrization,
-            slice_thickness=self.slice_thickness,
-            projection="finite",
-            # integral_method="quadrature",
-            plane=self.plane,
-            box=self.box,
-            origin=self.origin,
-            exit_planes=self.exit_planes,
-            device=self.device,
-        )
-
-        return ewald_potential
-
     def generate_slices(self, first_slice: int = 0, last_slice: int = None):
         """
         Generate the slices for the potential.
@@ -623,11 +673,10 @@ class GPAWPotential(_PotentialBuilder):
             Index of the last slice of the generated potential.
         Returns
         -------
-        slices : generator of np.ndarray
+        slices : generator of numpy.ndarray
             Generator for the array of slices.
         """
-        if last_slice is None:
-            last_slice = len(self)
+        first_slice, last_slice = self._slice_range(first_slice, last_slice)
 
         calculator = (
             self.calculators[0]
@@ -635,21 +684,20 @@ class GPAWPotential(_PotentialBuilder):
             else self.calculators
         )
 
-        try:
+        if isinstance(calculator, Delayed):
             calculator = calculator.compute()
-        except AttributeError:
-            pass
 
         # assert len(self.calculators) == 1
 
         calculator = _DummyGPAW.from_generic(calculator)
 
-        atoms = self.frozen_phonons.atoms
+        atoms = self.frozen_phonons.atoms.copy()
+        # Per-atom displacement standard deviations follow their atoms into
+        # the repeated cell.
+        atoms.set_array(SOURCE_INDEX, np.arange(len(atoms)))
         valence_potential = calculator.valence_potential
 
         if self.repetitions != (1, 1, 1):
-            # The valence potential is periodic with the calculator's cell.
-            valence_potential = np.tile(valence_potential, self.repetitions)
             # cell_cv = calculator.gd.cell_cv * self.repetitions
             # N_c = tuple(
             #    n_c * rep for n_c, rep in zip(calculator.gd.N_c, self.repetitions)
@@ -661,7 +709,16 @@ class GPAWPotential(_PotentialBuilder):
         # gd = calculator.gd
         # nt_sG = calculator.nt_sG
 
-        random_atoms = _displace_repeated_atoms(self.frozen_phonons, self.repetitions)
+        # The atoms are displaced along their own axes, before _generate_slices
+        # transforms them, while `directions` refers to the axes of the
+        # transformed atoms. Only frozen phonons that drop directions need that
+        # frame.
+        directions_frame = None
+        if _drops_directions(self.frozen_phonons):
+            directions_frame = _slice_axes_frame(atoms, self.plane, self.gpts)
+        random_atoms = self.frozen_phonons._randomize_transformed(
+            atoms, directions_frame=directions_frame
+        )
 
         interpolators = get_core_correction_interpolators(
             calculator.setups, calculator.D_asp, calculator.Q_aL, 0.001
@@ -685,6 +742,7 @@ class GPAWPotential(_PotentialBuilder):
             first_slice=first_slice,
             last_slice=last_slice,
             device=self.device,
+            repetitions=self.repetitions,
         ):
             yield slic
         # for slic in _generate_slices(
@@ -704,7 +762,9 @@ class GPAWPotential(_PotentialBuilder):
     def ensemble_shape(self):
         return self._frozen_phonons.ensemble_shape
 
+    # The box was reported when the user left it to abTEM.
     @staticmethod
+    @_box_strain_warning_silenced()
     def _gpaw_potential(*args, frozen_phonons_partial, **kwargs):
         args = args[0]
         if hasattr(args, "item"):
@@ -761,9 +821,14 @@ class GPAWPotential(_PotentialBuilder):
             # Delayed objects from to_delayed() compose correctly instead.
             fp_chunks = partitioned.to_delayed().ravel() if lazy else partitioned
 
+            # One graph node shared by every chunk's task. Passed as a literal
+            # argument instead, the calculator (with its density and potential
+            # grids) would be pickled into each task sent to a worker.
+            shared_calculators = dask.delayed(calculators) if lazy else calculators
+
             for i, fp in enumerate(fp_chunks):
                 if lazy:
-                    block = dask.delayed(frozen_phonons)(calculators, fp)
+                    block = dask.delayed(frozen_phonons)(shared_calculators, fp)
 
                     itemset(array, i, da.from_delayed(block, shape=(1,), dtype=object))
                 else:
@@ -801,23 +866,32 @@ class GPAWPotential(_PotentialBuilder):
 
         return (array,)
 
-        # return (array,)
-        # # if lazy:
-
-        # #     print(array)
-
-        # #     return (da.concatenate(list(array)),)
-        # # else:
-        # #     return (array,)
-
 
 class GPAWParametrization:
     """
     Calculate an Independent Atomic Model (IAM) potential based on a GPAW DFT
     calculation.
+
+    Parameters
+    ----------
+    nodes : int, optional
+        Number of nodes used by the Hankel transform (`hankel.SymmetricFourierTransform`)
+        that converts the all-electron radial charge density into an X-ray
+        scattering factor. `None` (default) lets `hankel` choose automatically.
+    integration_step : float, optional
+        Step size used by the Hankel transform. The default is 1e-4. Coarser
+        steps are inaccurate at small k, where the transform must resolve the
+        whole radial extent of the density: against direct quadrature of the
+        same density on GPAW's radial grid, a step of 0.001 puts f_x for Au
+        2.9 electrons low at k = 0.06 1/A and 0.63 high at k = 0.12 1/A (Si:
+        0.009 low at 0.06). The electron scattering factor divides Z - f_x by
+        k^2, so that became a 45 % (Au) and 26 % (Re) error in the fitted
+        f_e at k = 0.12 1/A -- the "several-percent mismatch" of heavy
+        elements previously attributed to relativistic effects. At 1e-4 the
+        error is < 5e-4 electrons for k >= 0.06 1/A, for ~0.1 s per call.
     """
 
-    def __init__(self, nodes=None, integration_step=0.002):
+    def __init__(self, nodes=None, integration_step=1e-4):
         self._nodes = nodes
         self._integration_step = integration_step
         self._potential_functions = {}
@@ -859,16 +933,21 @@ class GPAWParametrization:
 
         try:
             return self._run_all_electron_atom(symbol, added_electrons, spinpol=True)
-        except AssertionError:
+        except AssertionError as error:
             # GPAW's radial solver fails to find a bound state for some open-shell
             # atoms (e.g. Pm, Sm, Eu, Pu) in the spin-polarized calculation,
             # independent of the SCF mixing. The spin-polarized and unpolarized
             # total densities differ by only ~0.1 electrons, which is negligible
             # for the independent-atom potential.
+            failed = traceback.extract_tb(error.__traceback__)[-1]
+            where = f"{failed.filename}:{failed.lineno}"
+            detail = ": ".join(
+                filter(None, (f"`{failed.line}`" if failed.line else "", str(error)))
+            )
             warnings.warn(
                 f"The spin-polarized all-electron calculation for {symbol} failed "
-                "to converge in GPAW; falling back to a non-spin-polarized "
-                "calculation."
+                f"with an AssertionError ({detail + ' at ' if detail else ''}{where}); "
+                "falling back to a non-spin-polarized calculation."
             )
             return self._run_all_electron_atom(symbol, added_electrons, spinpol=False)
 
@@ -916,19 +995,29 @@ class GPAWParametrization:
         n = ae.n_sg.sum(0) / units.Bohr**3
         return interp1d(r, n, fill_value="extrapolate", bounds_error=False)
 
+    def _hankel_transform(self, n, k):
+        """f_x(k) = 3D Fourier transform of the radial density n, for k > 0."""
+        try:
+            from hankel import SymmetricFourierTransform
+        except ImportError as e:
+            raise ImportError(
+                "Calculating a GPAW-derived scattering factor requires hankel. "
+                "Install it with `pip install abtem[gpaw]` or `pip install hankel`."
+            ) from e
+
+        ht = SymmetricFourierTransform(ndim=3, h=self._integration_step, N=self._nodes)
+        return ht.transform(n, k * 2 * np.pi)[0]
+
     def x_ray_scattering_factor(self, symbol: str, charge: float = 0.0):
         if isinstance(symbol, (int, np.int32, np.int64)):
             symbol = chemical_symbols[symbol]
 
-        from hankel import SymmetricFourierTransform
-
-        ht = SymmetricFourierTransform(ndim=3, h=self._integration_step, N=self._nodes)
         k = np.linspace(0.001, 12, 2000)
 
         n = self.charge(symbol, charge)
 
         # we do not calculate the Fourier Transform at k=0 for numerical reason
-        fx = ht.transform(n, k[1:] * 2 * np.pi)[0]
+        fx = self._hankel_transform(n, k[1:])
 
         # instead it is replaced by the exact value fx(0)=Z
         fx = np.concatenate([[atomic_numbers[symbol]], fx])
@@ -939,7 +1028,13 @@ class GPAWParametrization:
         return fx
 
     def _to_lobato(self, symbol, charge):
-        fx = self.x_ray_scattering_factor(symbol, charge)
+        if isinstance(symbol, (int, np.int32, np.int64)):
+            symbol = chemical_symbols[symbol]
+
+        key = (symbol, charge)
+        if key in self._potential_functions:
+            return self._potential_functions[key]
+
         n = self.charge(symbol, charge)
 
         r = np.linspace(0, 20, 10000)
@@ -948,51 +1043,35 @@ class GPAWParametrization:
         fe0 = np.trapezoid(4 * np.pi * r**4 * n(r), dx=np.diff(r)) / units.Bohr / 3
 
         k = np.linspace(0.0, 12, 100)
+        # The transform directly at the fit points, from the same density: the
+        # 2000-point table of x_ray_scattering_factor costs 20x the time and
+        # memory, and a second all-electron calculation.
+        fx = self._hankel_transform(n, k[k > 0])
         fe = np.zeros(len(k))
-        fe[k != 0] = (Z - fx(k[k > 0])) / k[k > 0] ** 2 / (2 * np.pi**2 * units.Bohr)
+        fe[k != 0] = (Z - fx) / k[k > 0] ** 2 / (2 * np.pi**2 * units.Bohr)
         fe[k == 0] = fe0
 
-        if isinstance(symbol, str):
-            symbol = atomic_numbers[symbol]
-
+        # The Lobato functional form has near-degenerate parameter
+        # directions -- large, nearly-cancelling terms that barely affect
+        # the fitted curve in k-space but can shift the real-space
+        # reconstruction substantially near r = 0. An unregularized refit of
+        # DFT-derived (as opposed to exact tabulated) data can wander along
+        # those directions; a small regularization keeping the fit close to
+        # the tabulated Lobato parameters (used as the initial guess)
+        # measurably improves agreement without materially degrading the
+        # fit to `fe` itself.
         parametrization_aeatom = LobatoParametrization({})
-        parametrization_aeatom.fit(symbol, k, fe)
+        parametrization_aeatom.fit(atomic_numbers[symbol], k, fe, regularization=0.05)
+
+        self._potential_functions[key] = parametrization_aeatom
         return parametrization_aeatom
 
     def potential(self, symbol: str, charge: float = 0.0):
-        return self._to_lobato(symbol, charge).potential(symbol, charge)
+        # The DFT calculation for `charge` already produced the ionized
+        # density the fit below is based on, so the returned
+        # LobatoParametrization's own (separate, cation-unsupported) charge
+        # correction must not be triggered by passing charge through again.
+        return self._to_lobato(symbol, charge).potential(symbol)
 
     def scattering_factor(self, symbol, charge: float = 0.0):
-        return self._to_lobato(symbol, charge).scattering_factor(symbol, charge)
-
-    # def potential(self, symbol: str, charge: float = 0.0):
-    #     return interp1d(k, fe, fill_value=(fe0, 0.), bounds_error=False)
-    # def potential(self, symbol: str, charge: float = 0.0):
-    #     """
-    #     Calculate the radial electrostatic potential for an atom.
-    #
-    #     Parameters
-    #     ----------
-    #     symbol : str
-    #         Chemical symbol of the atomic element.
-    #     charge : float, optional
-    #         Charge the atom by the given fractional number of electrons.
-    #
-    #     Returns
-    #     -------
-    #     potential : callable
-    #         Function of the radial electrostatic potential with parameter 'r'
-    # corresponding to the radial distance from the core.
-    #     """
-    #
-    #     ae = self._get_all_electron_atom(symbol, charge)
-    #     r = ae.rgd.r_g * units.Bohr
-    #
-    #     ve = -ae.rgd.poisson(ae.n_sg.sum(0))
-    #     ve = interp1d(r, ve, fill_value="extrapolate", bounds_error=False)
-    #
-    #     vr = (
-    #         lambda r: atomic_numbers[symbol] / r / (4 * np.pi * eps0)
-    #         + ve(r) / r * units.Hartree * units.Bohr
-    #     )
-    #     return vr
+        return self._to_lobato(symbol, charge).scattering_factor(symbol)

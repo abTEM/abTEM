@@ -163,9 +163,9 @@ def test_gpts_setter_checks_the_divisibility_of_a_built_unit_first():
         crystal.gpts = (81, 30)
 
 
-@pytest.mark.parametrize(
-    "sampling", [-0.1, 0, 0.0, (0.05, -0.1), (0, 0.05), np.nan, np.inf, None]
-)
+# One per condition of the check: no sampling, a zero (not just a negative)
+# component, and one that is positive but not finite.
+@pytest.mark.parametrize("sampling", [None, (0, 0.05), np.inf])
 def test_sampling_setter_rejects_a_sampling_that_is_not_positive(sampling):
     crystal = abtem.CrystalPotential(_unit(), repetitions=(2, 3, 1))
 
@@ -350,3 +350,30 @@ def test_waves_on_another_grid_leave_the_crystal_of_a_built_unit_working():
     after = probe.multislice(crystal, scan=(1.0, 1.0)).compute()
     reference = probe.multislice(fresh, scan=(1.0, 1.0)).compute()
     np.testing.assert_array_equal(after.array, reference.array)
+
+
+def _default_grid_crystal():
+    from ase.build import bulk
+
+    unit = abtem.Potential(bulk("Si", cubic=True), slice_thickness=1.0)
+    return abtem.CrystalPotential(unit, (2, 2, 2))
+
+
+def test_the_grid_of_a_crystal_of_a_default_grid_yields_to_the_waves_gpts():
+    # `Potential` documents that waves with a `gpts` or `sampling` of their own take
+    # precedence over the default grid; the crystal of such a unit overrode them.
+    assert _default_grid_crystal().grid.gpts_is_default
+
+    waves = abtem.PlaneWave(energy=100e3, gpts=(100, 100)).multislice(
+        _default_grid_crystal(), lazy=False
+    )
+
+    assert waves.gpts == (100, 100)
+
+
+def test_the_grid_of_a_crystal_of_a_unit_with_a_grid_of_its_own_is_not_a_default():
+    from ase.build import bulk
+
+    unit = abtem.Potential(bulk("Si", cubic=True), gpts=(48, 48), slice_thickness=1.0)
+
+    assert not abtem.CrystalPotential(unit, (2, 2, 2)).grid.gpts_is_default

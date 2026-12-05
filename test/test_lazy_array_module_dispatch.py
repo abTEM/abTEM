@@ -9,22 +9,25 @@ the module under test, so they catch this without a GPU. The GPU tests run the s
 paths on real CuPy chunks.
 """
 
+import gc
+import pickle
 import types
 
 import ase.build
 import dask.array as da
 import numpy as np
 import pytest
+from utils import requires_gpu
 
 import abtem
 import abtem.array
 import abtem.measurements
+import abtem.potentials.iam
+import abtem.waves
 from abtem.core import backend
 from abtem.core.axes import OrdinalAxis
 from abtem.inelastic.core_loss import TransitionPotentialArray
 from abtem.measurements import DiffractionPatterns, Images, periodic_crop
-
-requires_gpu = pytest.mark.skipif(backend.cp is None, reason="no gpu")
 
 ELEMENT_WISE = ("abs", "real", "imag", "phase", "intensity")
 LABELS = {
@@ -72,9 +75,9 @@ def rejects_dask(monkeypatch):
     """Return a function that makes `module`'s array module reject dask arrays."""
     stand_in = _RejectsDask("rejects_dask")
 
-    def patch(module):
+    def patch(module, device_strings=False):
         def get_array_module(x=None):
-            if isinstance(x, da.Array):
+            if isinstance(x, da.Array) or (device_strings and isinstance(x, str)):
                 return stand_in
             return backend.get_array_module(x)
 
@@ -110,9 +113,7 @@ def _potential():
 
 def _scan(detector, device="cpu"):
     probe = abtem.Probe(energy=60e3, semiangle_cutoff=20, device=device)
-    return probe.scan(
-        _potential(), scan=abtem.GridScan(sampling=1.0), detectors=detector
-    )
+    return probe.scan(_potential(), scan=abtem.GridScan(sampling=1.0), detectors=detector)
 
 
 def _crystal_potential(device="cpu", lazy_unit=True):
@@ -136,6 +137,47 @@ def test_element_wise_funcs_apply_per_block(rejects_dask, method):
 
     assert result.is_lazy
     assert result.array.dtype == expected.dtype
+    np.testing.assert_array_equal(result.compute().array, expected)
+
+
+class _UnpicklableFunction:
+    """A callable that refuses to be pickled, like a CuPy ufunc (``cp.abs``)."""
+
+    def __init__(self, function):
+        self._function = function
+
+    def __call__(self, *args, **kwargs):
+        return self._function(*args, **kwargs)
+
+    def __reduce__(self):
+        raise TypeError("cannot pickle this function")
+
+
+class _UnpicklableFunctions(types.ModuleType):
+    """NumPy's functions, as callables dask can neither tokenize nor pickle."""
+
+    def __getattr__(self, name):
+        attr = getattr(np, name)
+        if not callable(attr) or isinstance(attr, type):
+            return attr
+        return _UnpicklableFunction(attr)
+
+
+@pytest.mark.parametrize("method", ELEMENT_WISE)
+def test_element_wise_graphs_do_not_hold_array_module_functions(monkeypatch, method):
+    # Regression test: map_blocks(cp.abs) made dask tokenize the CuPy ufunc by
+    # pickling it, which segfaulted on a CUDA machine; a distributed scheduler
+    # would also have to pickle it to ship the graph. The function must be
+    # resolved per block instead, from a graph that holds only picklable parts.
+    dp = _complex_diffraction_patterns()
+    expected = getattr(_complex_diffraction_patterns(lazy=False), method)().array
+    stand_in = _UnpicklableFunctions("unpicklable_functions")
+    monkeypatch.setattr(abtem.measurements, "get_array_module", lambda x=None: stand_in)
+
+    result = getattr(dp, method)()
+
+    pickle.dumps(dict(result.array.__dask_graph__()))
+    assert getattr(dp, method)().array.name == result.array.name
     np.testing.assert_array_equal(result.compute().array, expected)
 
 
@@ -176,9 +218,7 @@ def test_to_image_ensemble_applies_to_lazy_arrays(rejects_dask):
 def test_complex_differentials_stay_lazy(rejects_dask):
     polar = _scan(abtem.SegmentedDetector(10, 50, 2, 4))
     directions = (((0, 2), (1, 3)), ((4, 6), (5, 7)))
-    expected = (
-        polar.copy().compute().differentials(*directions, return_complex=True).array
-    )
+    expected = polar.copy().compute().differentials(*directions, return_complex=True).array
     rejects_dask(abtem.measurements)
 
     differentials = polar.differentials(*directions, return_complex=True)
@@ -186,6 +226,17 @@ def test_complex_differentials_stay_lazy(rejects_dask):
     assert differentials.is_lazy
     assert differentials.array.dtype == expected.dtype
     np.testing.assert_array_equal(differentials.compute().array, expected)
+
+
+def test_crystal_potential_tiles_a_lazily_built_unit(rejects_dask):
+    waves = abtem.PlaneWave(energy=60e3)
+    expected = waves.multislice(_crystal_potential(lazy_unit=False)).compute().array
+    rejects_dask(abtem.potentials.iam, device_strings=True)
+
+    exit_waves = waves.multislice(_crystal_potential(lazy_unit=True)).compute()
+
+    np.testing.assert_array_equal(exit_waves.array, expected)
+
 
 
 def test_crystal_potential_generates_eager_slices_from_a_lazily_built_unit():
@@ -204,28 +255,80 @@ def test_crystal_potential_generates_eager_slices_from_a_lazily_built_unit():
     )
 
 
-def _synthetic_transition_potential(xp=np):
-    rng = np.random.default_rng(0)
-    array = rng.standard_normal((3, 32, 32)) + 1j * rng.standard_normal((3, 32, 32))
-    return TransitionPotentialArray(
-        Z=5,
-        energy=100e3,
-        extent=(8.0, 8.0),
-        array=xp.asarray(array.astype(np.complex64)),
-        ensemble_axes_metadata=[OrdinalAxis(values=(0, 1, 2))],
+def _crystal_potential_ensemble(executions=None, device="cpu", lazy_unit=True):
+    """A CrystalPotential of three frozen-phonon members, whose unit has two
+    configurations. With `executions`, every run of a unit block is recorded."""
+    fp = abtem.FrozenPhonons(
+        ase.build.bulk("Si", cubic=True), num_configs=2, sigmas=0.1, seed=1
     )
+    unit = abtem.Potential(fp, sampling=0.2, slice_thickness=1, device=device)
+    unit = unit.build(lazy=lazy_unit)
+    if executions is not None:
+
+        def record(block):
+            if block.size:
+                executions.append(block.shape)
+            return block
+
+        unit = unit.__class__(
+            unit.array.map_blocks(record, meta=unit.array._meta),
+            **unit._copy_kwargs(exclude=("array",)),
+        )
+    return abtem.CrystalPotential(unit, repetitions=(2, 2, 2), seeds=(0, 1, 2))
 
 
-ENSURE_LAZY = {
-    "PotentialArray": lambda: _potential().build(lazy=False),
+@pytest.mark.parametrize("build", ["build(lazy=True)", "build(lazy=False)", "scan"])
+def test_crystal_potential_computes_a_lazy_unit_once_for_all_members(build):
+    """Every ensemble member needs the whole unit. Computed per member, it would run
+    as a nested compute inside each member's task."""
+
+    def run(potential):
+        if build == "scan":
+            probe = abtem.Probe(energy=60e3, semiangle_cutoff=20)
+            scan = abtem.GridScan(start=(0, 0), end=(2.7, 2.7), sampling=0.9)
+            detector = abtem.AnnularDetector(inner=40, outer=100)
+            measurement = probe.scan(potential, scan, detector, max_batch=3)
+            return measurement.compute(progress_bar=False).array
+        lazy = build == "build(lazy=True)"
+        return potential.build(lazy=lazy).compute(progress_bar=False).array
+
+    expected = run(_crystal_potential_ensemble(lazy_unit=False))
+    executions = []
+    potential = _crystal_potential_ensemble(executions)
+
+    result = run(potential)
+
+    assert len(executions) == potential.potential_unit.array.npartitions == 2
+    assert potential.potential_unit.is_lazy
+    np.testing.assert_array_equal(result, expected)
+
+
+ENSURE_COMPUTED = {
+    "PotentialArray": lambda lazy: _potential().build(lazy=lazy),
     # its first constructor argument is Z, not the array
-    "TransitionPotentialArray": _synthetic_transition_potential,
+    "TransitionPotentialArray": lambda lazy: _synthetic_transition_potential(
+        da if lazy else np
+    ),
 }
 
 
-@pytest.mark.parametrize("make", list(ENSURE_LAZY))
+@pytest.mark.parametrize("lazy", [True, False], ids=["lazy", "eager"])
+@pytest.mark.parametrize("make", list(ENSURE_COMPUTED))
+def test_ensure_computed_leaves_the_object_alone(make, lazy):
+    obj = ENSURE_COMPUTED[make](lazy)
+
+    computed = obj.ensure_computed(progress_bar=False)
+
+    assert type(computed) is type(obj)
+    assert not computed.is_lazy
+    assert obj.is_lazy == lazy
+    assert (computed is obj) == (not lazy)
+    np.testing.assert_array_equal(computed.array, ENSURE_COMPUTED[make](False).array)
+
+
+@pytest.mark.parametrize("make", list(ENSURE_COMPUTED))
 def test_ensure_lazy_and_rechunk_rebuild_the_same_object(make):
-    eager = ENSURE_LAZY[make]()
+    eager = ENSURE_COMPUTED[make](False)
 
     lazy = eager.ensure_lazy()
     rechunked = lazy.rechunk((1,))
@@ -291,6 +394,18 @@ def test_transmit_through_a_lazy_potential(lazy_waves, conjugate):
     np.testing.assert_array_equal(_to_numpy(transmitted.array), expected)
 
 
+def _synthetic_transition_potential(xp=np):
+    rng = np.random.default_rng(0)
+    array = rng.standard_normal((3, 32, 32)) + 1j * rng.standard_normal((3, 32, 32))
+    return TransitionPotentialArray(
+        Z=5,
+        energy=100e3,
+        extent=(8.0, 8.0),
+        array=xp.asarray(array.astype(np.complex64)),
+        ensemble_axes_metadata=[OrdinalAxis(values=(0, 1, 2))],
+    )
+
+
 def _core_loss_probe_waves(lazy, device="cpu"):
     probe = abtem.Probe(
         energy=100e3, semiangle_cutoff=20, extent=8.0, gpts=32, device=device
@@ -299,8 +414,6 @@ def _core_loss_probe_waves(lazy, device="cpu"):
 
 
 def test_transition_potential_methods_accept_lazy_waves(rejects_dask):
-    import abtem.inelastic.core_loss
-
     potential = _synthetic_transition_potential()
     sites = np.array([[2.0, 2.0], [6.0, 6.0]])
     eager = _core_loss_probe_waves(lazy=False)
@@ -375,7 +488,9 @@ def test_polar_to_diffraction_patterns_of_eager_measurements_is_unchanged():
     polar = _polar_measurement()
     regions = abtem.detectors._polar_detector_bins(
         gpts=(48, 48),
-        sampling=tuple((1 + 0.1) * polar.outer_angle / 48 * 2 for _ in range(2)),
+        sampling=tuple(
+            (1 + 0.1) * polar.outer_angle / 48 * 2 for _ in range(2)
+        ),
         inner=polar.radial_offset,
         outer=polar.outer_angle,
         nbins_radial=polar.base_shape[0],
@@ -418,6 +533,25 @@ def test_polar_to_diffraction_patterns_stays_lazy_and_runs_the_graph_once():
     assert len(evaluations) == lazy.array.numblocks[0]
 
 
+def test_multi_energy_s_matrix_build_honours_lazy_false():
+    atoms = ase.build.mx2("WSe2", vacuum=2)
+    potential = abtem.Potential(atoms, sampling=0.2, slice_thickness=2)
+
+    def build(lazy):
+        s_matrix = abtem.SMatrix(
+            potential=potential, energy=[60e3, 80e3], semiangle_cutoff=10
+        )
+        return s_matrix.build(lazy=lazy)
+
+    eager = build(lazy=False)
+    lazy = build(lazy=True).compute()
+
+    assert not eager.is_lazy
+    # the build is not bit-reproducible from run to run
+    scale = np.abs(lazy.array).max()
+    np.testing.assert_allclose(eager.array, lazy.array, rtol=0, atol=1e-5 * scale)
+
+
 def test_eager_multislice_leaves_a_lazy_potential_lazy():
     atoms = ase.build.bulk("Si", cubic=True)
     potential = abtem.Potential(atoms, sampling=0.2, slice_thickness=1).build(lazy=True)
@@ -431,6 +565,30 @@ def test_eager_multislice_leaves_a_lazy_potential_lazy():
     assert potential.is_lazy
     np.testing.assert_array_equal(exit_waves.array, expected)
 
+
+def test_compressed_s_matrix_array_round_trips_through_its_kwargs():
+    from abtem.prism.s_matrix import CompressedSMatrixArray
+
+    atoms = ase.build.mx2("WSe2", vacuum=2)
+    potential = abtem.Potential(atoms, sampling=0.1, slice_thickness=2)
+    s_matrix = abtem.SMatrix(
+        potential=potential,
+        energy=60e3,
+        semiangle_cutoff=20,
+        interpolation=(2, 2),
+        upsample=True,
+    )
+    compressed = s_matrix.build(lazy=False)
+    assert isinstance(compressed, CompressedSMatrixArray)
+
+    copy = CompressedSMatrixArray(**compressed._copy_kwargs())
+
+    for name in ("u", "sigma", "vh_dense", "dense_indices"):
+        np.testing.assert_array_equal(
+            _to_numpy(getattr(copy, name)), _to_numpy(getattr(compressed, name))
+        )
+    assert copy.position_quantization == compressed.position_quantization
+    assert copy.reference_depth == compressed.reference_depth
 
 def test_concatenate_eager_then_lazy():
     images = Images(
@@ -471,6 +629,21 @@ class TestLazyCuPy:
             _to_numpy(result.array), expected, rtol=1e-6, atol=1e-6
         )
 
+    def test_lazy_abs_after_an_eager_abs(self):
+        # The eager abs compiles cupy.abs for complex64 first, so a pickled copy of
+        # the ufunc would carry that kernel's module; cupy.abs must still work
+        # afterwards, lazily and eagerly.
+        import cupy as cp
+
+        eager = _complex_diffraction_patterns(xp=cp, lazy=False)
+        expected = _to_numpy(eager.abs().array)
+
+        lazy = _complex_diffraction_patterns(xp=cp).abs()
+        gc.collect()
+
+        np.testing.assert_allclose(_to_numpy(lazy.array), expected, rtol=1e-6)
+        np.testing.assert_array_equal(_to_numpy(eager.abs().array), expected)
+
     def test_tile_scan(self):
         patterns = _scan(abtem.PixelatedDetector(max_angle=30, to_cpu=False), "gpu")
         expected = _to_numpy(patterns.copy().compute().tile_scan((2, 3)).array)
@@ -492,9 +665,7 @@ class TestLazyCuPy:
     def test_complex_differentials(self):
         polar = _scan(abtem.SegmentedDetector(10, 50, 2, 4, to_cpu=False), "gpu")
         directions = (((0, 2), (1, 3)), ((4, 6), (5, 7)))
-        expected = (
-            polar.copy().compute().differentials(*directions, return_complex=True)
-        )
+        expected = polar.copy().compute().differentials(*directions, return_complex=True)
 
         differentials = polar.differentials(*directions, return_complex=True)
 
@@ -502,6 +673,16 @@ class TestLazyCuPy:
         np.testing.assert_array_equal(
             _to_numpy(differentials.array), _to_numpy(expected.array)
         )
+
+    def test_crystal_potential_with_a_lazily_built_unit(self):
+        waves = abtem.PlaneWave(energy=60e3, device="gpu")
+        eager_unit = _crystal_potential(device="gpu", lazy_unit=False)
+        expected = _to_numpy(waves.multislice(eager_unit).array)
+
+        lazy_unit = _crystal_potential(device="gpu", lazy_unit=True)
+        exit_waves = waves.multislice(lazy_unit)
+
+        np.testing.assert_array_equal(_to_numpy(exit_waves.array), expected)
 
     def test_crystal_potential_build_with_a_lazily_built_unit(self):
         expected = _to_numpy(
@@ -511,6 +692,36 @@ class TestLazyCuPy:
         built = _crystal_potential(device="gpu", lazy_unit=True).build(lazy=False)
 
         np.testing.assert_array_equal(_to_numpy(built.array), expected)
+
+    @pytest.mark.parametrize("lazy", [True, False], ids=["lazy", "eager"])
+    def test_crystal_potential_ensemble_with_a_lazily_built_unit(self, lazy):
+        expected = _crystal_potential_ensemble(device="gpu", lazy_unit=False)
+        expected = _to_numpy(expected.build(lazy=lazy).compute().array)
+        executions = []
+        potential = _crystal_potential_ensemble(executions, device="gpu")
+
+        built = potential.build(lazy=lazy).compute()
+
+        assert len(executions) == 2
+        np.testing.assert_array_equal(_to_numpy(built.array), expected)
+
+    def test_blocked_scan_of_a_crystal_potential_with_a_lazily_built_unit(self):
+        """A scan split into several blocks builds the potential through
+        generate_slices rather than generate_chunked_slices."""
+
+        def haadf(lazy_unit):
+            probe = abtem.Probe(energy=60e3, semiangle_cutoff=20, device="gpu")
+            scan = abtem.GridScan(start=(0, 0), end=(2.7, 2.7), sampling=0.3)
+            detector = abtem.AnnularDetector(inner=40, outer=100)
+            potential = _crystal_potential(device="gpu", lazy_unit=lazy_unit)
+            measurement = probe.scan(
+                potential, scan=scan, detectors=detector, max_batch=10
+            )
+            return _to_numpy(measurement.compute().array)
+
+        np.testing.assert_allclose(
+            haadf(lazy_unit=True), haadf(lazy_unit=False), rtol=1e-6, atol=0
+        )
 
     def test_relative_difference(self):
         import cupy as cp
@@ -545,6 +756,7 @@ class TestLazyCuPy:
         eager = _core_loss_probe_waves(lazy=False, device="gpu")
         expected_threshold = potential.absolute_threshold(eager, 0.9)
         expected_sites = potential.filter_sites(eager, sites, threshold=1e-6)
+        expected_scattered = _to_numpy(potential.scatter(eager, sites).array)
 
         waves = _core_loss_probe_waves(lazy=True, device="gpu")
 
@@ -553,6 +765,12 @@ class TestLazyCuPy:
         )
         np.testing.assert_array_equal(
             potential.filter_sites(waves, sites, threshold=1e-6), expected_sites
+        )
+        np.testing.assert_allclose(
+            _to_numpy(potential.scatter(waves, sites).array),
+            expected_scattered,
+            rtol=1e-5,
+            atol=1e-6,
         )
 
     @pytest.mark.parametrize("lazy", [False, True], ids=["eager", "lazy"])
@@ -580,8 +798,36 @@ class TestLazyCuPy:
             _to_numpy(patterns.array), expected, rtol=1e-5, atol=1e-7, equal_nan=True
         )
 
+    @pytest.mark.parametrize("lazy", [False, True], ids=["eager", "lazy"])
+    def test_multi_energy_s_matrix_build(self, lazy):
+        atoms = ase.build.mx2("WSe2", vacuum=2)
+
+        def build(device, lazy):
+            potential = abtem.Potential(
+                atoms, sampling=0.2, slice_thickness=2, device=device
+            )
+            s_matrix = abtem.SMatrix(
+                potential=potential,
+                energy=[60e3, 80e3],
+                semiangle_cutoff=10,
+                device=device,
+            )
+            return s_matrix.build(lazy=lazy)
+
+        expected = build("cpu", lazy=False).array
+
+        built = build("gpu", lazy=lazy)
+
+        assert built.is_lazy == lazy
+        scale = np.abs(expected).max()
+        np.testing.assert_allclose(
+            _to_numpy(built.array), expected, rtol=0, atol=1e-5 * scale
+        )
+
     def test_lazy_interpolate_keeps_the_device(self):
-        patterns = _complex_diffraction_patterns(xp=__import__("cupy")).intensity()
+        import cupy as cp
+
+        patterns = _complex_diffraction_patterns(xp=cp).intensity()
         expected = _complex_diffraction_patterns(lazy=False).intensity()
         expected = expected.interpolate(0.05).array
 
