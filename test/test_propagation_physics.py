@@ -680,3 +680,75 @@ def test_bloch_waves_match_multislice(device):
     assert r1 < 1.5e-2, r1
     correlation = np.corrcoef(bloch_friedel, multislice_friedel)[0, 1]
     assert correlation > 0.95, correlation
+
+
+def test_the_fresnel_names_are_deprecated_names_of_the_free_space_ones():
+    import abtem.multislice as multislice
+
+    # the warning points at the code that uses the old name
+    with pytest.warns(FutureWarning, match="use FreeSpacePropagator") as record:
+        from abtem.multislice import FresnelPropagator
+    assert FresnelPropagator is multislice.FreeSpacePropagator
+    assert record[0].filename == __file__
+
+    for old, new in multislice._RENAMED.items():
+        with pytest.warns(FutureWarning, match=f"use {new}") as record:
+            assert getattr(multislice, old) is getattr(multislice, new)
+        assert record[0].filename == __file__, old
+        # and introspecting the module does not warn
+        assert old not in dir(multislice)
+
+    with pytest.raises(AttributeError, match="no attribute 'NoSuchName'"):
+        multislice.NoSuchName  # noqa: B018
+
+
+@pytest.mark.filterwarnings("ignore:Maximum propagator phase error:UserWarning")
+def test_the_paraxial_tilt_of_the_free_space_propagator():
+    # 'translation' moves a tilted paraxial beam by tan(theta) per unit depth;
+    # 'expansion' propagates it as the untilted propagator does the plane wave
+    # k + k_t, so a tilt on the grid gives the shifted untilted kernel. The
+    # exact order is the same for both.
+    from abtem.antialias import antialias_aperture
+    from abtem.core.axes import TiltAxis
+    from abtem.core.grid import spatial_frequencies
+    from abtem.multislice import FreeSpacePropagator, _free_space_propagator_array
+
+    gpts, sampling, energy, dz = (48, 48), (0.1, 0.1), 30e3, 1.5
+    shift = 3
+    sine = shift / (gpts[0] * sampling[0]) * energy2wavelength(energy)
+    tilt = np.arctan(sine / np.sqrt(1.0 - sine**2)) * 1e3
+    waves = abtem.Waves(
+        np.ones((1,) + gpts, dtype=np.complex64),
+        energy=energy,
+        sampling=sampling,
+        ensemble_axes_metadata=[TiltAxis(values=((tilt, 0.0),))],
+    )
+    aperture = antialias_aperture(gpts, sampling, np)
+    qx, _ = spatial_frequencies(gpts, sampling, xp=np)
+    rows = np.arange(-8, 9) % gpts[0]  # q + k does not wrap around
+
+    for order in (1, 2):
+        plain = _free_space_propagator_array(dz, gpts, sampling, energy, "cpu", order)
+        expanded = FreeSpacePropagator(paraxial_tilt="expansion")
+        kernel = expanded.get_array(waves, dz, order=order)[0]
+        expected = plain[(rows + shift) % gpts[0]] / plain[shift, 0] * aperture[rows]
+        assert np.allclose(kernel[rows], expected, atol=1e-5), order
+
+        kernel = FreeSpacePropagator().get_array(waves, dz, order=order)[0]
+        translation = np.exp(-2j * np.pi * dz * qx[:, None] * np.tan(tilt * 1e-3))
+        assert np.allclose(kernel, plain * aperture * translation, atol=1e-5), order
+
+    exact = [
+        FreeSpacePropagator(paraxial_tilt=tilt_model).get_array(waves, dz)
+        for tilt_model in ("translation", "expansion")
+    ]
+    assert np.array_equal(exact[0], exact[1])
+
+    # the order is part of the cached kernel's key
+    propagator = FreeSpacePropagator()
+    assert not np.allclose(
+        propagator.get_array(waves, dz, order=1), propagator.get_array(waves, dz)
+    )
+
+    with pytest.raises(ValueError, match="paraxial_tilt"):
+        FreeSpacePropagator(paraxial_tilt="rotation")

@@ -322,7 +322,7 @@ def test_lazy_waves_split_along_the_grid_by_auto_chunks_keep_several_blocks(
 )
 def test_multislice_scatter(data, potential, waves_builder):
     """Multislice with a real potential is a product of unitary operators --
-    a phase-object transmission function (|t| = 1) and the Fresnel
+    a phase-object transmission function (|t| = 1) and the free-space
     propagator (|P| = 1) -- so it conserves the total intensity exactly once
     the antialiasing aperture removes nothing.
 

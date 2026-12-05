@@ -828,7 +828,7 @@ class Waves(BaseWaves, ArrayObject):
     @property
     def base_tilt(self) -> tuple[float, float]:
         """The base small-angle beam tilt (i.e. the beam tilt not associated with an
-        ensemble axis) applied to the Fresnel propagator [mrad]."""
+        ensemble axis) applied to the free-space propagator [mrad]."""
         return (
             self.metadata.get("base_tilt_x", 0.0),
             self.metadata.get("base_tilt_y", 0.0),
@@ -2406,7 +2406,7 @@ class WavesBuilder(BaseWaves, Ensemble, CopyMixin, EqualityMixin):
 
     @property
     def tilt(self):
-        """The small-angle tilt of applied to the Fresnel propagator [mrad]."""
+        """The small-angle tilt of applied to the free-space propagator [mrad]."""
         return self._tilt
 
     @tilt.setter
@@ -2764,7 +2764,7 @@ class PlaneWave(WavesBuilder):
 
     @property
     def tilt(self):
-        """The small-angle tilt of applied to the Fresnel propagator [mrad]."""
+        """The small-angle tilt of applied to the free-space propagator [mrad]."""
         return self._tilt
 
     @tilt.setter
