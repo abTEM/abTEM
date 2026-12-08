@@ -2723,20 +2723,19 @@ def _check_single_channel_detectors(detectors, double_channel):
     if double_channel:
         return
 
-    from abtem.detectors import PixelatedDetector, _AbstractRadialDetector
+    from abtem.detectors import PixelatedDetector, WavesDetector
 
     for detector in detectors:
-        if isinstance(detector, _AbstractRadialDetector) or (
-            isinstance(detector, PixelatedDetector) and detector.reciprocal_space
+        if isinstance(detector, WavesDetector) or (
+            isinstance(detector, PixelatedDetector) and not detector.reciprocal_space
         ):
-            continue
-        raise NotImplementedError(
-            f"{type(detector).__name__} reads the phase or the real-space frame of "
-            "the scattered field, which the single-channel beam-basis reduction does "
-            "not return to the cell frame. Use `double_channel=True` or "
-            "`reduction='real_space'`, or a detector of reciprocal-space intensities "
-            "(an annular, segmented or reciprocal-space pixelated detector)."
-        )
+            raise NotImplementedError(
+                f"{type(detector).__name__} reads the phase or the real-space frame "
+                "of the scattered field, which the single-channel beam-basis "
+                "reduction does not return to the cell frame. Use "
+                "`double_channel=True` or `reduction='real_space'`, or a detector of "
+                "reciprocal-space intensities."
+            )
 
 
 def _check_collection_angle(s_matrix, detectors, collection_angle):

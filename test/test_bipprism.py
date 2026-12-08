@@ -712,6 +712,7 @@ def test_beam_basis_still_serves_every_detector_where_the_frame_is_irrelevant():
         (pixelated, False),
         (abtem.AnnularDetector(0, 20), False),
         (abtem.SegmentedDetector(2, 2, inner=0, outer=20), False),
+        (abtem.SpectralSlitDetector(width=2.0, q_max=20), False),
         (abtem.WavesDetector(), True),
         (abtem.PixelatedDetector(reciprocal_space=False), True),
     ]:
