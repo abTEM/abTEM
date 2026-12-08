@@ -269,6 +269,8 @@ def _on_device_of(array, like):
     CuPy, where an array on another GPU is not converted by `asarray` and cannot be
     mixed with `like`: it is copied onto the GPU of `like`, read off `like` itself
     rather than the current-device context, which can differ under multi-GPU use.
+    When `like` is not a CuPy array but `array` is, `array` is copied to the host
+    (`array.get()`), since NumPy refuses the implicit conversion.
     """
     xp = get_array_module(like)
     if cp is not None and xp is cp:
