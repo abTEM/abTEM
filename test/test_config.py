@@ -35,9 +35,15 @@ def fresh_config():
     return {}
 
 
-def refresh_into(target, paths=(), env=None):
-    """Refresh ``target`` from ``paths`` only, ignoring the ambient environment."""
-    config.refresh(config=target, paths=list(paths), env={} if env is None else env)
+def refresh_into(target, paths=(), env=None, legacy_paths=()):
+    """Refresh ``target`` from ``paths`` only, ignoring the ambient environment, and
+    the dask configuration files of the machine the tests run on."""
+    config.refresh(
+        config=target,
+        paths=list(paths),
+        env={} if env is None else env,
+        legacy_paths=list(legacy_paths),
+    )
 
 
 class TestPaths:
@@ -73,7 +79,7 @@ class TestLegacyDaskYamlFiles:
         path.write_text("precision: float64\nfft: numpy\narray:\n  slicing: true\n")
 
         with pytest.warns(FutureWarning, match="precision, fft") as record:
-            refresh_into(fresh_config, env={"DASK_CONFIG": str(tmp_path)})
+            refresh_into(fresh_config, legacy_paths=[tmp_path])
 
         assert str(path) in str(record[0].message)
         assert config.get("precision", config=fresh_config) == "float32"
@@ -86,7 +92,31 @@ class TestLegacyDaskYamlFiles:
 
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            refresh_into(fresh_config, env={"DASK_CONFIG": str(tmp_path)})
+            refresh_into(fresh_config, legacy_paths=[tmp_path])
+
+    @pytest.mark.parametrize("variable", ["DASK_CONFIG", "DASK_ROOT_CONFIG"])
+    def test_the_directories_the_environment_names_are_searched(
+        self, variable, tmp_path
+    ):
+        # a cluster site puts a shared configuration in DASK_ROOT_CONFIG
+        (tmp_path / "abtem.yaml").write_text("precision: float64\n")
+
+        assert str(tmp_path) in config._get_dask_paths({variable: str(tmp_path)})
+
+    def test_dask_paths_include_the_locations_dask_itself_reads(self):
+        assert set(dask.config.paths) <= set(config._get_dask_paths({}))
+
+    def test_a_directory_that_abtem_reads_too_is_not_warned_about(
+        self, tmp_path, fresh_config
+    ):
+        # ABTEM_CONFIG=$DASK_CONFIG: the file is read as abTEM's own
+        write_config(tmp_path, "precision: float64")
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            refresh_into(fresh_config, paths=[tmp_path], legacy_paths=[tmp_path])
+
+        assert config.get("precision", config=fresh_config) == "float64"
 
 
 class TestYamlFiles:
