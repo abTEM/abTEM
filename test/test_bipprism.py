@@ -732,7 +732,9 @@ def test_new_smatrix_parameters_follow_the_positional_ones_of_the_last_release()
     atoms = ase.Atoms("Si", positions=[(1, 1, 1)], cell=(4, 4, 4), pbc=True)
     pot = abtem.Potential(atoms, gpts=32, slice_thickness=2.0)
 
-    s_matrix = abtem.SMatrix(20, 100e3, pot, None, None, None, 2, "cutoff", "cpu", False)
+    s_matrix = abtem.SMatrix(
+        20, 100e3, pot, None, None, None, 2, "cutoff", "cpu", False
+    )
 
     assert s_matrix.interpolation == (2, 2)
     assert s_matrix.downsample == "cutoff"
