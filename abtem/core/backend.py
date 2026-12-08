@@ -571,7 +571,7 @@ def is_gpu_dask_client(client) -> bool:
 def canonical_device_name(device: str) -> str:
     """The name abTEM compares devices by: 'mps' for the aliases of the Metal
     backend ('metal' and 'torch', in any case), and the name unchanged otherwise."""
-    if isinstance(device, str) and device.lower() in ("mps", "metal", "torch"):
+    if isinstance(device, str) and device.lower() in _METAL_DEVICE_NAMES:
         return "mps"
     return device
 
@@ -632,7 +632,7 @@ def get_array_module(
             check_cupy_is_installed()
             return cp
 
-        if x.lower() in ("torch", "mps", "metal"):
+        if x.lower() in _METAL_DEVICE_NAMES:
             if config.get("precision") == "float64":
                 # Metal has no float64 arrays: double precision on 'mps' is the
                 # emulation, whose data are float64 NumPy arrays on the host (see
