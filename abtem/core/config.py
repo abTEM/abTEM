@@ -8,6 +8,7 @@ import warnings
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal, Union
 
+import dask.config
 import yaml  # type: ignore
 from dask.config import canonical_name, collect_yaml, interpret_value, merge, update
 
@@ -47,18 +48,20 @@ paths = _get_paths()
 
 
 def _get_dask_paths(env: Mapping[str, str] | None = None) -> list[str]:
-    """The locations of dask's configuration files, which abTEM no longer reads."""
+    """The locations of dask's configuration files, which abTEM no longer reads.
+
+    These are dask's own (``dask.config.paths``, which honours ``DASK_ROOT_CONFIG``
+    and ``DASK_CONFIG`` as they were when dask was imported), and those the environment
+    names now.
+    """
     if env is None:
         env = os.environ
-    paths = [
-        "/etc/dask",
-        os.path.join(sys.prefix, "etc", "dask"),
-        *[os.path.join(prefix, "etc", "dask") for prefix in site.PREFIXES],
-        os.path.join(os.path.expanduser("~"), ".config", "dask"),
-    ]
-    if "DASK_CONFIG" in env:
-        paths.append(env["DASK_CONFIG"])
+    paths = list(dask.config.paths)
+    for name in ("DASK_ROOT_CONFIG", "DASK_CONFIG"):
+        if name in env:
+            paths.append(env[name])
     return list(dict.fromkeys(paths))
+
 
 #: Environment variables that control config *discovery* itself (see
 #: :func:`_get_paths`) rather than naming a configuration value. Excluded from
@@ -338,6 +341,7 @@ def warn_about_legacy_yaml(
     paths: Sequence[str] | None = None,
     env: Mapping[str, str] | None = None,
     defaults: list[Mapping] = defaults,
+    exclude: Sequence[str] = (),
 ) -> None:
     """Warn about abTEM keys in dask's configuration files.
 
@@ -355,9 +359,14 @@ def warn_about_legacy_yaml(
         The system environment variables. Defaults to ``os.environ``.
     defaults : list of Mapping, optional
         The registered default configurations, which decide the keys abTEM defines.
+    exclude : list[str], optional
+        Locations abTEM does read (``abtem.config.paths``): a directory that is
+        both, as with ``ABTEM_CONFIG=$DASK_CONFIG``, is not warned about.
     """
     if paths is None:
         paths = _get_dask_paths(env)
+    read = {os.path.realpath(path) for path in exclude}
+    paths = [path for path in paths if os.path.realpath(path) not in read]
 
     try:
         files = list(collect_yaml(paths=paths, return_paths=True))
@@ -428,7 +437,9 @@ def collect(
         )
         yaml_configs = []
 
-    warn_about_legacy_yaml(paths=legacy_paths, env=env, defaults=defaults)
+    warn_about_legacy_yaml(
+        paths=legacy_paths, env=env, defaults=defaults, exclude=paths
+    )
 
     configs = [
         *yaml_configs,
