@@ -1364,8 +1364,8 @@ _SOLVERS = ("auto", "eigh", "band")
 # On a Mac, from this many beams 'auto' takes the band solver over the host
 # eigendecomposition (Accelerate's LAPACK; the band reduction runs on its BLAS3). Measured
 # on an Apple M2 for quartz at 1000 Å (see benchmarks/benchmark_metal_float64.py):
-# 319 beams take 28 ms against 22 ms, 759 beams 122 against 176 ms, 1299 beams 0.31
-# against 0.69 s and 3233 beams 2.9 against 13 s. Other platforms are not measured and
+# 319 beams take 28 ms against 22 ms, 759 beams 0.097 against 0.20 s, 1299 beams 0.23
+# against 0.69 s and 3233 beams 2.1 against 11 s. Other platforms are not measured and
 # keep the eigendecomposition.
 _HOST_BAND_MIN_BEAMS = 500
 
