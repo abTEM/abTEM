@@ -235,7 +235,8 @@ Features:
 - Electron channelling contrast images (ECCI). `ECCI(potential).scan(probe, scan)` gives the backscattered yield of a
   `Probe` at each scan position: the ECP calculation with the probe in place of the plane waves, its `tilt` setting the
   channelling condition. Like abTEM's detectors, a grid scan gives `Images`, a line scan `RealSpaceLineProfiles` and
-  positions a `MeasurementsEnsemble`, after the probe's own ensemble axes. The yield is relative to the same probe in a
+  positions a `MeasurementsEnsemble`, after the probe's own ensemble axes; as in `Probe.scan`, those marked for
+  averaging, such as a defocus spread, are averaged. The yield is relative to the same probe in a
   specimen that does not scatter, a local reference that atoms out of the probe's reach, such as the edges of a window
   cut from a larger model, do not change. In a perfect crystal, averaged over the probe positions, it is the ECP of the
   probe's cone, weighted by the aperture. The loop that collects the emission is shared with `EBSD` and `ECP`

@@ -119,6 +119,16 @@ def make_ecp(atoms, directions, sampling=0.15, slice_thickness=1.0, **kwargs):
     return ECP(potential, directions, 30e3, **kwargs)
 
 
+def assert_same(a, b, device):
+    """Identical on the CPU; on an accelerator, to the rounding of its float32
+    sums, which it adds in its own order."""
+    a, b = to_host_array(a), to_host_array(b)
+    if device == "cpu":
+        assert np.array_equal(a, b)
+    else:
+        assert np.allclose(a, b, rtol=1e-5, atol=0.0)
+
+
 def lightings(atoms):
     """Every atom lit alike, and a random but fixed lighting of `atoms`."""
     return {
@@ -1555,15 +1565,16 @@ class TestPropagator:
 class TestECP:
     """The EBSD calculation read the other way round: the wave is the beam."""
 
-    def test_is_the_ebsd_of_the_reversed_exit_at_the_beam_energy(self):
+    @devices
+    def test_is_the_ebsd_of_the_reversed_exit_at_the_beam_energy(self, device):
         # The same waves and sums, so the arrays are identical; only the
         # reading of the directions and the metadata differ.
         slab = silicon_slab()
         grid = BackscatterDetector(max_angle=100, gpts=5)
-        ecp = make_ecp(slab, grid, depth_weight=4.0).build()
-        ebsd = make_ebsd(slab, grid, depth_weight=4.0).build()
+        ecp = make_ecp(slab, grid, depth_weight=4.0, device=device).build()
+        ebsd = make_ebsd(slab, grid, depth_weight=4.0, device=device).build()
         assert isinstance(ecp, abtem.DiffractionPatterns)
-        assert np.array_equal(np.asarray(ecp.array), np.asarray(ebsd.array))
+        assert_same(ecp, ebsd, device)
 
         assert ecp.metadata["technique"] == "ECP"
         assert ebsd.metadata["technique"] == "EBSD"
@@ -1572,36 +1583,36 @@ class TestECP:
         assert "backscatter_energy" not in ecp.metadata
         assert "source" not in ecp.metadata
 
-    def test_takes_directions_as_unit_vectors(self):
+    @devices
+    def test_takes_directions_as_unit_vectors(self, device):
         directions = random_hemisphere_directions(7) * 2.0
         slab = silicon_slab()
-        ecp = make_ecp(slab, directions)
+        ecp = make_ecp(slab, directions, device=device)
         assert np.allclose(ecp.directions, directions / 2.0)
 
         patterns = ecp.build()
         assert isinstance(patterns, SphericalPattern)
         detector = BackscatterDetector(directions=directions)
-        assert np.array_equal(
-            np.asarray(patterns.array),
-            np.asarray(make_ecp(slab, detector).build().array),
-        )
+        assert_same(patterns, make_ecp(slab, detector, device=device).build(), device)
 
-    def test_a_featureless_specimen_yields_one(self, featureless):
+    @devices
+    def test_a_featureless_specimen_yields_one(self, featureless, device):
         patterns = make_ecp(
-            silicon_slab(), BackscatterDetector(max_angle=150, gpts=4)
+            silicon_slab(), BackscatterDetector(max_angle=150, gpts=4), device=device
         ).build()
-        assert np.allclose(patterns.array, 1.0, atol=1e-5)
+        assert np.allclose(to_host_array(patterns), 1.0, atol=1e-5)
 
-    def test_lazily_and_by_depth(self):
+    @devices
+    def test_lazily_and_by_depth(self, device):
         slab = silicon_slab()
         grid = BackscatterDetector(max_angle=50, gpts=4)
-        eager = make_ecp(slab, grid, depth_bins=2).build(lazy=False)
-        lazy = make_ecp(slab, grid, depth_bins=2).build(
+        eager = make_ecp(slab, grid, depth_bins=2, device=device).build(lazy=False)
+        lazy = make_ecp(slab, grid, depth_bins=2, device=device).build(
             lazy=True, max_batch_directions=4
         )
         assert lazy.is_lazy and eager.array.shape == (2, 4, 4)
         assert eager.ensemble_axes_metadata[0].label == "depth"
-        assert np.allclose(np.asarray(lazy.compute().array), np.asarray(eager.array))
+        assert np.allclose(to_host_array(lazy.compute()), to_host_array(eager))
 
     def test_has_the_beam_energy_and_every_atom_lit_alike(self):
         grid = BackscatterDetector(max_angle=50, gpts=4)
@@ -1634,37 +1645,40 @@ def make_ecci(atoms, sampling=0.15, slice_thickness=1.0, **kwargs):
 class TestECCI:
     """The ECP of a scanned probe, relative to the same probe without scattering."""
 
-    def test_a_featureless_specimen_yields_one(self, featureless):
-        images = make_ecci(window(10.0)).scan(
+    @devices
+    def test_a_featureless_specimen_yields_one(self, featureless, device):
+        images = make_ecci(window(10.0), device=device).scan(
             tilted_probe(tilt=(30.0, -10.0)), [[1.3, 4.1], [5.0, 5.0], [9.2, 0.4]]
         )
-        assert np.allclose(np.asarray(images.array), 1.0, atol=1e-5)
+        assert np.allclose(to_host_array(images), 1.0, atol=1e-5)
 
-    def test_a_probe_of_one_plane_wave_is_the_ecp(self):
+    @devices
+    def test_a_probe_of_one_plane_wave_is_the_ecp(self, device):
         # the window holds plane waves 7 mrad apart: the cone holds one
         slab = window(10.0)
         tilt = (40.0, -25.0)
-        yields = make_ecci(slab).scan(
+        yields = make_ecci(slab, device=device).scan(
             tilted_probe(semiangle_cutoff=1.0, tilt=tilt), [[2.0, 3.0], [7.5, 1.0]]
         )
         # a tilt travels along (tan theta_x, tan theta_y, 1)
         direction = np.append(np.tan(np.array(tilt) / 1e3), 1.0)
-        ecp = make_ecp(slab, direction[None] / np.linalg.norm(direction)).build()
-        expected = np.asarray(ecp.array)[0]
-        assert np.allclose(np.asarray(yields.array), expected, rtol=1e-4)
+        unit = direction[None] / np.linalg.norm(direction)
+        expected = to_host_array(make_ecp(slab, unit, device=device).build())[0]
+        assert np.allclose(to_host_array(yields), expected, rtol=1e-4)
 
-    def test_in_a_perfect_crystal_is_the_ecp_of_its_cone(self):
+    @devices
+    def test_in_a_perfect_crystal_is_the_ecp_of_its_cone(self, device):
         # a periodic crystal: averaged over the cell, the probe's plane waves add
         # incoherently, weighted by the aperture
         cell = ase.build.bulk("Si", "diamond", a=5.431, cubic=True) * (2, 2, 3)
-        ecci = make_ecci(cell, sampling=0.1)
+        ecci = make_ecci(cell, sampling=0.1, device=device)
         probe = tilted_probe(semiangle_cutoff=12.0, tilt=(15.0, 5.0))
         scan = abtem.GridScan((0, 0), (5.431, 5.431), gpts=(3, 3), endpoint=False)
         images = ecci.scan(probe, scan)
 
         matched = probe.copy()
         matched.grid.match(ecci.potential)
-        weight = np.abs(np.fft.fft2(np.asarray(matched.build(lazy=False).array))) ** 2
+        weight = np.abs(np.fft.fft2(to_host_array(matched.build(lazy=False)))) ** 2
         kx, ky = np.meshgrid(
             *(np.fft.fftfreq(n, d) for n, d in zip(matched.gpts, matched.sampling)),
             indexing="ij",
@@ -1677,12 +1691,15 @@ class TestECCI:
         directions = np.column_stack(
             [transverse, np.sqrt(1 - (transverse**2).sum(axis=1))]
         )
-        ecp = np.asarray(ECP(ecci.potential, directions, 30e3).build().array)
+        ecp = to_host_array(
+            ECP(ecci.potential, directions, 30e3, device=device).build()
+        )
         expected = (weight[held] * ecp).sum() / weight[held].sum()
         assert held.sum() > 5
-        assert np.isclose(np.asarray(images.array).mean(), expected, rtol=5e-3)
+        assert np.isclose(to_host_array(images).mean(), expected, rtol=5e-3)
 
-    def test_does_not_depend_on_atoms_out_of_the_probes_reach(self):
+    @devices
+    def test_does_not_depend_on_atoms_out_of_the_probes_reach(self, device):
         # windows cut from the crystal hold different shares of the atoms at
         # their edges, which a whole-window normalization would follow
         probe = tilted_probe(semiangle_cutoff=20.0)
@@ -1692,14 +1709,16 @@ class TestECCI:
             slab = window(width)
             shares.append(len(slab) / (density * width**2 * 16.0))
             centre = width / 2 + np.array([[0.0, 0.0], [0.7, -0.4]])
-            yields.append(np.asarray(make_ecci(slab).scan(probe, centre).array))
+            ecci = make_ecci(slab, device=device)
+            yields.append(to_host_array(ecci.scan(probe, centre)))
         assert np.ptp(shares) > 0.1
         assert np.ptp(yields, axis=0).max() < 0.01 * np.mean(yields)
         # channelling down [001] makes the yield differ from one
         assert abs(np.mean(yields) - 1.0) > 0.05
 
-    def test_scans_give_images_profiles_and_ensembles(self):
-        ecci = make_ecci(window(10.0))
+    @devices
+    def test_scans_give_images_profiles_and_ensembles(self, device):
+        ecci = make_ecci(window(10.0), device=device)
         probe = tilted_probe(semiangle_cutoff=[10.0, 20.0])
         images = ecci.scan(probe, abtem.GridScan((2, 2), (6, 5), gpts=(3, 2)))
         assert isinstance(images, abtem.Images)
@@ -1717,18 +1736,46 @@ class TestECCI:
         assert ensemble.shape == (3,)
 
         # the same positions give the same yields whatever the scan
-        grid = images.array[1]
+        grid = to_host_array(images)[1]
         positions = abtem.GridScan((2, 2), (6, 5), gpts=(3, 2)).get_positions()
         single = ecci.scan(tilted_probe(), np.asarray(positions).reshape(-1, 2))
-        assert np.allclose(np.asarray(single.array).reshape(3, 2), grid, rtol=1e-5)
+        assert np.allclose(to_host_array(single).reshape(3, 2), grid, rtol=1e-5)
 
-    def test_lazily_and_in_batches(self):
-        ecci = make_ecci(window(10.0))
+    @devices
+    def test_averages_the_axes_the_probe_marks_for_averaging(self, device):
+        # as Probe.scan does: a defocus spread is averaged with its weights,
+        # eagerly and lazily
+        ecci = make_ecci(window(10.0), device=device)
+        positions = [[3.0, 4.0], [6.0, 5.5]]
+        spread = abtem.distributions.gaussian(20.0, 3, ensemble_mean=True)
+        members = [
+            to_host_array(ecci.scan(tilted_probe(defocus=value), positions))
+            for value in spread.values
+        ]
+        expected = np.tensordot(spread.weights, members, axes=1)
+        assert abs(members[0] - members[1]).max() > 1e-3  # the members differ
+        for lazy in (False, True):
+            averaged = ecci.scan(tilted_probe(defocus=spread), positions, lazy=lazy)
+            assert averaged.shape == (2,), lazy
+            assert np.allclose(to_host_array(averaged), expected, rtol=1e-5), lazy
+
+    @devices
+    def test_takes_a_probe_of_complex128_waves(self, device):
+        # a NumPy float64 aberration builds the probe in double precision
+        ecci = make_ecci(window(10.0), device=device)
+        positions = [[3.0, 4.0], [6.0, 5.5]]
+        single = ecci.scan(tilted_probe(defocus=-60.0), positions, lazy=False)
+        double = ecci.scan(tilted_probe(defocus=np.float64(-60.0)), positions)
+        assert np.allclose(to_host_array(double), to_host_array(single), rtol=1e-5)
+
+    @devices
+    def test_lazily_and_in_batches(self, device):
+        ecci = make_ecci(window(10.0), device=device)
         scan = abtem.GridScan((2, 2), (6, 6), gpts=(3, 3))
         eager = ecci.scan(tilted_probe(), scan, lazy=False)
         lazy = ecci.scan(tilted_probe(), scan, lazy=True, max_batch=2)
         assert lazy.is_lazy
-        assert np.allclose(np.asarray(lazy.compute().array), np.asarray(eager.array))
+        assert np.allclose(to_host_array(lazy.compute()), to_host_array(eager))
 
     def test_takes_a_probe_at_one_energy(self):
         ecci = make_ecci(window(10.0))
@@ -2064,6 +2111,27 @@ class TestDevices:
 
         self.agree(reference, device)
         self.agree(detector, device)
+
+    @pytest.mark.filterwarnings(PARTIAL)
+    def test_the_ecp_builders(self, device):
+        def reference(on, lazy):
+            return tiny_reference(cls=ECPReferencePattern, device=on).build(
+                lazy=lazy, pbar=False
+            )
+
+        def pattern(on, lazy):
+            return ECPPattern(
+                SILICON,
+                ECPGeometry(thetac=3.0, npix=3),
+                (10.0, 20.0, 30.0),
+                (6.0, 6.0, 4.0),
+                30e3,
+                sampling=0.25,
+                device=on,
+            ).build(lazy=lazy)
+
+        self.agree(reference, device, lazies=(False, True))
+        self.agree(pattern, device, lazies=(False, True))
 
 
 def _lazy_ebsd(device, detector):

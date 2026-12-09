@@ -50,7 +50,7 @@ from abtem.measurements import (
 from abtem.multislice import FourierMultislice, FreeSpacePropagator
 from abtem.potentials.iam import BasePotential, validate_potential
 from abtem.scan import BaseScan, CustomScan, GridScan, validate_scan
-from abtem.waves import Probe, Waves
+from abtem.waves import Probe, Waves, reduce_ensemble
 
 __all__ = ["ECCI"]
 
@@ -137,6 +137,14 @@ class _FreeProbeReference:
         return lit
 
 
+def _in_working_precision(waves: Waves, device: str) -> Waves:
+    """The waves on the device, in the configured precision: a NumPy float64
+    aberration builds complex128 waves."""
+    waves = waves.copy_to_device(device)
+    waves._replace_array(waves.array.astype(get_dtype(complex=True), copy=False))
+    return waves
+
+
 def _scan_block_yields(
     probe: Probe,
     positions: np.ndarray,
@@ -149,9 +157,9 @@ def _scan_block_yields(
 ) -> np.ndarray:
     """The yields of the probes at a block of positions, ``(members, positions)``."""
     energy = float(probe.energy)
-    waves = probe.build(scan=CustomScan(positions), lazy=False).copy_to_device(device)
-    free = probe.build(scan=CustomScan(np.zeros((1, 2))), lazy=False).copy_to_device(
-        device
+    waves, free = (
+        _in_working_precision(probe.build(scan=CustomScan(at), lazy=False), device)
+        for at in (positions, np.zeros((1, 2)))
     )
     members, index = _members_and_positions(waves)
     reference = _FreeProbeReference(
@@ -294,7 +302,7 @@ class ECCI(CopyMixin, EqualityMixin):
             raise ValueError("the probe needs a single energy, that of the beam")
         return probe
 
-    def _position_blocks(self, probe: Probe, n_positions: int, max_batch, lazy: bool):
+    def _position_blocks(self, probe: Probe, n_positions: int, max_batch):
         """Split the positions into batches that fit in memory."""
         gpts = self._potential.gpts
         n_members = int(np.prod(probe.ensemble_shape)) if probe.ensemble_shape else 1
@@ -341,7 +349,8 @@ class ECCI(CopyMixin, EqualityMixin):
         -------
         images : Images or RealSpaceLineProfiles or MeasurementsEnsemble
             Images for a grid scan, line profiles for a line scan, and an
-            ensemble for positions, after the probe's own ensemble axes.
+            ensemble for positions, after the probe's own ensemble axes; those
+            marked for averaging, such as a defocus spread, are averaged.
         """
         lazy = validate_lazy(lazy)
         probe = self._validate_probe(probe)
@@ -350,7 +359,7 @@ class ECCI(CopyMixin, EqualityMixin):
         # the probes as built for the whole scan, for their axes only
         template = probe.build(scan=scan, lazy=True)
         positions = np.asarray(scan.get_positions()).reshape(-1, 2)
-        blocks = self._position_blocks(probe, len(positions), max_batch, lazy)
+        blocks = self._position_blocks(probe, len(positions), max_batch)
 
         depths = _slice_centres(self._potential.slice_thickness)
         weights = _depth_weights(
@@ -441,4 +450,5 @@ class ECCI(CopyMixin, EqualityMixin):
             "units": "arb. unit",
             "technique": "ECCI",
         }
-        return _scanned_measurement(array, template, metadata)
+        # as Probe.scan: average the axes the probe marks for averaging
+        return reduce_ensemble(_scanned_measurement(array, template, metadata))
