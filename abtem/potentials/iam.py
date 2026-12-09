@@ -3269,6 +3269,24 @@ class CrystalPotential(_PotentialBuilder):
         self._potential_unit.gpts = unit_gpts
         self.grid.gpts = gpts
 
+    def _adopt_explicit_grid(self, gpts, sampling=None):
+        """
+        Take the grid of waves that override the default grid of this crystal (see
+        `Grid.match`). A `sampling` is rounded up to whole units, as the `sampling`
+        setter does; `gpts` must be divisible by the lateral repetitions.
+        """
+        if sampling is not None:
+            self.sampling = sampling
+            return
+        if any(g % r for g, r in zip(gpts, self.repetitions[:2])):
+            raise ValueError(
+                f"The waves have gpts {tuple(gpts)}, which the lateral repetitions "
+                f"{tuple(self.repetitions[:2])} of the CrystalPotential do not divide. "
+                "Give the waves gpts divisible by the repetitions or a sampling, or "
+                "give the unit gpts or a sampling of its own."
+            )
+        self.gpts = gpts
+
     def match_grid(self, other, check_match: bool = False):
         """Match the grid to another object with a Grid, keeping the unit in step."""
         # The gpts go through the setter, which keeps the unit in step or raises
