@@ -71,7 +71,7 @@ def commensurate_slice_thickness(
     frozen phonons, hands a random part of each plane to either neighbour. Adjacent
     slices are then merged as long as the merged slice stays within
     `target_thickness`, and no slice is thicker than the target. Planes on a lattice
-    along z (as in a crystal) get equal slices, which also makes the Fresnel
+    along z (as in a crystal) get equal slices, which also makes the free-space
     propagator, cached on the thickness, be computed about three times and not once
     per slice: the lattice step, divided into the fewest equal parts that fit the
     target when it is wider, is the base step, a slice is as many whole base steps as
@@ -136,7 +136,7 @@ def commensurate_slice_thickness(
     if acc > 0:
         merged.append(acc)
 
-    # Equal slices must be bit-identical: the Fresnel propagator is cached on the
+    # Equal slices must be bit-identical: the free-space propagator is cached on the
     # slice thickness, and thicknesses that differ in the last bit recompute it.
     result = tuple(round(float(t), 12) for t in merged)
     assert np.isclose(sum(result), cell_z)

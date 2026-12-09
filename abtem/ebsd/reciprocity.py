@@ -63,7 +63,7 @@ from abtem.ebsd.emission import EmissionSlices, configuration_atoms
 from abtem.ebsd.measurements import SphericalPattern
 from abtem.ebsd.sampling import AntialiasLossWarning, _warn_if_undersampled
 from abtem.measurements import DiffractionPatterns
-from abtem.multislice import FresnelPropagator, conventional_multislice_step
+from abtem.multislice import FreeSpacePropagator, conventional_multislice_step
 from abtem.potentials.iam import BasePotential, validate_potential
 from abtem.waves import Waves
 
@@ -409,8 +409,8 @@ def _envelope_propagator_array(
     return kernel
 
 
-class _EnvelopePropagator(FresnelPropagator):
-    """abTEM's Fresnel propagator with the kernel for periodic envelopes."""
+class _EnvelopePropagator(FreeSpacePropagator):
+    """abTEM's free-space propagator with the kernel for periodic envelopes."""
 
     def __init__(self, wave_vectors):
         super().__init__()

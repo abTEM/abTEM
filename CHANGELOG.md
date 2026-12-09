@@ -170,6 +170,11 @@ Features:
     - `cupy.fft-cache-size`'s previous `0 MB` default silently disabled the cuFFT plan cache; changed to
       `-1` (unlimited) here, then to the device-relative `auto` default below once unbounded retention
       turned out to cost tens of GB on FFT-unfriendly grids
+- `FresnelPropagator` is renamed `FreeSpacePropagator`, since its default exact order is the angular spectrum
+  method, not the Fresnel approximation ([discussion #683](https://github.com/abTEM/abTEM/discussions/683));
+  `_fresnel_propagator_array` and its tilted variants are renamed to match. The old names still work for one
+  release, with a `FutureWarning`. A `FreeSpacePropagator` pickled with this version does not unpickle with an
+  earlier one, as on a dask worker of an older abTEM ([PR #725](https://github.com/abTEM/abTEM/pull/725))
 - **Bloch waves default to the non-paraxial wave equation, `use_wave_eq="exact"`**, the counterpart of the
   default exact multislice propagator, `FourierMultislice(order="exact")`
   ([PR #447](https://github.com/abTEM/abTEM/pull/447), [PR #448](https://github.com/abTEM/abTEM/pull/448)).

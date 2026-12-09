@@ -541,7 +541,7 @@ def test_slice_limits_never_cut_an_atom(atoms, target):
 )
 def test_lattice_slicing_has_one_thickness_but_the_faces(atoms, target):
     """Planes on a lattice give equal slices, bit for bit, except the two at the cell
-    faces, so the Fresnel propagator (cached on the thickness) is computed at most
+    faces, so the free-space propagator (cached on the thickness) is computed at most
     three times, not once per slice."""
     result = commensurate_slice_thickness(atoms, target_thickness=target)
 
@@ -549,20 +549,20 @@ def test_lattice_slicing_has_one_thickness_but_the_faces(atoms, target):
     assert len(set(result[1:-1])) == 1
 
 
-def test_fresnel_propagator_is_computed_at_most_three_times(monkeypatch):
+def test_free_space_propagator_is_computed_at_most_three_times(monkeypatch):
     """A plane wave through a Si potential with planes further apart than the
     target hits the propagator cache on every slice but the faces: the first
     slice, the equal ones, and the last."""
-    from abtem.multislice import FresnelPropagator
+    from abtem.multislice import FreeSpacePropagator
 
     calls = []
-    original = FresnelPropagator._calculate_array
+    original = FreeSpacePropagator._calculate_array
 
     def counting(waves, thickness, *args, **kwargs):
         calls.append(thickness)
         return original(waves, thickness, *args, **kwargs)
 
-    monkeypatch.setattr(FresnelPropagator, "_calculate_array", staticmethod(counting))
+    monkeypatch.setattr(FreeSpacePropagator, "_calculate_array", staticmethod(counting))
 
     atoms = bulk("Si", cubic=True) * (1, 1, 6)
     potential = abtem.Potential(atoms, sampling=0.25, projection="infinite")
