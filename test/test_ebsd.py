@@ -4,7 +4,7 @@ import warnings
 import ase
 import numpy as np
 import pytest
-from utils import devices, gpu
+from utils import devices, gpu, to_host_array
 
 import abtem
 import abtem.ebsd.reciprocity as reciprocity
@@ -186,7 +186,7 @@ def featureless(monkeypatch):
     def without_scattering(*args, **kwargs):
         potential, emission = prepare(*args, **kwargs)
         vacuum = abtem.PotentialArray(
-            np.zeros_like(np.asarray(potential.array)),
+            np.zeros_like(to_host_array(potential)),
             slice_thickness=potential.slice_thickness,
             extent=potential.extent,
         )
@@ -1382,7 +1382,7 @@ class TestPropagator:
 
     GPTS, SAMPLING, THICKNESS = (48, 48), (0.1, 0.1), 1.5
 
-    def kernel(self, transverse, order="exact"):
+    def kernel(self, transverse, order="exact", device="cpu"):
         from abtem.ebsd.reciprocity import _direction_tilts, _reciprocity_waves
         from abtem.multislice import FreeSpacePropagator
 
@@ -1391,10 +1391,10 @@ class TestPropagator:
             self.GPTS,
             (self.GPTS[0] * self.SAMPLING[0], self.GPTS[1] * self.SAMPLING[1]),
             30e3,
-            "cpu",
+            device,
         )
         propagator = FreeSpacePropagator(paraxial_tilt="expansion")
-        return propagator.get_array(waves, self.THICKNESS, order=order)
+        return to_host_array(propagator.get_array(waves, self.THICKNESS, order=order))
 
     def abtems(self, order="exact"):
         from abtem.antialias import antialias_aperture
@@ -1415,18 +1415,20 @@ class TestPropagator:
         norm = np.sqrt(1.0 + (tan**2).sum(-1, keepdims=True))
         assert np.allclose(tan / norm, directions[:, :2])
 
-    def test_along_the_axis_is_abtems_propagator(self):
+    @devices
+    def test_along_the_axis_is_abtems_propagator(self, device):
         for order in (1, 2, "exact"):
             plain, aperture = self.abtems(order)
-            kernel = self.kernel([0.0, 0.0], order)[0]
+            kernel = self.kernel([0.0, 0.0], order, device)[0]
             assert np.allclose(kernel, plain * aperture, atol=1e-5), order
 
             # and it leaves the envelope of a plane wave in any direction alone
-            kernel = self.kernel([[0.1, 0.0], [0.2, -0.15]], order)
+            kernel = self.kernel([[0.1, 0.0], [0.2, -0.15]], order, device)
             assert np.allclose(kernel[:, 0, 0], 1.0), order
             assert np.all(np.abs(kernel) <= 1.0 + 1e-6), order
 
-    def test_tilted_is_abtems_propagator_shifted(self):
+    @devices
+    def test_tilted_is_abtems_propagator_shifted(self, device):
         # For a tilt k on the grid, the envelope's component q propagates as
         # the wave's component q + k does, relative to the carrier's phase: at
         # every order, as in a multislice whose waves hold their tilt
@@ -1435,7 +1437,7 @@ class TestPropagator:
         rows = np.arange(-8, 9)  # small enough that q + k does not wrap around
         for order in (1, 2, "exact"):
             plain, aperture = self.abtems(order)
-            kernel = self.kernel([k * energy2wavelength(30e3), 0.0], order)[0]
+            kernel = self.kernel([k * energy2wavelength(30e3), 0.0], order, device)[0]
             expected = plain[(rows + shift) % self.GPTS[0]] / plain[shift, 0]
             assert np.allclose(
                 kernel[rows % self.GPTS[0]],
@@ -1443,16 +1445,23 @@ class TestPropagator:
                 atol=1e-5,
             ), order
 
-    def test_every_order_yields_one_for_a_featureless_specimen(self, featureless):
+    @devices
+    def test_every_order_yields_one_for_a_featureless_specimen(
+        self, featureless, device
+    ):
         directions = directions_of([[0.0, 0.0], [0.8, 0.3]])
         detector = BackscatterDetector(directions=directions)
         for order in (1, 2, "exact"):
             patterns = make_ebsd(
-                silicon_slab(), detector, algorithm=FourierMultislice(order=order)
+                silicon_slab(),
+                detector,
+                algorithm=FourierMultislice(order=order),
+                device=device,
             ).build()
-            assert np.allclose(patterns.array, 1.0, atol=1e-5), order
+            assert np.allclose(to_host_array(patterns), 1.0, atol=1e-5), order
 
-    def test_the_orders_differ_away_from_the_axis(self):
+    @devices
+    def test_the_orders_differ_away_from_the_axis(self, device):
         slab = silicon_slab()
         near = BackscatterDetector(max_angle=50, gpts=4)
         steep = BackscatterDetector(
@@ -1460,15 +1469,40 @@ class TestPropagator:
         )
         assert make_ebsd(slab, near).algorithm == FourierMultislice()
         for detector, close in [(near, True), (steep, False)]:
-            exact = np.asarray(make_ebsd(slab, detector).build().array)
+            exact = to_host_array(make_ebsd(slab, detector, device=device).build())
             for order in (1, 2):
                 for lazy in (False, True):
                     paraxial = make_ebsd(
-                        slab, detector, algorithm=FourierMultislice(order=order)
+                        slab,
+                        detector,
+                        algorithm=FourierMultislice(order=order),
+                        device=device,
                     ).build(lazy=lazy)
-                    array = np.asarray(paraxial.compute().array)
+                    array = to_host_array(paraxial.compute())
                     agree = np.allclose(array, exact, rtol=2e-3)
                     assert agree == close, (order, lazy)
+
+    def test_the_incident_beam_is_expanded_as_the_waves_are(self, monkeypatch):
+        # at a paraxial order, a tilted source and the reciprocity waves follow
+        # the same convention: each is expanded as a whole
+        import abtem.ebsd.detector_pattern as detector_pattern
+        from abtem.multislice import FreeSpacePropagator
+
+        conventions = []
+
+        class Recorded(FreeSpacePropagator):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                conventions.append(self._paraxial_tilt)
+
+        monkeypatch.setattr(detector_pattern, "FreeSpacePropagator", Recorded)
+        monkeypatch.setattr(reciprocity, "FreeSpacePropagator", Recorded)
+        builder = detector_builder(
+            n_patches=None, algorithm=FourierMultislice(order=2)
+        )
+        builder.scan(abtem.PlaneWave(energy=30e3, tilt=(20.0, 10.0)))
+        assert len(conventions) > 1
+        assert set(conventions) == {"expansion"}
 
     @pytest.mark.filterwarnings(PARTIAL)
     def test_builders_pass_the_algorithm(self):

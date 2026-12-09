@@ -703,7 +703,8 @@ def test_the_fresnel_names_are_deprecated_names_of_the_free_space_ones():
 
 
 @pytest.mark.filterwarnings("ignore:Maximum propagator phase error:UserWarning")
-def test_the_paraxial_tilt_of_the_free_space_propagator():
+@pytest.mark.parametrize("device", ["cpu", gpu])
+def test_the_paraxial_tilt_of_the_free_space_propagator(device):
     # 'translation' moves a tilted paraxial beam by tan(theta) per unit depth;
     # 'expansion' propagates it as the untilted propagator does the plane wave
     # k + k_t, so a tilt on the grid gives the shifted untilted kernel. The
@@ -722,33 +723,33 @@ def test_the_paraxial_tilt_of_the_free_space_propagator():
         energy=energy,
         sampling=sampling,
         ensemble_axes_metadata=[TiltAxis(values=((tilt, 0.0),))],
-    )
+    ).copy_to_device(device)
     aperture = antialias_aperture(gpts, sampling, np)
     qx, _ = spatial_frequencies(gpts, sampling, xp=np)
     rows = np.arange(-8, 9) % gpts[0]  # q + k does not wrap around
 
+    def kernel_of(propagator, order="exact"):
+        return to_host_array(propagator.get_array(waves, dz, order=order))
+
     for order in (1, 2):
         plain = _free_space_propagator_array(dz, gpts, sampling, energy, "cpu", order)
-        expanded = FreeSpacePropagator(paraxial_tilt="expansion")
-        kernel = expanded.get_array(waves, dz, order=order)[0]
+        kernel = kernel_of(FreeSpacePropagator(paraxial_tilt="expansion"), order)[0]
         expected = plain[(rows + shift) % gpts[0]] / plain[shift, 0] * aperture[rows]
         assert np.allclose(kernel[rows], expected, atol=1e-5), order
 
-        kernel = FreeSpacePropagator().get_array(waves, dz, order=order)[0]
+        kernel = kernel_of(FreeSpacePropagator(), order)[0]
         translation = np.exp(-2j * np.pi * dz * qx[:, None] * np.tan(tilt * 1e-3))
         assert np.allclose(kernel, plain * aperture * translation, atol=1e-5), order
 
     exact = [
-        FreeSpacePropagator(paraxial_tilt=tilt_model).get_array(waves, dz)
+        kernel_of(FreeSpacePropagator(paraxial_tilt=tilt_model))
         for tilt_model in ("translation", "expansion")
     ]
     assert np.array_equal(exact[0], exact[1])
 
     # the order is part of the cached kernel's key
     propagator = FreeSpacePropagator()
-    assert not np.allclose(
-        propagator.get_array(waves, dz, order=1), propagator.get_array(waves, dz)
-    )
+    assert not np.allclose(kernel_of(propagator, order=1), kernel_of(propagator))
 
     with pytest.raises(ValueError, match="paraxial_tilt"):
         FreeSpacePropagator(paraxial_tilt="rotation")
