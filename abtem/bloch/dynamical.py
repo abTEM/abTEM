@@ -760,15 +760,15 @@ class StructureFactorArray(ArrayObject, BaseStructureFactor):
         Maximum scattering vector length [1/Å].
     centering : str
         The lattice centering.
+    ensemble_axes_metadata : list of AxisMetadata
+        Metadata for the ensemble axes.
+    metadata : dict
+        Metadata for the ArrayObject.
     inversion_center : sequence of float, optional
         A center of inversion symmetry of the crystal in scaled coordinates, about
         which the structure factors are real up to the phase exp(2 pi i g.t). If
         given, the Bloch-wave eigenproblem is solved as a real symmetric one; it must
         be a true center of these structure factors.
-    ensemble_axes_metadata : list of AxisMetadata
-        Metadata for the ensemble axes.
-    metadata : dict
-        Metadata for the ArrayObject.
     """
 
     _base_dims = 1
@@ -780,9 +780,9 @@ class StructureFactorArray(ArrayObject, BaseStructureFactor):
         cell: np.ndarray | Cell,
         g_max: float,
         centering: str = "P",
-        inversion_center: Optional[Sequence[float] | np.ndarray] = None,
         ensemble_axes_metadata: Optional[list[AxisMetadata]] = None,
         metadata: Optional[dict] = None,
+        inversion_center: Optional[Sequence[float] | np.ndarray] = None,
     ):
         if not array.shape[-1] == len(hkl):
             raise ValueError(

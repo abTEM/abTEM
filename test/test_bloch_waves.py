@@ -2843,3 +2843,20 @@ def test_ensemble_beams_contain_those_of_every_rotated_member_on_the_boundary():
     for sg_max in boundary[:3]:
         patterns = ensemble(sg_max).calculate_diffraction_patterns([50.0], lazy=False)
         assert np.isfinite(patterns.array).all()
+
+
+def test_structure_factor_array_takes_the_positional_arguments_of_the_last_release():
+    # `inversion_center` was inserted before `ensemble_axes_metadata` and
+    # `metadata`, so a positional call of 1.0.12 passed the metadata into it.
+    from abtem.bloch.dynamical import StructureFactorArray
+
+    hkl = np.array([[0, 0, 0], [1, 0, 0]])
+    array = np.ones((2, 2), dtype=np.complex64)
+    axes = [abtem.core.axes.OrdinalAxis(label="x", values=(0, 1))]
+    metadata = {"energy": 100e3}
+
+    s = StructureFactorArray(array, hkl, np.eye(3) * 4.0, 1.0, "P", axes, metadata)
+
+    assert s.ensemble_axes_metadata == axes
+    assert s.metadata["energy"] == 100e3
+    assert s.inversion_center is None
