@@ -4742,6 +4742,54 @@ def test_common_log_limits_of_complex_profiles_cover_the_real_and_imaginary_line
         plt.close("all")
 
 
+@devices
+@pytest.mark.parametrize("lazy", [False, True], ids=["eager", "lazy"])
+@pytest.mark.parametrize("binning", ["polar_binning", "radial_binning"])
+@pytest.mark.parametrize(
+    "dtype, value",
+    [
+        (np.uint8, 200),
+        (np.uint16, 60000),
+        (np.int16, 30000),
+        (np.int32, 2**20),
+    ],
+)
+def test_binning_of_integer_counts_does_not_overflow(
+    dtype, value, binning, lazy, device
+):
+    # The bin sums were accumulated in the type of the counts, which wraps around
+    # (uint8, uint16) without a warning, eagerly and lazily alike; 1.0.12 summed in
+    # the configured precision.
+    patterns = DiffractionPatterns(
+        np.full((1, 64, 64), value, dtype=dtype),
+        sampling=(0.05, 0.05),
+        fftshift=True,
+        metadata={"energy": 100e3},
+        ensemble_axes_metadata=[OrdinalAxis(values=(0,))],
+    )
+    try:
+        patterns = patterns.copy_to_device(device)
+    except RuntimeError as error:
+        # the torch backend holds no 8 or 16 bit integers
+        if "is not supported on Metal" not in str(error):
+            raise
+        pytest.skip(str(error))
+    if lazy:
+        patterns = patterns.ensure_lazy(chunks=(1, -1, -1))
+
+    if binning == "polar_binning":
+        binned = getattr(patterns, binning)(1, 1, inner=0, outer=40)
+    else:
+        binned = getattr(patterns, binning)(1, inner=0, outer=40)
+    binned = binned.compute()
+
+    assert_array_matches_device(binned.array, device)
+    assert binned.array.dtype == np.dtype(get_dtype())
+    # every pixel inside the outer angle counts once, whatever the dtype
+    n_pixels = asnumpy(patterns.integrate_radial(0, 40).compute().array)[0] / value
+    np.testing.assert_allclose(asnumpy(binned.array).sum(), n_pixels * value, rtol=1e-5)
+
+
 @requires_gpu
 @pytest.mark.parametrize("lazy", [False, True], ids=["eager", "lazy"])
 def test_azimuthal_average_of_patterns_detected_on_a_gpu_but_held_on_the_host(lazy):
