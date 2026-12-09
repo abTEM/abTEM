@@ -512,6 +512,7 @@ _RENAMED = {
     "FresnelPropagator": "FreeSpacePropagator",
     "_fresnel_propagator_array": "_free_space_propagator_array",
     "_tilted_exact_fresnel_propagator_array": "_tilted_free_space_propagator_array",
+    # the name in 1.1, before the tilted kernel took the paraxial orders
     "_tilted_exact_free_space_propagator_array": "_tilted_free_space_propagator_array",
     "_apply_tilt_to_fresnel_propagator_array": (
         "_apply_tilt_to_free_space_propagator_array"

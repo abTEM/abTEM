@@ -394,7 +394,8 @@ class EBSDDetectorPattern(CopyMixin, EqualityMixin):
         n_sources = int(np.prod(shape)) if shape else 1
 
         sampling = np.array(potential.sampling)
-        propagator = FreeSpacePropagator()
+        # as the reciprocity waves: a paraxial order expands a tilted beam as a whole
+        propagator = FreeSpacePropagator(paraxial_tilt="expansion")
         aperture = AntialiasAperture()
 
         from scipy.ndimage import map_coordinates  # type: ignore[import-untyped]
