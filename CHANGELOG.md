@@ -348,7 +348,9 @@ Performance:
 Dependencies:
 
 - The `core-loss` extra is merged into a single `gpaw = ["hankel", "sympy"]` extra, and a new `all` extra
-  installs every optional runtime dependency ([PR #329](https://github.com/abTEM/abTEM/pull/329))
+  installs `extra` and `gpaw` together, without the GPU extras ([PR #329](https://github.com/abTEM/abTEM/pull/329))
+- `numba` keeps the requirement of 1.0.12: `>=0.63.1` off macOS, and below 0.63 on Intel Macs, the last version
+  with wheels there ([PR #721](https://github.com/abTEM/abTEM/pull/721))
 - The `mps` extra requires torch 2.14 (was 2.4). On torch 2.10 to 2.13, Metal has no `linalg.eigh`, and an FFT over
   an axis before the last four (such as `gaussian_source_size` of a scan with a further ensemble axis) aborts the
   process. Selecting the `mps` device with an older torch already installed now raises a `RuntimeError` asking for
@@ -362,6 +364,23 @@ Dependencies:
 
 Bugfixes:
 
+- Fixes from the review of the 1.1.0 release ([PR #721](https://github.com/abTEM/abTEM/pull/721)):
+  - Single-channel beam-basis PRISM-EELS refuses a `WavesDetector` and a real-space `PixelatedDetector`, whose
+    frame it does not return to the cell; use `double_channel=True` or `reduction="real_space"` for them
+  - abTEM keys in dask configuration files (`~/.config/dask`, `$DASK_CONFIG`, `$DASK_ROOT_CONFIG`) are named in a
+    `FutureWarning` at import, since abTEM no longer reads them
+  - The CUDA radial interpolation of the finite-projection potential is launched in chunks of at most 65535 atoms,
+    the CUDA limit of the grid dimension it puts the atoms on
+  - `azimuthal_average` of a pattern detected on a GPU but held on the host (`to_cpu`) no longer raises
+  - `'metal'` and `'torch'` are names of the `'mps'` device in every comparison, in any case
+  - The crystal of a unit with a default grid takes the waves' `gpts` (if the lateral repetitions divide them,
+    otherwise it raises) or their `sampling`, rounded up to whole units, instead of overriding them
+  - The new parameters of `SMatrix`, `AnnularDetector`, `FlexibleAnnularDetector`, `SegmentedDetector` and
+    `StructureFactorArray` come after those of 1.0.12, so positional calls of 1.0.12 keep their meaning
+  - `PlaneWave` with an energy ensemble and another ensemble axis stacks the energies at the position of the
+    energy axis
+  - The exact propagator decays the evanescent beams for a negative thickness too (it grew them, to NaN or inf at
+    fine sampling), in `FourierMultislice(conjugate=True)`, the PRISM-EELS `S2` build and the focal back-propagation
 - **Behaviour change:** `MagneticField` and `VectorPotential` interpolate their tabulated integrals between the
   0.1 Å table nodes along z instead of snapping each slice limit to the nearest node. A limit halfway between two
   nodes moved a whole node interval of the atom's integral between the neighbouring slices depending on one
