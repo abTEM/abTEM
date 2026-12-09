@@ -263,12 +263,15 @@ class ECPGeometry(CopyMixin, EqualityMixin):
     """The incident beam directions of an electron channelling pattern.
 
     As in EMsoft's EMECP, the beam is rocked over a cone of half-angle `thetac`
-    about the microscope axis ``z``, and each of the ``npix`` by ``npix`` pixels
-    holds one beam direction. Pixel ``(i, j)`` has the beam travelling along
+    about the sample normal ``z``, and each of the ``npix`` by ``npix`` pixels
+    holds one beam direction. Pixel ``(i, j)`` has the beam arriving from
     ``(-t + i d, -t + j d, 1)``, normalized, with ``t = tan(thetac)`` and
     ``d = 2 t / (npix - 1)``: the pixels are even in ``tan``, as for a beam
-    scanned over a flat field. The crystal orientation rotates these directions
-    into the crystal frame, where a reference pattern is defined.
+    scanned over a flat field. The beam travels along the negative of this
+    direction, into the sample, as the beam of
+    :class:`~abtem.ebsd.detector_pattern.EBSDDetectorPattern` does. The crystal
+    orientation rotates these directions into the crystal frame, where a
+    reference pattern is defined.
 
     EMsoft's sample tilt and annular detector set only its background, the
     fraction of backscattered electrons that reach the detector, which abTEM
@@ -315,14 +318,15 @@ class ECPGeometry(CopyMixin, EqualityMixin):
 
     @property
     def directions(self) -> np.ndarray:
-        """The beam direction of each pixel, of shape ``(npix, npix, 3)``."""
+        """The direction each pixel's beam arrives from, of shape
+        ``(npix, npix, 3)``."""
         steps = (np.arange(self._npix) - (self._npix - 1) / 2.0) * self.pixel_size
         x, y = np.meshgrid(steps, steps, indexing="ij")
         directions = np.stack([x, y, np.ones_like(x)], axis=-1)
         return directions / np.linalg.norm(directions, axis=-1, keepdims=True)
 
     def rotated_directions(self, euler: np.ndarray, degrees: bool = True) -> np.ndarray:
-        """The beam directions expressed in the crystal frame.
+        """The directions the beams arrive from, in the crystal frame.
 
         Parameters
         ----------

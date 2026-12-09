@@ -2724,8 +2724,8 @@ class TestECPPatterns:
                 ECPGeometry(**kwargs)
 
     def test_a_pattern_is_the_ecp_of_a_slab_along_the_beam(self):
-        # One slab cut along the central beam, with the beam directions sent
-        # into it as they are: the engine, not the reciprocal of an exit.
+        # One slab cut along the central beam, which travels along -z: the
+        # pixels give the directions the beam arrives from.
         geometry = ECPGeometry(thetac=3.0, npix=3)
         builder = ECPPattern(
             SILICON, geometry, (0.0, 0.0, 0.0), (6.0, 6.0, 4.0), 30e3, sampling=0.15
@@ -2737,7 +2737,7 @@ class TestECPPatterns:
         assert pattern.sampling == pytest.approx((geometry.pixel_size,) * 2)
 
         block, origin = builder._cut_block(builder.slab_cell)
-        axis = np.array([0.0, 0.0, 1.0])
+        axis = np.array([0.0, 0.0, -1.0])
         slab, _ = rotated_slab(
             block, axis, builder.slab_cell, repetitions=(1, 1, 1), origin=origin
         )
@@ -2748,7 +2748,7 @@ class TestECPPatterns:
             commensurate=False,
             projection="finite",
         )
-        local = geometry.directions.reshape(-1, 3) @ zone_axis_rotation(axis).T
+        local = -geometry.directions.reshape(-1, 3) @ zone_axis_rotation(axis).T
         expected = ECP(potential, local, 30e3).build()
         assert np.allclose(pattern.array.ravel(), expected.array, rtol=1e-6)
 
@@ -2756,22 +2756,22 @@ class TestECPPatterns:
             ECPPattern(SILICON, EBSDGeometry(), (0, 0, 0), (6.0, 6.0, 4.0), 30e3)
 
     @pytest.mark.filterwarnings(PARTIAL)
-    def test_the_reference_is_the_ebsd_of_the_reversed_exit(self):
-        # GaN has no inversion centre, so the ECP along b equals the EBSD
-        # leaving along -b, and differs from the EBSD leaving along b.
+    def test_the_reference_is_the_ebsd_at_the_beam_energy(self):
+        # As EMsoft's master patterns: the ECP of the beam arriving from d is
+        # the EBSD leaving along d, the same waves through the same slabs. GaN
+        # has no inversion centre, so it differs from the EBSD leaving along -d.
         ecp = tiny_reference(GAN, cls=ECPReferencePattern, hemisphere="both").build()
         ebsd = tiny_reference(GAN, hemisphere="both").build()
         assert ecp.metadata["technique"] == "ECP"
         assert "backscatter_energy" not in ecp.metadata
+        assert np.array_equal(ecp.array, ebsd.array)
 
         directions = ecp.directions
         assert len(directions) > 10
-        ecp_values = ecp.interpolate_directions(directions)
-        assert np.allclose(
-            ecp_values, ebsd.interpolate_directions(-directions), rtol=2e-3
-        )
         assert not np.allclose(
-            ecp_values, ebsd.interpolate_directions(directions), rtol=2e-2
+            ecp.interpolate_directions(directions),
+            ebsd.interpolate_directions(-directions),
+            rtol=2e-2,
         )
 
     def test_projects_only_onto_its_own_geometry(self):

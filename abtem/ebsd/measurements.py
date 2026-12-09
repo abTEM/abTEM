@@ -644,7 +644,8 @@ class SphericalPattern(CopyMixin, EqualityMixin):
         """Project the pattern onto an EBSD detector or the beam directions of an ECP.
 
         Evaluates the pattern at the direction each pixel looks along, or for an
-        ECP each pixel's beam direction, rotated into the crystal frame. The
+        ECP the direction each pixel's beam arrives from, rotated into the
+        crystal frame. The
         values are a modulation about one, without the Monte Carlo background.
         With :meth:`~abtem.measurements.Images.poisson_noise`, ``total_dose`` is
         then the counts per pixel of a featureless specimen.
@@ -653,8 +654,7 @@ class SphericalPattern(CopyMixin, EqualityMixin):
         ----------
         geometry : EBSDGeometry or ECPGeometry
             The detector geometry of an EBSD pattern, or the beam directions of
-            an ECP. It must match :attr:`technique`, since the two read a
-            direction the opposite way round.
+            an ECP. It must match :attr:`technique`.
         euler : np.ndarray, optional
             Bunge Euler angles of the crystal, of shape ``(3,)`` or ``(N, 3)``
             for several orientations at once (default no rotation).

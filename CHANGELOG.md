@@ -225,9 +225,11 @@ Features:
 - Electron channelling patterns (ECP). `ECP` is the calculation of `EBSD` read the other way round: the wave is the
   incident beam, at the beam energy, and every atom is collected alike, so the ECP along `b` equals the EBSD of the
   electrons leaving along `-b`. The two share `BaseBackscatterYield`. `ECPGeometry` lays out the beam directions as
-  EMsoft's EMECP does (`thetac`, `npix`, even in the tangent of the angle). `ECPPattern` calculates one orientation's
-  pattern directly and `ECPReferencePattern` the pattern over the hemisphere, as `EBSDDetectorPattern` and
-  `EBSDReferencePattern` do for EBSD, with which they share `BaseOrientationPattern` and `BaseReferencePattern`.
+  EMsoft's EMECP does (`thetac`, `npix`, even in the tangent of the angle), each the direction the beam arrives from:
+  the beam travels into the sample, as in `EBSDDetectorPattern`, and an ECP pattern from `d` equals the EBSD pattern
+  leaving along `d` at the beam energy, as EMsoft's ECP and EBSD master patterns do. `ECPPattern` calculates one
+  orientation's pattern directly and `ECPReferencePattern` the pattern over the hemisphere, as `EBSDDetectorPattern`
+  and `EBSDReferencePattern` do for EBSD, with which they share `BaseOrientationPattern` and `BaseReferencePattern`.
   `SphericalPattern.project` takes an `ECPGeometry` for an ECP pattern and gives `ECPPatternImages`; `to_emsoft` writes
   an ECP pattern as EMsoft's ECP master pattern, which EMECP reads with its own Monte Carlo background, and
   `SphericalPattern.from_emsoft` reads EMsoft's EBSD and ECP master patterns. Every pattern records

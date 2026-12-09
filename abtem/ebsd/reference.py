@@ -155,17 +155,14 @@ class BaseReferencePattern(CopyMixin, EqualityMixin):
     """A hemisphere-wide reference pattern, tiled from zone-axis patches.
 
     The tiling of :class:`EBSDReferencePattern` and
-    :class:`ECPReferencePattern`, which differ in which way their waves travel
-    and so in the slab each patch is cut along. The parameters are those of
-    :class:`EBSDReferencePattern`.
+    :class:`ECPReferencePattern`. A direction ``d`` of the pattern points away
+    from the sample, so its wave travels along ``-d``: for EBSD the reciprocal
+    of the electrons leaving along ``d``, for ECP the beam arriving from ``d``.
+    The parameters are those of :class:`EBSDReferencePattern`.
     """
 
     #: The pattern, recorded as ``metadata["technique"]``.
     _technique: str
-    #: The direction of the wave of a pattern direction ``d``: ``-d`` for EBSD,
-    #: whose waves are the reciprocals of the electrons leaving along ``d``,
-    #: and ``d`` for ECP, whose waves are the beam.
-    _wave_sign: float
 
     def __init__(
         self,
@@ -442,14 +439,9 @@ class BaseReferencePattern(CopyMixin, EqualityMixin):
                 south = bool(centre[2] < 0.0)
                 sign = -1.0 if south else 1.0
 
-                # waves along wave_sign * d, in a slab cut along them
-                slab_axis = self._wave_sign * sign * centre
-                local = (
-                    self._wave_sign
-                    * sign
-                    * directions[indices]
-                    @ zone_axis_rotation(slab_axis).T
-                )
+                # waves along -d, in a slab cut along them
+                slab_axis = -sign * centre
+                local = -sign * directions[indices] @ zone_axis_rotation(slab_axis).T
                 keep = local[:, 2] > cutoff
                 local, indices = local[keep], indices[keep]
                 dropped += int(np.count_nonzero(~keep))
@@ -616,7 +608,6 @@ class EBSDReferencePattern(BaseReferencePattern):
     """
 
     _technique = "EBSD"
-    _wave_sign = -1.0
 
     def _engine(self, potential, detector: BackscatterDetector) -> EBSD:
         return EBSD(
@@ -641,11 +632,11 @@ class ECPReferencePattern(BaseReferencePattern):
 
     The channelling pattern of every beam direction, as EMsoft's ECP master
     pattern: the tiling of :class:`EBSDReferencePattern`, with the waves the
-    incident beam itself, at the beam energy. A direction ``b`` is the way the
-    beam travels in the crystal frame, so each patch is calculated in a slab
-    cut along its centre. The ECP along ``b`` equals the EBSD of the electrons
-    leaving along ``-b`` at the beam energy; for a crystal with an inversion
-    centre, also along ``b``.
+    incident beam itself, at the beam energy. A direction ``d`` is where the
+    beam arrives from, in the crystal frame: the beam travels along ``-d``, as
+    the reciprocal waves of EBSD do, and each patch is cut the same way. The ECP
+    from ``d`` therefore equals the EBSD leaving along ``d`` at the beam energy,
+    as EMsoft's ECP and EBSD master patterns are one calculation.
 
     Parameters
     ----------
@@ -658,13 +649,12 @@ class ECPReferencePattern(BaseReferencePattern):
 
     Notes
     -----
-    The ECP of a beam along ``-b`` equals that of the inverted crystal along
-    ``b``, so the southern hemisphere is calculated as the northern hemisphere
-    of the crystal inverted about the slab origin, as for EBSD.
+    The ECP from ``-d`` equals that of the inverted crystal from ``d``, so the
+    southern hemisphere is calculated as the northern hemisphere of the crystal
+    inverted about the slab origin, as for EBSD.
     """
 
     _technique = "ECP"
-    _wave_sign = 1.0
 
     def __init__(
         self,

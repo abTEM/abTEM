@@ -117,17 +117,15 @@ def _detector_patch(
 class BaseOrientationPattern(CopyMixin, EqualityMixin):
     """One orientation's pattern, calculated directly, pixel by pixel.
 
-    The tiling of :class:`EBSDDetectorPattern` and :class:`ECPPattern`, which
-    differ in which way their waves travel and so in the slab each patch is cut
-    along. The parameters are those of :class:`EBSDDetectorPattern`.
+    The tiling of :class:`EBSDDetectorPattern` and :class:`ECPPattern`. A
+    pixel's direction ``d`` points away from the sample, so its wave travels
+    along ``-d``: for EBSD the reciprocal of the electrons leaving along ``d``,
+    for ECP the beam arriving from ``d``. The parameters are those of
+    :class:`EBSDDetectorPattern`.
     """
 
     #: The pattern, recorded as ``metadata["technique"]``.
     _technique: str
-    #: The direction of the wave of a pixel direction ``d``: ``-d`` for EBSD,
-    #: whose waves are the reciprocals of the electrons leaving along ``d``,
-    #: and ``d`` for ECP, whose waves are the beam.
-    _wave_sign: float
 
     def __init__(
         self,
@@ -313,13 +311,9 @@ class BaseOrientationPattern(CopyMixin, EqualityMixin):
         try:
             for j, axis in enumerate(axes):
                 indices = np.where(owner == j)[0]
-                # waves along wave_sign * d, in a slab cut along them
-                slab_axis = self._wave_sign * axis
-                local = (
-                    self._wave_sign
-                    * directions[indices]
-                    @ zone_axis_rotation(slab_axis).T
-                )
+                # waves along -d, in a slab cut along them
+                slab_axis = -axis
+                local = -directions[indices] @ zone_axis_rotation(slab_axis).T
                 arguments = dict(
                     slab_axis=slab_axis,
                     local=local,
@@ -421,7 +415,6 @@ class EBSDDetectorPattern(BaseOrientationPattern):
     """
 
     _technique = "EBSD"
-    _wave_sign = -1.0
 
     @property
     def beam_direction(self) -> np.ndarray:
@@ -769,7 +762,6 @@ class ECPPattern(BaseOrientationPattern):
     """
 
     _technique = "ECP"
-    _wave_sign = 1.0
 
     def __init__(
         self,
