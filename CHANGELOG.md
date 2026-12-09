@@ -56,7 +56,7 @@ A feature release on top of 1.0.12. It contains all fixes of 1.0.11 and 1.0.12. 
 ### Dependencies
 
 - Minimum versions: `numpy>=2.1.2` (1.0.12: `>=2.0.0`, without 2.1.0 and 2.1.1). `matplotlib>=3.8.4` and `dask>=2025.1.0` are as in 1.0.12. `numba` is as in 1.0.12: `>=0.63.1` off macOS, and below 0.63 on Intel Macs, the last version with wheels there.
-- The `core-loss` extra is replaced by `gpaw` (`hankel` and `sympy`), and a new `all` extra installs every optional runtime dependency ([#329](https://github.com/abTEM/abTEM/pull/329), [#269](https://github.com/abTEM/abTEM/pull/269)). New `cuda12` and `cuda13` extras install CuPy for NVIDIA GPUs together with the CUDA libraries as pip wheels, so only a recent NVIDIA driver is needed ([#717](https://github.com/abTEM/abTEM/pull/717)). New `mps` extra for the Metal backend (macOS on arm64, torch 2.14 or later).
+- The `core-loss` extra is replaced by `gpaw` (`hankel` and `sympy`), and a new `all` extra installs `extra` and `gpaw` together, without the GPU extras below ([#329](https://github.com/abTEM/abTEM/pull/329), [#269](https://github.com/abTEM/abTEM/pull/269)). New `cuda12` and `cuda13` extras install CuPy for NVIDIA GPUs together with the CUDA libraries as pip wheels, so only a recent NVIDIA driver is needed ([#717](https://github.com/abTEM/abTEM/pull/717)). New `mps` extra for the Metal backend (macOS on arm64, torch 2.14 or later).
 
 ### Known issues
 
