@@ -116,9 +116,11 @@ def _warn_if_single_precision() -> None:
 
     message = (
         "Bloch waves are computed in single precision because the 'precision' "
-        "setting is 'float32'. Beams "
+        "setting is 'float32'. On the CPU, beams "
         "down to 1e-3 of the strongest typically agree with double precision to "
-        "within about 2e-4 relative, but weaker diffraction intensities may be "
+        "within about 2e-4 relative; on a GPU, where the eigenproblem is also "
+        "solved in single precision, the error grows with thickness, to a few "
+        "1e-3 at several thousand Å. Weaker diffraction intensities may be "
         "inaccurate, increasingly so for thick samples and many beams "
         "(scattering matrices are exponentiated in double precision "
         "regardless). Check the result against precision 'float64', e.g. with "
