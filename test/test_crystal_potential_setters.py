@@ -427,3 +427,14 @@ def test_waves_gpts_the_repetitions_do_not_divide_raise_on_a_default_grid(lazy):
 
     assert crystal.gpts == gpts
     assert crystal.grid.gpts_is_default
+
+
+def test_built_waves_and_match_grid_name_the_gpts_the_repetitions_do_not_divide():
+    crystal = _default_grid_crystal_of((3, 3, 1))
+    waves = abtem.PlaneWave(energy=100e3, extent=crystal.extent, gpts=(100, 100))
+
+    with pytest.raises(ValueError, match=r"\(100, 100\).*\(3, 3\)"):
+        waves.build(lazy=False).multislice(crystal)
+
+    with pytest.raises(ValueError, match=r"\(100, 100\).*\(3, 3\)"):
+        crystal.match_grid(waves)

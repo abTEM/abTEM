@@ -3255,8 +3255,10 @@ class CrystalPotential(_PotentialBuilder):
             and (gpts[1] % self.repetitions[1] == 0)
         ):
             raise ValueError(
-                "Number of grid points must be divisible by the number of potential"
-                " repetitions."
+                f"The gpts {tuple(gpts)} are not divisible by the lateral repetitions "
+                f"{tuple(self.repetitions[:2])} of the CrystalPotential: the number "
+                "of grid points must be divisible by the number of potential "
+                "repetitions."
             )
         unit_gpts = (
             gpts[0] // self._repetitions[0],
