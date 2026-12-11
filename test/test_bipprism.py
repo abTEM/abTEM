@@ -682,8 +682,13 @@ def test_prism_eels_vacuum_detector_normalization(interpolation, inelastic_crop,
 @pytest.mark.parametrize("reduction", ["beam_basis", "bipartite"])
 @pytest.mark.parametrize(
     "detector",
-    [abtem.WavesDetector(), abtem.PixelatedDetector(reciprocal_space=False)],
-    ids=["waves", "real-space-pixelated"],
+    [
+        abtem.WavesDetector(),
+        abtem.PixelatedDetector(reciprocal_space=False),
+        abtem.PixelatedDetector(max_angle="full", margin=3.0),
+        abtem.PixelatedDetector(max_angle="full", window_func="hann"),
+    ],
+    ids=["waves", "real-space-pixelated", "margin", "window-func"],
 )
 def test_single_channel_beam_basis_refuses_detectors_of_the_phase_or_real_space(
     detector, reduction
@@ -704,6 +709,78 @@ def test_single_channel_beam_basis_refuses_detectors_of_the_phase_or_real_space(
                 double_channel=False,
                 lazy=lazy,
             )
+
+
+def _off_centre_vacuum_eels_setup():
+    # A site away from the cell centre and a transition with a p-like part, so that
+    # the window around the site and the cell frame differ, and so do the fields
+    # of a frame-dependent detection.
+    gpts, extent, energy = (32, 32), (16.0, 16.0), 100e3
+    pot = abtem.PotentialArray(
+        np.zeros((1, *gpts)), slice_thickness=(1.0,), extent=extent
+    )
+    atoms = ase.Atoms(
+        "Si", positions=[(5.0, 11.0, 0.5)], cell=(*extent, 1.0), pbc=True
+    )
+    fy, fx = (np.fft.fftfreq(n, e / n) for n, e in zip(gpts, extent))
+    transition = np.exp(-2 * (fy[:, None] ** 2 + fx[None, :] ** 2)) * (
+        1 + 2j * fx[None, :]
+    )
+    tp = TransitionPotentialArray(
+        Z=14,
+        array=transition[None].astype(np.complex128),
+        energy=energy,
+        extent=extent,
+        ensemble_axes_metadata=[OrdinalAxis(values=(0,))],
+    )
+    sm = abtem.SMatrix(
+        potential=pot, energy=energy, semiangle_cutoff=20, downsample=False
+    )
+    scan = abtem.CustomScan([(8.0, 8.0), (4.0, 6.0), (12.0, 3.0)])
+    return sm, tp, scan, atoms
+
+
+@pytest.mark.float64
+@pytest.mark.parametrize(
+    "detector",
+    [
+        abtem.PixelatedDetector(max_angle="full"),
+        abtem.PixelatedDetector(max_angle="full", resample=(0.1, 0.1)),
+        abtem.AnnularDetector(0, 20),
+        abtem.FlexibleAnnularDetector(step_size=5.0),
+        abtem.SegmentedDetector(2, 2, inner=0, outer=20),
+        abtem.SpectralSlitDetector(width=2.0, q_max=20),
+    ],
+    ids=["pixelated", "resampled", "annular", "flexible", "segmented", "slit"],
+)
+def test_single_channel_beam_basis_agrees_with_real_space_for_an_off_centre_site(
+    detector,
+):
+    # The detectors the single-channel beam basis serves read reciprocal-space
+    # intensities, which do not depend on the frame of the field: away from the
+    # cell centre they agree with the real-space reduction as at the centre.
+    sm, tp, scan, atoms = _off_centre_vacuum_eels_setup()
+
+    def run(reduction):
+        result = sm.transition_potential_scan(
+            tp,
+            scan=scan,
+            detectors=detector,
+            sites=atoms,
+            reduction=reduction,
+            double_channel=False,
+            lazy=False,
+        )
+        return asnumpy(result.array)
+
+    with abtem.config.set({"precision": "float64"}):
+        expected = run("real_space")
+        actual = run("beam_basis")
+    assert expected.dtype == np.float64
+    assert np.abs(expected).max() > 0
+    np.testing.assert_allclose(
+        actual, expected, rtol=0, atol=1e-12 * np.abs(expected).max()
+    )
 
 
 def test_beam_basis_still_serves_every_detector_where_the_frame_is_irrelevant():
