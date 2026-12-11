@@ -365,8 +365,9 @@ Dependencies:
 Bugfixes:
 
 - Fixes from the review of the 1.1.0 release ([PR #721](https://github.com/abTEM/abTEM/pull/721)):
-  - Single-channel beam-basis PRISM-EELS refuses a `WavesDetector` and a real-space `PixelatedDetector`, whose
-    frame it does not return to the cell; use `double_channel=True` or `reduction="real_space"` for them
+  - Single-channel beam-basis PRISM-EELS refuses a `WavesDetector`, a real-space `PixelatedDetector` and a
+    `PixelatedDetector` with `margin` or `window_func`, which read or crop the field in a frame it does not return
+    to the cell; use `double_channel=True` or `reduction="real_space"` for them
   - abTEM keys in dask configuration files (`~/.config/dask`, `$DASK_CONFIG`, `$DASK_ROOT_CONFIG`) are named in a
     `FutureWarning` at import, since abTEM no longer reads them
   - The CUDA radial interpolation of the finite-projection potential is launched in chunks of at most 65535 atoms,
