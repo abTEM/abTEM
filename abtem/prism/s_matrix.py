@@ -6082,9 +6082,11 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
             two grids quantize detector edges differently. Results can then
             differ by a few percent when an edge lies on the bright-field disk edge.
             The single-channel beam-basis reduction (``double_channel=False``) raises
-            a ``NotImplementedError`` for a ``WavesDetector`` and for a
-            ``PixelatedDetector`` in real space, whose frame it does not return to
-            the cell; use ``double_channel=True`` or ``"real_space"`` for them.
+            a ``NotImplementedError`` for a ``WavesDetector``, a ``PixelatedDetector``
+            in real space and a ``PixelatedDetector`` with ``margin`` or
+            ``window_func``, which read or crop the field in a frame it does not
+            return to the cell; use ``double_channel=True`` or ``"real_space"`` for
+            them.
         partitions_s1, partitions_s2 : int or None, optional
             BiP-PRISM (paper Alg. 5) beam partitioning: build ``S1`` (aperture) and
             ``S2`` (detector) on sparse hex-ring parent beams with this many radial
