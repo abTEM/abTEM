@@ -555,7 +555,9 @@ def test_bipprism_s2_vacuum_columns(monkeypatch, thicknesses, device):
         cols = np.rint(targets[:, 1] * extent[1]).astype(int) % gpts[1]
         phase = np.ones(len(targets), dtype=complex)
         for dz in thicknesses[1:]:
-            phase *= _free_space_propagator_array(-dz, gpts, (1., 1.), 100e3, "cpu")[rows, cols]
+            phase *= _free_space_propagator_array(-dz, gpts, (1., 1.), 100e3, "cpu")[
+                rows, cols
+            ]
         carrier = np.exp(2j * np.pi * (
             targets[:, 0, None, None] * iy[None, :, None]
             + targets[:, 1, None, None] * ix[None, None, :])) / np.prod(gpts)

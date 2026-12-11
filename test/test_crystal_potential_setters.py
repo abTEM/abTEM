@@ -393,9 +393,7 @@ def test_a_crystal_of_a_default_grid_takes_the_waves_sampling_in_whole_units(laz
     # and the waves follow the crystal.
     crystal = _default_grid_crystal_of((3, 3, 1))
 
-    waves = abtem.PlaneWave(energy=100e3, sampling=0.05).multislice(
-        crystal, lazy=lazy
-    )
+    waves = abtem.PlaneWave(energy=100e3, sampling=0.05).multislice(crystal, lazy=lazy)
 
     assert crystal.gpts == (327, 327)
     assert crystal.potential_unit.gpts == (109, 109)
