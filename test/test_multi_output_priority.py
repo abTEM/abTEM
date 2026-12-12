@@ -68,7 +68,7 @@ class _Scheduler(distributed.diagnostics.plugin.SchedulerPlugin):
             self.peak = max(self.peak, held)
 
 
-def _scan(device, detectors):
+def _scan(device, detectors, gpts=(4, 4)):
     atoms = ase.build.mx2("WSe2", vacuum=2) * (2, 1, 1)
     frozen_phonons = abtem.FrozenPhonons(
         atoms, num_configs=4, sigmas=0.08, seed=1, ensemble_mean=False
@@ -78,13 +78,18 @@ def _scan(device, detectors):
     )
     probe = abtem.Probe(energy=60e3, semiangle_cutoff=20, device=device)
     scan = abtem.GridScan(
-        (0, 0), (1, 1), gpts=(4, 4), fractional=True, potential=potential
+        (0, 0), (1, 1), gpts=gpts, fractional=True, potential=potential
     )
     return probe.scan(potential, scan=scan, detectors=detectors, max_batch=2)
 
 
 def _haadf_and_waves(device):
-    return _scan(device, [abtem.AnnularDetector(40, 90), abtem.WavesDetector()])
+    # 4 configurations x 32 positions in batches of 2: 64 packed blocks.
+    return _scan(
+        device,
+        [abtem.AnnularDetector(40, 90), abtem.WavesDetector()],
+        gpts=(8, 4),
+    )
 
 
 @pytest.fixture(params=["cpu", gpu])
@@ -121,10 +126,24 @@ def test_a_single_output_block_is_not_annotated(cluster):
 
 
 def test_packed_blocks_are_released_as_they_are_extracted(cluster):
-    """With a HAADF detector next to a WavesDetector, the distributed scheduler held
-    15-20 of the 32 packed blocks at once (2 CPU workers, 6 runs) without the extract
-    priority, and 3-4 with it. The bound is per worker: a block being extracted and one
-    being computed."""
+    """With a HAADF detector next to a WavesDetector, the extract priority keeps the
+    number of packed blocks held at once per worker: ideally a block being extracted
+    and one being computed, plus whatever the scheduler has not released yet.
+
+    Peaks of the 64 blocks on 2 CPU workers (M-series Mac, 8 cores):
+
+    ===================================  ===============  ================
+    runs                                 with priority    without priority
+    ===================================  ===============  ================
+    alone                                4                38-57
+    24 at once (3x oversubscribed)       4-8              16-60
+    ===================================  ===============  ================
+
+    Without the priority the peak grows with the number of blocks; with it, mainly with
+    the load. With 32 blocks the two came within a few blocks of each other under load:
+    3-6 with the priority here and 7 on a macOS CI runner, against 10-28 without. The
+    old bound of 3 per worker failed that CI run. With 64 blocks the bound sits between
+    the two, at 6 per worker."""
     device, n_workers, _, plugin = cluster
 
     def elastic_and_total():
@@ -144,8 +163,8 @@ def test_packed_blocks_are_released_as_they_are_extracted(cluster):
     # blocks themselves stay unprioritized.
     assert plugin.priorities["_extract_blockwise_multi_output"] == {-_EXTRACT_PRIORITY}
     assert plugin.priorities["apply_transform"] == {0}
-    assert plugin.total == 32
-    assert plugin.peak <= 3 * n_workers
+    assert plugin.total == 64
+    assert plugin.peak <= 6 * n_workers, plugin.peak
     with warnings.catch_warnings():
         # Older dask (e.g. 2025.3) warns about a local scheduler while the
         # fixture's client is active.
