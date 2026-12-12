@@ -160,10 +160,16 @@ class AxisMetadata:
         )
 
     def _to_blocks(self, chunks):
-        # Mirrors the `hasattr(axis, "__getitem__")` fallback of
-        # `ArrayObject._partition_ensemble_axes_metadata`: an axis whose metadata
-        # depends on the range it covers (e.g. the offset of `LinearAxis`) defines
-        # `__getitem__`, otherwise each block gets an identical copy.
+        # Mirrors `ArrayObject._partition_ensemble_axes_metadata`'s
+        # `axis[slic] if hasattr(axis, "__getitem__") else axis.copy()`
+        # fallback. Any axis whose metadata depends on WHICH range of the
+        # array it covers (e.g. LinearAxis's offset) must define
+        # __getitem__ to shift that dependent state per block -- without it,
+        # every block silently gets an identical copy of the GLOBAL axis,
+        # including state that is only valid for the first block.
+        # `OrdinalAxis` overrides this method directly rather than relying
+        # on the fallback, since its `values` tuple needs no per-block
+        # adjustment beyond slicing, which `__getitem__` already does.
         arr = np.empty((len(chunks[0]),), dtype=object)
         has_getitem = hasattr(self, "__getitem__")
         for i, slic in iterate_chunk_ranges(chunks):
@@ -247,32 +253,72 @@ class LinearAxis(AxisMetadata):
         )
 
     def __getitem__(self, item):
-        # Only the offset depends on the range. Slices that cannot be represented by
-        # shifting it raise TypeError, for which indexing falls back to a plain copy.
-        if isinstance(item, tuple) and len(item) == 1:
+        """Return the axis restricted to a contiguous sub-range, with `offset`
+        shifted to match.
+
+        Without this, `_partition_ensemble_axes_metadata` (dask ensemble
+        partitioning) falls back to `hasattr(axis, "__getitem__")` being
+        False and uses `axis.copy()` instead: every chunk gets an identical
+        copy of the GLOBAL axis, including its global `offset`, regardless
+        of which chunk it actually is. A `LinearAxis` (offset + sampling)
+        does not store its own length, so unlike `OrdinalAxis.__getitem__`
+        (which slices an explicit `values` tuple), only `offset` needs to
+        change here -- the number of points continues to come from the
+        array's own shape wherever this axis is used.
+
+        Only a non-negative integer or a slice with a step of one, a non-negative
+        start and a stop not before it (empty for an axis of length 0) -- which
+        is all `iterate_chunk_ranges` chunk partitioning ever produces -- is
+        represented. Any other slice, a negative integer, and any index that is
+        neither an integer nor a slice, raises TypeError rather than silently
+        returning an axis with the wrong offset.
+        Indexing an array object goes through `_index_ensemble_axis`, which
+        knows the length of the axis and so also handles strides, negative
+        bounds, reversed slices and index arrays.
+        """
+
+        kwargs = dataclasses.asdict(self)
+
+        # `iterate_chunk_ranges` always yields a tuple of slices, one per
+        # axis, even when partitioning a single axis on its own (as
+        # `_to_blocks` does) -- numpy's indexing unwraps a length-1 tuple to
+        # its element automatically, which is what makes this transparent
+        # for `OrdinalAxis` (a plain array index); do the same here.
+        if isinstance(item, tuple):
+            if len(item) != 1:
+                raise TypeError(
+                    f"{type(self).__name__} indices must be a single "
+                    f"int/slice or a length-1 tuple of one, got {item!r}"
+                )
             item = item[0]
 
         if isinstance(item, Number):
-            start, stop = item, item + 1
-        elif isinstance(item, slice) and item.step in (None, 1):
-            start, stop = item.start or 0, item.stop
+            if item < 0:
+                raise TypeError(
+                    f"{type(self).__name__} does not support a negative "
+                    f"integer, got {item}"
+                )
+            start = item
+        elif isinstance(item, slice):
+            if item.step not in (None, 1):
+                raise TypeError(
+                    f"{type(self).__name__} does not support a strided "
+                    f"slice, got step={item.step}"
+                )
+            start = item.start or 0
+            if start < 0 or (item.stop is not None and item.stop < start):
+                raise TypeError(
+                    f"{type(self).__name__} does not support a negative "
+                    f"or reversed slice, got {item}"
+                )
         else:
             raise TypeError(
-                f"{type(self).__name__} indices must be an int or a slice with unit "
-                f"step, got {item!r}"
+                f"{type(self).__name__} indices must be an int or a simple "
+                f"positive-step slice, got {type(item).__name__}"
             )
 
-        # An empty slice (stop equal to start) is represented: a lazy ensemble axis of
-        # length 0 partitions into `slice(0, 0)`.
-        if start < 0 or (stop is not None and stop < start):
-            raise TypeError(
-                f"{type(self).__name__} does not support the negative or reversed "
-                f"index {item!r}"
-            )
-
-        new_axis = self.copy()
-        new_axis.offset = self.offset + start * self.sampling
-        return new_axis
+        kwargs["offset"] = self.offset + start * self.sampling
+        return self.__class__(**kwargs)
 
     def to_ordinal_axis(self, n):
         values = tuple(self.coordinates(n))
@@ -570,6 +616,21 @@ class TiltAxis(OrdinalAxis):
 
 
 @dataclass(eq=False, repr=False, unsafe_hash=True)
+class SpinAxis(OrdinalAxis):
+    """
+    Labeled axis holding the two components of a spinor wave function.
+
+    The two components are mixed by the Pauli multislice solver, unlike
+    ordinary ensemble axes whose members evolve independently, so this
+    axis must never be split across dask chunks. Locate it by isinstance,
+    never by position.
+    """
+
+    label: str = "spin"
+    values: tuple = ("up", "down")
+
+
+@dataclass(eq=False, repr=False, unsafe_hash=True)
 class ThicknessAxis(NonLinearAxis):
     label: str = "thickness"
     units: str = "Å"
@@ -578,6 +639,59 @@ class ThicknessAxis(NonLinearAxis):
 @dataclass(eq=False, repr=False, unsafe_hash=True)
 class ParameterAxis(NonLinearAxis):
     label: str = ""
+
+
+@dataclass(eq=False, repr=False, unsafe_hash=True)
+class EnergyAxis(NonLinearAxis):
+    label: str = "Energy"
+    units: str = "eV"
+
+    def item_metadata(self, item, metadata=None):
+        # Use the lowercase "energy" key to match the metadata convention used
+        # everywhere else in the codebase (metadata["energy"]).  The inherited
+        # OrdinalAxis implementation would use self.label ("Energy") which would
+        # silently miss all lookups that check for "energy".
+        return {"energy": self.values[item]}
+
+    def format_title(
+        self, formatting: Optional[str] = None, include_label: bool = True, **kwargs
+    ) -> str:
+        """Format title displaying energy in keV regardless of stored eV units."""
+        if formatting is None:
+            formatting = ".3g"
+        value_kev = self.values[0] / 1000.0
+        formatted = f"{value_kev:>{formatting}}"
+        if include_label:
+            return f"{self.label} = {formatted} keV"
+        else:
+            return f"{formatted} keV"
+
+
+@dataclass(eq=False, repr=False, unsafe_hash=True)
+class EnergyLossAxis(NonLinearAxis):
+    """Ensemble axis for energy loss (e.g. phonon/TDS or EELS), distinct from
+    the accelerating beam :class:`.EnergyAxis` so the two never collide in
+    metadata or in code that pattern-matches on ``isinstance(ax, EnergyAxis)``.
+    """
+
+    label: str = "energy loss"
+    units: str = "eV"
+
+    def item_metadata(self, item, metadata=None):
+        return {"energy_loss": self.values[item]}
+
+    def format_title(
+        self, formatting: Optional[str] = None, include_label: bool = True, **kwargs
+    ) -> str:
+        """Format title displaying energy loss in meV."""
+        if formatting is None:
+            formatting = ".3g"
+        value_meV = self.values[0] * 1000.0
+        formatted = f"{value_meV:>{formatting}}"
+        if include_label:
+            return f"{self.label} = {formatted} meV"
+        else:
+            return f"{formatted} meV"
 
 
 @dataclass(eq=False, repr=False, unsafe_hash=True)
@@ -699,67 +813,82 @@ def _distribution_axis_weights(distribution: Any) -> Optional[tuple[float, ...]]
     return tuple(float(weight) for weight in weights)
 
 
-def _increasing_run(item: Any, n: int) -> Optional[range]:
-    """The members of an axis of length `n` that `item` selects, as a range with a
-    positive step, if `item` is a slice with a positive step or a one-dimensional
-    index array selecting evenly increasing members; otherwise None."""
-    if isinstance(item, slice):
-        run = range(n)[item]
-        return run if run.step > 0 else None
-
-    if not isinstance(item, (list, np.ndarray)) or np.ndim(item) != 1:
-        return None
-
-    indices = np.arange(n)[np.asarray(item)]
-    if len(indices) == 0:
-        return None
-
-    step = int(indices[1] - indices[0]) if len(indices) > 1 else 1
-    if step <= 0:
-        return None
-
-    run = range(int(indices[0]), int(indices[-1]) + 1, step)
-    return run if np.array_equal(indices, run) else None
+def _scan_run_axis(axis: ScanAxis, run: range) -> ScanAxis:
+    """The scan axis of the members `run` of `axis`, an evenly spaced run in either
+    direction. A run of fewer than two members has no direction, so its sampling is
+    positive and a single position is never a reversed scan."""
+    sampling = axis.sampling * run.step
+    if len(run) < 2:
+        sampling = abs(sampling)
+    # an empty reversed range starts at the stop, which can be -1
+    return dataclasses.replace(
+        axis, offset=axis.offset + max(run.start, 0) * axis.sampling, sampling=sampling
+    )
 
 
 def _index_ensemble_axis(axis: AxisMetadata, item: Any, n: int) -> AxisMetadata:
-    """The metadata of an ensemble axis of length `n` indexed by `item`.
+    """The metadata of an ensemble axis of length `n` indexed by `item`, a slice or
+    an integer or boolean index array. A linear axis raises `IndexError` for an index
+    array of more than one dimension.
 
-    On a linear axis, a slice with a positive step (negative bounds included) and a
-    one-dimensional index array selecting evenly increasing members are represented
-    exactly by an axis of the same class: the first member selected gives the offset
-    and the step scales the sampling. A `ReciprocalSpaceAxis` keeps its class this
-    way only for a step of one and with ``fftshift=True``, since it rounds its offset
-    to a whole multiple of its sampling. Any other item is passed to the axis's own
-    ``__getitem__``. Where that raises TypeError, a linear axis becomes an
-    `OrdinalAxis` of the coordinates of the selected members, and any other axis,
-    a `ScanAxis` included, is copied whole.
+    A slice selecting every member gives a copy of the axis. Any other slice with a
+    positive step is represented exactly by an axis of the same class, except that
+    a `ReciprocalSpaceAxis` keeps its class only for a step of one and only with
+    ``fftshift=True`` (with ``fftshift=False`` its coordinates are not linear in
+    storage order). On a `ScanAxis`, an index array selecting evenly spaced members
+    is treated as the equivalent slice, and so is a slice with a negative step: it
+    lists the same positions from the last, so the axis keeps its class with the
+    first selected member as its offset and a negative sampling. Every other slice
+    and index array give a `NonLinearAxis` with the selected coordinates.
     """
-    if isinstance(axis, LinearAxis):
-        run = _increasing_run(item, n)
-        if isinstance(axis, ReciprocalSpaceAxis) and run is not None:
-            if run.step != 1 or not axis.fftshift:
-                run = None
+    if not isinstance(axis, LinearAxis):
+        return axis[item].copy() if hasattr(axis, "__getitem__") else axis.copy()
 
-        if run is not None:
+    if np.ndim(item) > 1:
+        raise IndexError(
+            f"{type(axis).__name__} '{axis.label}' cannot be indexed with an index "
+            f"array of {np.ndim(item)} dimensions (such as the arrays of `np.ix_`): "
+            f"index one axis at a time."
+        )
+
+    # scan reductions find their scan axes by class, so an index array that a
+    # slice could express keeps a scan axis as the slice does
+    if isinstance(axis, ScanAxis) and not isinstance(item, slice):
+        indices = np.arange(n)[item]
+        step = int(indices[1] - indices[0]) if len(indices) > 1 else 1
+        if len(indices) and step != 0:
+            run = range(int(indices[0]), int(indices[-1]) + step, step)
+            if np.array_equal(indices, run):
+                return _scan_run_axis(axis, run)
+
+    if isinstance(item, slice):
+        indices = range(n)[item]
+        if indices == range(n):
+            return axis.copy()
+
+        # a ReciprocalSpaceAxis rounds its offset to a whole multiple of its sampling,
+        # which a slice with a step does not keep
+        if isinstance(axis, ReciprocalSpaceAxis):
+            exact = indices.step == 1 and axis.fftshift
+        else:
+            # a reversed scan lists the same positions from the last: its offset is
+            # the first member selected and its sampling is negative
+            exact = indices.step > 0 or isinstance(axis, ScanAxis)
+        if exact:
+            if isinstance(axis, ScanAxis):
+                return _scan_run_axis(axis, indices)
             return dataclasses.replace(
                 axis,
-                offset=axis.offset + run.start * axis.sampling,
-                sampling=axis.sampling * run.step,
+                offset=axis.offset + indices.start * axis.sampling,
+                sampling=axis.sampling * indices.step,
             )
 
-    try:
-        return axis[item].copy()
-    except TypeError:
-        if isinstance(axis, LinearAxis) and not isinstance(axis, ScanAxis):
-            # a reversed or otherwise irregular selection of a linear axis is not
-            # linear: keep the coordinates of the members instead of the whole axis.
-            # A scan axis stays one (the reductions find the scan by its class).
-            try:
-                return axis.to_ordinal_axis(n)[item].copy()
-            except (TypeError, IndexError):
-                pass
-        return axis.copy()
+    kwargs = {
+        field.name: getattr(axis, field.name)
+        for field in dataclasses.fields(AxisMetadata)
+    }
+    values = tuple(float(value) for value in np.asarray(axis.coordinates(n))[item])
+    return NonLinearAxis(values=values, **kwargs)
 
 
 def axis_to_dict(axis: AxisMetadata):

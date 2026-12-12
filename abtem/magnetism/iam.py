@@ -18,7 +18,7 @@ from abtem.core.energy import energy2sigma
 from abtem.core.grid import coordinate_grid
 from abtem.core.utils import get_dtype
 from abtem.inelastic.phonons import BaseFrozenPhonons
-from abtem.integrals import cutoff_taper
+from abtem.integrals import FieldIntegrator, cutoff_taper
 from abtem.magnetism.parametrizations import LyonParametrization
 from abtem.potentials.iam import (
     BaseField,
@@ -257,7 +257,38 @@ def interpolate(array_out, array_in, position, sampling_out, sampling_in):
             )
 
 
-@jit(nopython=True, fastmath=True, nogil=True, cache=True)
+@jit(nopython=True, nogil=True, cache=True)
+def _table_position(integral_limits, limit):
+    """The node below `limit` on the uniform grid `integral_limits` of a cumulative
+    integral table, and the fraction of the way to the next node, clamped to the
+    table."""
+    n = len(integral_limits)
+    step = (integral_limits[n - 1] - integral_limits[0]) / (n - 1)
+    x = (limit - integral_limits[0]) / step
+    if x <= 0.0:
+        return 0, 0.0
+    if x >= n - 1:
+        return n - 2, 1.0
+    k = min(int(np.floor(x)), n - 2)
+    return k, x - k
+
+
+@jit(nopython=True, nogil=True, cache=True)
+def _table_difference(table, i, wi, j, wj):
+    """The cumulative integral `table` (nodes along its first axis) from the
+    position (i, wi) to the position (j, wj), linearly interpolated between nodes.
+
+    The integral is interpolated, not snapped to the nearest node, so that it is
+    continuous in the limits: a limit halfway between two nodes would otherwise
+    move a whole node interval of the integral between neighbouring slices on one
+    ulp, and the slices of a cell add up to the integral through it.
+    """
+    upper = table[j] * (1.0 - wj) + table[j + 1] * wj
+    lower = table[i] * (1.0 - wi) + table[i + 1] * wi
+    return upper - lower
+
+
+@jit(nopython=True, nogil=True, cache=True)
 def interpolate_quasi_dipole_field_projections(
     magnetic_field,
     sampling,
@@ -270,21 +301,20 @@ def interpolate_quasi_dipole_field_projections(
     B,
 ):
     # B is a caller-allocated (3, tables.shape[2], tables.shape[3]) scratch
-    # buffer, fully overwritten every iteration below: np.zeros inside @jit
-    # fails to type on some numba/numpy pairings.
+    # buffer, fully overwritten every iteration below: some numba/numpy
+    # pairings fail to type numba's internal np.zeros -> np.empty lowering
+    # inside @njit, so it can't be allocated in here.
     for position, magnetic_moment in zip(positions, magnetic_moments):
-        shifted_limits = slice_limits - position[2]
-        i = np.argmin(np.abs(integral_limits - shifted_limits[0]))
-        j = np.argmin(np.abs(integral_limits - shifted_limits[1]))
-        j = min(tables.shape[1] - 1, j)
+        i, wi = _table_position(integral_limits, slice_limits[0] - position[2])
+        j, wj = _table_position(integral_limits, slice_limits[1] - position[2])
 
-        b1xxi = tables[0, j] - tables[0, i]
+        b1xxi = _table_difference(tables[0], i, wi, j, wj)
         b1yyi = b1xxi.T
-        b1xyi = tables[1, j] - tables[1, i]
-        b1xzi = tables[2, j] - tables[2, i]
+        b1xyi = _table_difference(tables[1], i, wi, j, wj)
+        b1xzi = _table_difference(tables[2], i, wi, j, wj)
         b1yzi = b1xzi.T
-        b1zzi = tables[3, j] - tables[3, i]
-        b2i = tables[4, j] - tables[4, i]
+        b1zzi = _table_difference(tables[3], i, wi, j, wj)
+        b2i = _table_difference(tables[4], i, wi, j, wj)
 
         B[0] = (
             (b1xxi + b2i) * magnetic_moment[0]
@@ -309,7 +339,7 @@ def interpolate_quasi_dipole_field_projections(
     return magnetic_field
 
 
-@jit(nopython=True, fastmath=True, nogil=True, cache=True)
+@jit(nopython=True, nogil=True, cache=True)
 def interpolate_quasi_dipole_vector_field_projections(
     magnetic_field,
     sampling,
@@ -322,17 +352,16 @@ def interpolate_quasi_dipole_vector_field_projections(
     A,
 ):
     # A is a caller-allocated (3, tables.shape[2], tables.shape[3]) scratch
-    # buffer, fully overwritten every iteration below: np.zeros inside @jit
-    # fails to type on some numba/numpy pairings.
+    # buffer, fully overwritten every iteration below: some numba/numpy
+    # pairings fail to type numba's internal np.zeros -> np.empty lowering
+    # inside @njit, so it can't be allocated in here.
     for position, magnetic_moment in zip(positions, magnetic_moments):
-        shifted_limits = slice_limits - position[2]
-        i = np.argmin(np.abs(integral_limits - shifted_limits[0]))
-        j = np.argmin(np.abs(integral_limits - shifted_limits[1]))
-        j = min(tables.shape[1] - 1, j)
+        i, wi = _table_position(integral_limits, slice_limits[0] - position[2])
+        j, wj = _table_position(integral_limits, slice_limits[1] - position[2])
 
-        Ix = tables[0, j] - tables[0, i]
+        Ix = _table_difference(tables[0], i, wi, j, wj)
         Iy = Ix.T
-        Iz = tables[1, j] - tables[1, i]
+        Iz = _table_difference(tables[1], i, wi, j, wj)
 
         A[0] = magnetic_moment[1] * Iz - magnetic_moment[2] * Iy
         A[1] = magnetic_moment[2] * Ix - magnetic_moment[0] * Iz
@@ -343,7 +372,14 @@ def interpolate_quasi_dipole_vector_field_projections(
     return magnetic_field
 
 
-class QuasiDipoleProjections:
+class QuasiDipoleProjections(FieldIntegrator):
+    # _tables is a cache populated lazily by get_integral_table, one entry
+    # per (element, precision) on first use -- incidental state, never identity, same
+    # reasoning as _DeviceArrayCache.__eq__ (integrals.py) and Potential's
+    # _sliced_atoms exclusion. Without this, a used integrator stops
+    # comparing equal to an identical fresh one once anything is cached.
+    _eq_exclude = ("_tables",)
+
     def __init__(
         self,
         interpolation_func,
@@ -354,6 +390,7 @@ class QuasiDipoleProjections:
         sampling: float = 0.1,
         slice_thickness: float = 0.1,
     ):
+        super().__init__(periodic=False, finite=True)
         self._parametrization = LyonParametrization()
         self._cutoff = cutoff
         self._step_size = integration_steps
@@ -383,13 +420,8 @@ class QuasiDipoleProjections:
     def parametrization(self):
         return self._parametrization
 
-    @property
-    def finite(self):
-        return True
-
-    @property
-    def periodic(self):
-        return False
+    # finite/periodic come from FieldIntegrator, backed by _finite/_periodic
+    # set via super().__init__(periodic=False, finite=True) above.
 
     @property
     def sampling(self):
@@ -445,7 +477,7 @@ class QuasiDipoleProjections:
 
             integral_limits = self._slice_limits(symbol)
             tables = self.get_integral_table(symbol)
-            scratch = np.zeros((3, tables.shape[2], tables.shape[3]))
+            scratch = np.zeros((3, tables.shape[2], tables.shape[3]), dtype=tables.dtype)
 
             self._interpolation_func(
                 array,
@@ -636,6 +668,7 @@ class MagneticFieldArray(BaseMagneticField, FieldArray):
     ):
         if metadata is None:
             metadata = {}
+        # Each slice is the field integrated through the slice, in tesla times Å.
         metadata = {"label": "magnetic field", "units": "ÅT", **metadata}
         super().__init__(
             array=array,
@@ -672,6 +705,8 @@ class VectorPotentialArray(BaseVectorPotential, FieldArray):
     ):
         if metadata is None:
             metadata = {}
+        # Each slice is the vector potential (in Å T) integrated through the
+        # slice, in Å² T.
         metadata = {"label": "vector potential", "units": "Å²T", **metadata}
         super().__init__(
             array=array,
@@ -707,6 +742,14 @@ class VectorPotentialArray(BaseVectorPotential, FieldArray):
 
 
 class MagneticField(_FieldBuilderFromAtoms, BaseMagneticField):
+    """
+    The magnetic field of a set of atoms in the independent atom model.
+
+    `gpts`, `sampling`, `slice_thickness`, `num_slices` and `commensurate` choose
+    the grid and the slices as for `abtem.Potential`, so a `Potential` given the
+    same atoms and the same arguments has the same grid and slices.
+    """
+
     _exclude_from_copy = ("parametrization",)
 
     def __init__(
@@ -714,7 +757,7 @@ class MagneticField(_FieldBuilderFromAtoms, BaseMagneticField):
         atoms: Atoms | BaseFrozenPhonons,
         gpts: Optional[int | tuple[int, int]] = None,
         sampling: Optional[float | tuple[float, float]] = None,
-        slice_thickness: float | tuple[float, ...] = 1,
+        slice_thickness: Optional[float | tuple[float, ...]] = None,
         parametrization: str = "lyon",
         exit_planes: Optional[int | tuple[int, ...]] = None,
         plane: str
@@ -724,6 +767,8 @@ class MagneticField(_FieldBuilderFromAtoms, BaseMagneticField):
         periodic: bool = True,
         integrator=None,
         device: Optional[str] = None,
+        num_slices: Optional[int] = None,
+        commensurate: bool = True,
     ):
         if integrator is None:
             integrator = QuasiDipoleMagneticFieldProjections(
@@ -743,10 +788,20 @@ class MagneticField(_FieldBuilderFromAtoms, BaseMagneticField):
             box=box,
             periodic=periodic,
             integrator=integrator,
+            num_slices=num_slices,
+            commensurate=commensurate,
         )
 
 
 class VectorPotential(_FieldBuilderFromAtoms, BaseVectorPotential):
+    """
+    The magnetic vector potential of a set of atoms in the independent atom model.
+
+    `gpts`, `sampling`, `slice_thickness`, `num_slices` and `commensurate` choose
+    the grid and the slices as for `abtem.Potential`, so a `Potential` given the
+    same atoms and the same arguments has the same grid and slices.
+    """
+
     _exclude_from_copy = ("parametrization",)
 
     def __init__(
@@ -754,7 +809,7 @@ class VectorPotential(_FieldBuilderFromAtoms, BaseVectorPotential):
         atoms: Atoms | BaseFrozenPhonons,
         gpts: Optional[int | tuple[int, int]] = None,
         sampling: Optional[float | tuple[float, float]] = None,
-        slice_thickness: float | tuple[float, ...] = 1,
+        slice_thickness: Optional[float | tuple[float, ...]] = None,
         parametrization: str = "lyon",
         exit_planes: Optional[int | tuple[int, ...]] = None,
         plane: str
@@ -764,6 +819,8 @@ class VectorPotential(_FieldBuilderFromAtoms, BaseVectorPotential):
         periodic: bool = True,
         integrator=None,
         device: Optional[str] = None,
+        num_slices: Optional[int] = None,
+        commensurate: bool = True,
     ):
         if integrator is None:
             integrator = QuasiDipoleVectorPotentialProjections(
@@ -783,4 +840,6 @@ class VectorPotential(_FieldBuilderFromAtoms, BaseVectorPotential):
             box=box,
             periodic=periodic,
             integrator=integrator,
+            num_slices=num_slices,
+            commensurate=commensurate,
         )

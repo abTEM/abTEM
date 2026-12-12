@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import contextvars
 import copy
 import warnings
 from abc import ABCMeta, abstractmethod
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import partial, reduce
 from numbers import Number
 from operator import mul
@@ -19,17 +18,24 @@ from ase import Atoms
 from ase.cell import Cell
 from ase.data import chemical_symbols
 
+from abtem.antialias import AntialiasAperture
 from abtem.array import ArrayObject, validate_lazy
 from abtem.atoms import (
+    _box_strain_warning_silenced,
+    _box_strain_warning_suppressed,
+    _NoWholeRepetitionError,
+    _cell_in_plane_frame,
+    _rotate_atoms_to_plane,
+    _stacklevel_outside_package,
+    _warn_if_box_is_strained,
     _wrap_far_atoms,
+    wrap_and_snap_atoms,
     best_orthogonal_cell,
     cut_cell,
     is_cell_orthogonal,
     orthogonalize_cell,
     pad_atoms,
     plane_to_axes,
-    rotate_atoms_to_plane,
-    _wrap_and_snap_atoms,
 )
 from abtem.core.axes import (
     AxisMetadata,
@@ -40,10 +46,11 @@ from abtem.core.axes import (
 )
 from abtem.core.backend import get_array_module, validate_device
 from abtem.core.chunks import Chunks, chunk_ranges, generate_chunks, validate_chunks
-from abtem.core.complex import complex_exponential
+from abtem.core.complex import complex_exponential, complex_exponential_scaled
 from abtem.core.energy import Accelerator, HasAcceleratorMixin, energy2sigma
 from abtem.core.ensemble import Ensemble, _wrap_with_array, unpack_blockwise_args
-from abtem.core.grid import Grid, HasGrid2DMixin
+from abtem.core import config
+from abtem.core.grid import Grid, HasGrid2DMixin, round_auto_derived_gpts
 from abtem.core.utils import (
     CopyMixin,
     EqualityMixin,
@@ -52,9 +59,11 @@ from abtem.core.utils import (
     safe_ceiling_int,
 )
 from abtem.inelastic.phonons import (
+    SOURCE_INDEX,
     AtomsEnsemble,
     BaseFrozenPhonons,
     DummyFrozenPhonons,
+    EnergyResolvedAtomsEnsemble,
     FrozenPhonons,
     validate_seeds,
 )
@@ -64,10 +73,14 @@ from abtem.integrals import (
 )
 from abtem.measurements import Images
 from abtem.slicing import (
+    FACE_SLICE_WARNING_DISTANCE,
     BaseSlicedAtoms,
     SlicedAtoms,
     SliceIndexedAtoms,
+    _far_outside_faces,
     _validate_slice_thickness,
+    commensurate_gpts,
+    commensurate_slice_thickness,
     slice_limits,
 )
 
@@ -114,6 +127,9 @@ class BaseField(Ensemble, HasGrid2DMixin, EqualityMixin, CopyMixin, metaclass=AB
         exit_plane_index = 0
         exit_planes = self.exit_planes
 
+        if len(exit_planes) == 0:
+            return np.zeros(len(self), dtype=bool)
+
         if exit_planes[0] == -1:
             exit_plane_index += 1
 
@@ -146,6 +162,34 @@ class BaseField(Ensemble, HasGrid2DMixin, EqualityMixin, CopyMixin, metaclass=AB
     def generate_slices(self, first_slice: int = 0, last_slice: Optional[int] = None):
         pass
 
+    def generate_chunked_slices(
+        self,
+        first_slice: int = 0,
+        last_slice: Optional[int] = None,
+        chunk_size: int | str = "auto",
+    ):
+        """
+        Generate the slices of ``generate_slices``, each as a chunk of its own.
+
+        A class that groups slices into memory-budgeted chunks overrides this;
+        ``chunk_size`` is then the number of slices per chunk.
+
+        Parameters
+        ----------
+        first_slice : int, optional
+            Index of the first slice.
+        last_slice : int, optional
+            Index of the last slice.
+        chunk_size : int or str, optional
+            Not used: every chunk is a single slice.
+
+        Yields
+        ------
+        FieldArray
+            A single slice, as ``generate_slices`` yields it.
+        """
+        yield from self.generate_slices(first_slice, last_slice)
+
     @abstractmethod
     def build(
         self,
@@ -163,6 +207,21 @@ class BaseField(Ensemble, HasGrid2DMixin, EqualityMixin, CopyMixin, metaclass=AB
     def num_slices(self) -> int:
         """Number of projected potential slices."""
         return len(self.slice_thickness)
+
+    def _slice_range(
+        self, first_slice: int, last_slice: Optional[int]
+    ) -> tuple[int, int]:
+        """The range ``first_slice:last_slice`` of slices, ``last_slice=None`` being
+        the number of slices; a range outside ``0 <= first_slice <= last_slice <=
+        len(self)`` raises a ValueError."""
+        if last_slice is None:
+            last_slice = len(self)
+        if not 0 <= first_slice <= last_slice <= len(self):
+            raise ValueError(
+                f"slice range {first_slice}:{last_slice} is not within the "
+                f"{len(self)} slices"
+            )
+        return first_slice, last_slice
 
     @property
     @abstractmethod
@@ -410,6 +469,11 @@ class BaseField(Ensemble, HasGrid2DMixin, EqualityMixin, CopyMixin, metaclass=AB
 class BasePotential(BaseField, metaclass=ABCMeta):
     """Base class of all potentials. Documented in the subclasses."""
 
+    def _holding_build_state(self):
+        """Context in which the potential keeps state it prepares for the
+        multislices of one build call, released on exit."""
+        return nullcontext()
+
     @property
     def base_axes_metadata(self):
         """List of AxisMetadata for the base axes."""
@@ -446,7 +510,7 @@ def validate_potential(
 
 def _validate_exit_planes(exit_planes, num_slices):
     if isinstance(exit_planes, int):
-        if exit_planes >= num_slices:
+        if exit_planes > num_slices:
             return (num_slices - 1,)
 
         exit_planes = list(range(exit_planes - 1, num_slices, exit_planes))
@@ -460,25 +524,306 @@ def _validate_exit_planes(exit_planes, num_slices):
 
 
 def _require_cell_transform(cell, box, plane, origin):
-    if box == tuple(np.diag(cell)):
-        return False
-
+    """
+    Whether atoms with the given cell must be transformed (rotated, translated,
+    repeated or strained) to fill a potential with the given `box`, `plane` and
+    `origin`. A `box` of None stands for the default box.
+    """
     if not is_cell_orthogonal(cell):
-        return True
-
-    if box is not None:
         return True
 
     if plane != "xy":
         return True
 
-    if origin != (0.0, 0.0, 0.0):
+    if tuple(origin) != (0.0, 0.0, 0.0):
+        return True
+
+    if box is not None and tuple(box) != tuple(np.diag(cell)):
         return True
 
     return False
 
 
+def _three_floats(values, name) -> tuple[float, float, float]:
+    """`values` as three finite floats; strings are not numbers."""
+    try:
+        if isinstance(values, (str, bytes)) or any(
+            isinstance(value, (str, bytes)) for value in values
+        ):
+            raise TypeError
+        floats = tuple(float(value) for value in values)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be three numbers [Å], got {values!r}") from None
+
+    if len(floats) != 3:
+        raise ValueError(
+            f"{name} must have three elements, got {len(floats)}: {values!r}"
+        )
+
+    if not np.all(np.isfinite(floats)):
+        raise ValueError(f"{name} must be finite, got {values!r}")
+
+    return floats
+
+
+def _validate_box(box) -> tuple[float, float, float]:
+    """The given box as three positive, finite lengths [Å]."""
+    lengths = _three_floats(box, "box")
+
+    if min(lengths) <= 0.0:
+        raise ValueError(f"box must be three positive lengths [Å], got {box!r}")
+
+    return lengths
+
+
+def _validate_origin(origin) -> tuple[float, float, float]:
+    """The given origin as three finite floats [Å]; None is the zero origin."""
+    if origin is None:
+        return (0.0, 0.0, 0.0)
+
+    return _three_floats(origin, "origin")
+
+
+def _default_box(cell, plane) -> tuple[float, float, float]:
+    """
+    The box of a potential that needs a cell transform and was given no box: the
+    best orthogonal cell of the atoms' cell rotated to `plane`, as
+    `orthogonalize_cell` rotates it (axes permuted, then the rotation about the new
+    z that `standardize_cell` applies). Raises a RuntimeError for a cell that
+    cannot be rotated to `plane`, which every build would otherwise raise later.
+    """
+    if not isinstance(plane, str):
+        raise NotImplementedError
+    if plane == "xy":
+        return tuple(best_orthogonal_cell(np.array(cell)))
+    try:
+        cell = _cell_in_plane_frame(cell, plane)
+    except RuntimeError as error:
+        raise RuntimeError(
+            f"The cell cannot be rotated to plane={plane!r} ({error}): a plane "
+            "other than 'xy' needs a cell that is orthogonal once rotated to it. "
+            "Make the cell orthogonal first, for example with "
+            "abtem.orthogonalize_cell(atoms)."
+        ) from error
+    return tuple(best_orthogonal_cell(cell))
+
+
+def _target_sampling(sampling, source: str = "sampling") -> tuple[float, float]:
+    """A target sampling as two positive floats [Å]."""
+    try:
+        if isinstance(sampling, (str, bool)):
+            raise ValueError
+        values = np.asarray(sampling, dtype=float).ravel()
+    except (TypeError, ValueError):
+        values = np.array([])
+    if values.size == 1:
+        values = np.repeat(values, 2)
+    if values.size != 2 or not np.all(np.isfinite(values)) or np.any(values <= 0):
+        raise ValueError(
+            f"{source} must be one or two positive numbers [Å], got {sampling!r}"
+        )
+    return float(values[0]), float(values[1])
+
+
+def _target_slice_thickness(
+    slice_thickness, source: str = "slice_thickness"
+) -> float | None:
+    """A single target slice thickness [Å], or None for a sequence of them."""
+    try:
+        if isinstance(slice_thickness, (str, bool)):
+            raise ValueError
+        values = np.asarray(slice_thickness, dtype=float)
+    except (TypeError, ValueError):
+        # A configured value is a single number; the argument may be a sequence.
+        accepted = "a positive number"
+        if not source.startswith("the configuration"):
+            accepted += " or a sequence of them"
+        raise ValueError(
+            f"{source} must be {accepted} [Å], got {slice_thickness!r}"
+        ) from None
+    if (
+        values.size == 1
+        and values.ndim <= 1
+        and not isinstance(slice_thickness, (tuple, list))
+    ):
+        value = float(values.item())
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError(f"{source} must be positive, got {slice_thickness!r}")
+        return value
+    return None
+
+
+def _pbc_in_plane_frame(pbc, plane: str) -> tuple[bool, bool, bool]:
+    """The periodicity of the atoms along the x, y and z axes of the potential."""
+    return tuple(bool(pbc[axis]) for axis in plane_to_axes(plane))
+
+
+def _resolve_grid_and_slicing(
+    frozen_phonons: BaseFrozenPhonons,
+    gpts,
+    sampling,
+    slice_thickness,
+    num_slices: Optional[int],
+    commensurate: bool,
+    box,
+    plane,
+    origin,
+    periodic: bool,
+):
+    """
+    The `gpts`, `sampling` and `slice_thickness` a field built from atoms is given,
+    and whether its gpts are a default that yields to the grid of the waves.
+
+    A numeric `sampling` or `slice_thickness`, or the configured default when none
+    is given, is the largest one to accept. With `commensurate` the grid and the
+    slices are then chosen commensurate with the atoms (see `commensurate_gpts`
+    and `commensurate_slice_thickness`); without it they are the plain grid and
+    uniform slices. `gpts`, `num_slices` and a sequence of slice thicknesses are
+    used exactly as given.
+    """
+    if num_slices is not None:
+        if slice_thickness is not None:
+            raise ValueError("Give either slice_thickness or num_slices, not both.")
+        if (
+            isinstance(num_slices, bool)
+            or not isinstance(num_slices, (int, np.integer))
+            or num_slices < 1
+        ):
+            raise ValueError(
+                f"num_slices must be a positive integer, got {num_slices!r}"
+            )
+
+    gpts_is_default = gpts is None and sampling is None
+
+    if box is not None:
+        box = _validate_box(box)
+    origin = _validate_origin(origin)
+
+    cell = np.array(frozen_phonons.cell)
+    needs_transform = _require_cell_transform(cell, box=box, plane=plane, origin=origin)
+    if needs_transform:
+        # Raises for a cell that cannot be rotated to the plane, as the builder
+        # would, before the atoms are placed in a given box.
+        default_box = _default_box(cell, plane)
+    else:
+        default_box = tuple(float(length) for length in np.diag(cell))
+    placed_box = box if box is not None else default_box
+
+    # A multi-configuration `AtomsEnsemble` (e.g. an MD trajectory) has no shared
+    # reference lattice: each configuration is an independent, generally
+    # non-commensurate snapshot, and `atoms` here is only the first frame, so
+    # commensurability is not searched for. A single configuration is the
+    # structure itself, just as it would be if passed as plain `Atoms`.
+    # The members of a lazily read trajectory are not known here either.
+    has_multiple_configs = (
+        isinstance(frozen_phonons, AtomsEnsemble) and frozen_phonons.num_configs > 1
+    )
+    atoms = frozen_phonons.atoms
+    search = commensurate and not has_multiple_configs and isinstance(atoms, Atoms)
+    # Atoms that are not periodic along an axis of the potential (e.g. a
+    # nanoparticle, or a slab along its vacuum) are not translationally repeated
+    # along it, so commensurability has no meaning there.
+    pbc = _pbc_in_plane_frame(atoms.pbc, plane) if search else (False,) * 3
+
+    placed = []
+
+    def get_placed_atoms() -> Atoms | None:
+        # The atoms as the potential places them in its box: strained into a
+        # periodic box, or cut out of the repeated structure for a non-periodic
+        # potential. None for a periodic box that holds no whole repetition of
+        # the cell: the builder raises for one that was given, and one abTEM
+        # chose is only a problem once the potential is built, so the
+        # construction is left to proceed without commensurability, as before.
+        if not placed:
+            if not needs_transform:
+                placed.append(atoms)
+            elif periodic:
+                try:
+                    placed.append(
+                        orthogonalize_cell(
+                            atoms,
+                            box=placed_box,
+                            plane=plane,
+                            origin=origin,
+                            return_transform=False,
+                            allow_transform=True,
+                        )
+                    )
+                except _NoWholeRepetitionError:
+                    placed.append(None)
+            else:
+                placed.append(
+                    cut_cell(atoms, cell=placed_box, plane=plane, origin=origin)
+                )
+        return placed[0]
+
+    if gpts is None:
+        if sampling is None:
+            target = _target_sampling(
+                config.get("potential.sampling", 0.05),
+                source="the configuration 'potential.sampling'",
+            )
+        else:
+            target = _target_sampling(sampling)
+
+        if not commensurate:
+            # The plain grid, as `Grid` derives it from the sampling.
+            sampling = target
+        else:
+            extent = placed_box[:2]
+            plain = tuple(
+                max(safe_ceiling_int(extent[i] / target[i]), 1) for i in range(2)
+            )
+            if round_auto_derived_gpts():
+                from abtem.core.fft import next_fast_fft_size
+
+                plain = tuple(next_fast_fft_size(n) for n in plain)
+
+            placed_atoms = get_placed_atoms() if search and any(pbc[:2]) else None
+            if placed_atoms is not None:
+                found = commensurate_gpts(
+                    extent,
+                    placed_atoms.positions,
+                    target_sampling=target,
+                    round_to_fast_fft=round_auto_derived_gpts(),
+                )
+                gpts = tuple(found[i] if pbc[i] else plain[i] for i in range(2))
+            else:
+                gpts = plain
+            sampling = None
+
+    if num_slices is not None:
+        slice_thickness = (placed_box[2] / num_slices,) * num_slices
+    else:
+        if slice_thickness is None:
+            source = "the configuration 'potential.slice-thickness'"
+            target_thickness = _target_slice_thickness(
+                config.get("potential.slice-thickness", 1.0), source=source
+            )
+            if target_thickness is None:
+                raise ValueError(f"{source} must be a single number [Å]")
+        else:
+            target_thickness = _target_slice_thickness(slice_thickness)
+
+        if target_thickness is not None:
+            placed_atoms = get_placed_atoms() if search and pbc[2] else None
+            if placed_atoms is not None:
+                slice_thickness = commensurate_slice_thickness(
+                    placed_atoms, target_thickness=target_thickness
+                )
+            else:
+                slice_thickness = target_thickness
+
+    return gpts, sampling, slice_thickness, gpts_is_default
+
+
 class _FieldBuilder(BaseField):
+    # False for builders whose slices are interpolated from a calculator's grid of
+    # the atoms' own cell rather than computed from transformed atoms: they place
+    # their field in the default box at the default origin only, and reject any
+    # other box or origin instead of ignoring it.
+    _supports_box_and_origin: bool = True
+
     def __init__(
         self,
         array_object: Type[FieldArray],
@@ -496,12 +841,28 @@ class _FieldBuilder(BaseField):
         device: Optional[str] = None,
     ):
         self._array_object = array_object
+
+        origin = _validate_origin(origin)
+
+        box_given = box is not None
+
+        if not self._supports_box_and_origin:
+            self._check_default_box_and_origin(cell, box, plane, origin)
+            box = None
+
+        if box is not None:
+            box = _validate_box(box)
+
         if _require_cell_transform(cell, box=box, plane=plane, origin=origin):
             if not isinstance(plane, str):
                 raise NotImplementedError
-            axes = plane_to_axes(plane)
-            cell = np.array(cell)[:, list(axes)]
-            box = tuple(best_orthogonal_cell(cell))
+            default_box = _default_box(cell, plane)
+            if box is None:
+                box = default_box
+                if periodic and not box_given:
+                    _warn_if_box_is_strained(cell, box, plane, default=True)
+            elif periodic and box != default_box:
+                _warn_if_box_is_strained(cell, box, plane)
 
         elif box is None:
             box = tuple(np.diag(cell))
@@ -522,6 +883,25 @@ class _FieldBuilder(BaseField):
         self._exit_planes = _validate_exit_planes(
             exit_planes, len(self._slice_thickness)
         )
+
+    def _check_default_box_and_origin(self, cell, box, plane, origin):
+        """Raise unless `box` is the default box and `origin` is zero."""
+        if _require_cell_transform(cell, box=None, plane=plane, origin=(0.0,) * 3):
+            default_box = _default_box(cell, plane)
+        else:
+            default_box = tuple(np.diag(cell))
+
+        given_box = None if box is None else _validate_box(box)
+
+        if origin != (0.0, 0.0, 0.0) or (
+            given_box is not None
+            and not np.allclose(given_box, default_box, rtol=1e-9, atol=0.0)
+        ):
+            raise NotImplementedError(
+                f"{type(self).__name__} supports only its default box "
+                f"{tuple(float(b) for b in default_box)} and origin (0, 0, 0), "
+                f"got box={given_box} and origin={origin}."
+            )
 
     @property
     def slice_thickness(self) -> tuple[float, ...]:
@@ -558,7 +938,10 @@ class _FieldBuilder(BaseField):
     def origin(self) -> tuple[float, float, float]:
         """The origin relative to the provided atoms mapped to the origin of the
         potential."""
-        return self._origin
+        # Validated on every read as well as on construction, because a
+        # potential restored from a pickle skips `__init__` and may carry the
+        # origin exactly as it was passed (None, a list).
+        return _validate_origin(self._origin)
 
     def __getitem__(self, item) -> PotentialArray:
         return self.build(lazy=False)[item]
@@ -575,6 +958,7 @@ class _FieldBuilder(BaseField):
         last_slice: Optional[int] = None,
         max_batch: int | str = 1,
         lazy: Optional[bool] = None,
+        _members: Optional[list] = None,
     ) -> FieldArray:
         """
         Build the potential.
@@ -600,8 +984,7 @@ class _FieldBuilder(BaseField):
 
         self.grid.check_is_defined()
 
-        if last_slice is None:
-            last_slice = len(self)
+        first_slice, last_slice = self._slice_range(first_slice, last_slice)
 
         if lazy:
             blocks = self.ensemble_blocks(self._default_ensemble_chunks)
@@ -641,9 +1024,15 @@ class _FieldBuilder(BaseField):
             )
 
             if self.ensemble_shape:
-                for i, _, potential_wrapped in self.generate_blocks(1):
-                    potential = potential_wrapped.item()
+                # `_members` are the members of the ensemble `generate_chunked_slices`
+                # made once for all its chunks; without them each build makes its own
+                members = _members
+                if members is None:
+                    members = (
+                        (i, wrapped.item()) for i, _, wrapped in self.generate_blocks(1)
+                    )
 
+                for i, potential in members:
                     for j, slic in enumerate(
                         potential.generate_slices(first_slice, last_slice)
                     ):
@@ -674,11 +1063,202 @@ class _FieldBuilder(BaseField):
         )
         return output_potential
 
+    def _chunk_builder(self):
+        """A function that builds the chunk of the given first and last slice, made
+        once per call of `generate_chunked_slices`, so that whatever the chunks
+        share is made once rather than for each."""
+        return lambda first_slice, last_slice: self.build(
+            first_slice=first_slice, last_slice=last_slice, lazy=False
+        )
+
+    def generate_chunked_slices(
+        self,
+        first_slice: int = 0,
+        last_slice: Optional[int] = None,
+        chunk_size: int | str = "auto",
+    ):
+        """
+        Generate the slices in memory-budgeted chunks.
+
+        Each chunk is built eagerly with ``build(chunk_start, chunk_end,
+        lazy=False)``, so it has the sampling and ensemble axes of the built
+        field. The caller discards a chunk after use, which bounds the memory
+        (on a GPU, the VRAM) held at once to one chunk instead of the whole
+        slice axis of ``build()``. The GPAW magnetic builders compute their
+        field once, on the first chunk, and keep its slices for the others.
+
+        Parameters
+        ----------
+        first_slice : int, optional
+            Index of the first slice.
+        last_slice : int, optional
+            Index of the last slice.
+        chunk_size : int or str, optional
+            Number of slices per chunk. ``"auto"`` selects based on the
+            configured memory budget (``dask.chunk-size`` on CPU,
+            ``dask.chunk-size-gpu`` on GPU), priced for a chunk that holds
+            every member of the ensemble. Can also be set globally via the
+            ``potential.slice-chunk-size`` configuration key.
+
+        Yields
+        ------
+        FieldArray
+            An eagerly computed chunk of contiguous slices, of the class this
+            builder builds (``PotentialArray`` for a potential), with exit planes
+            counted from its first slice.
+        """
+        from abtem.core.chunks import (
+            estimate_potential_chunk_size,
+            generate_chunks,
+        )
+
+        first_slice, last_slice = self._slice_range(first_slice, last_slice)
+
+        if chunk_size == "auto":
+            # A chunk holds every member of the ensemble.
+            chunk_size = estimate_potential_chunk_size(
+                self.ensemble_shape + self.base_shape[1:], self.device
+            )
+
+        # Cap so the whole range is one chunk when it fits in the budget,
+        # then distribute evenly so the last chunk is never smaller than
+        # necessary (equal_sized_chunks inside generate_chunks handles this).
+        chunk_size = min(chunk_size, last_slice - first_slice)
+
+        exit_plane_after = self._exit_plane_after
+        build_chunk = self._chunk_builder()
+
+        for chunk_start, chunk_end in generate_chunks(
+            last_slice - first_slice, chunks=chunk_size, start=first_slice
+        ):
+            chunk = build_chunk(chunk_start, chunk_end)
+
+            # A chunk keeps only the exit planes inside its range, counted from
+            # its first slice: build() would add the entrance plane to the first
+            # range and, with none in range, the range's last slice.
+            chunk._exit_planes = tuple(
+                np.where(exit_plane_after[chunk_start:chunk_end])[0]
+            )
+
+            yield chunk
+
+
+def _plane_frame(atoms: Atoms, plane, small_cell_components: float = 0.0) -> np.ndarray:
+    """The linear map `rotate_atoms_to_plane` applies to the positions of
+    `atoms`, acting on row vectors. Cell components smaller than
+    `small_cell_components` are zeroed first, as `orthogonalize_cell` does
+    before it rotates the atoms."""
+    if plane == "xy":
+        return np.eye(3)
+    atoms = atoms.copy()
+    if small_cell_components:
+        cell = np.array(atoms.cell)
+        cell[np.abs(cell) < small_cell_components] = 0.0
+        atoms.set_cell(cell)
+    return _rotate_atoms_to_plane(atoms, plane)[1]
+
+
+def _pad_atoms_marking_images(
+    atoms: Atoms, margins: tuple[float, float, float]
+) -> tuple[Atoms, np.ndarray]:
+    """`pad_atoms`, and a mask that is True for the atoms of the result that are
+    the given atoms rather than images `pad_atoms` added."""
+    tagged = atoms.copy()
+    tagged.set_array("abtem_pad_index", np.arange(len(atoms)))
+    padded = pad_atoms(tagged, margins=margins)
+    index = padded.arrays.pop("abtem_pad_index")
+    # An image is the given atom shifted by a nonzero multiple of the cell
+    # lengths along a padded axis; the given atom itself is not shifted.
+    lengths = np.diag(np.array(atoms.cell))
+    shifts = np.round((padded.positions - atoms.positions[index]) / lengths)
+    return padded, np.all(shifts == 0.0, axis=1)
+
+
+def _in_cell(atoms: Atoms) -> np.ndarray:
+    """A mask of the atoms in the half-open cell, by the interval `atoms_in_cell`
+    uses without a margin."""
+    scaled_positions = atoms.positions / np.diag(np.array(atoms.cell))
+    return np.all(
+        (scaled_positions >= -1e-12) & (scaled_positions < 1.0 - 1e-12), axis=1
+    )
+
+
+def _fold_far_outside_faces(atoms: Atoms) -> None:
+    """Wrap along z, in place, the atoms more than `FACE_SLICE_WARNING_DISTANCE`
+    outside the orthogonal cell along z, onto their image in the cell."""
+    height = float(atoms.cell[2, 2])
+    z = atoms.positions[:, 2]
+    far = _far_outside_faces(z, height)
+    z[far] = np.mod(z[far], height)
+
+
+def _given_configurations(frozen_phonons: BaseFrozenPhonons) -> list[Atoms]:
+    """The atoms an ensemble is given, as far as they are known without
+    computing anything: every member of an AtomsEnsemble whose trajectory is in
+    memory, none of a lazily read one, otherwise the atoms the ensemble
+    displaces."""
+    trajectory = getattr(frozen_phonons, "trajectory", None)
+    if trajectory is None:
+        return [frozen_phonons.atoms]
+    if isinstance(trajectory, np.ndarray):
+        return list(trajectory.ravel())
+    return []
+
+
+def _heights_along_plane_normal(atoms: Atoms, plane) -> tuple[np.ndarray, float]:
+    """The heights of the atoms of an orthogonal cell along the axis that
+    `rotate_atoms_to_plane` turns along z, and the cell's height along it, as
+    they are given: the rotation wraps every atom into the cell. Reversing the
+    axis (z to height - z) does not change how far outside the cell an atom is."""
+    if plane == "xy":
+        return atoms.positions[:, 2], float(np.array(atoms.cell)[2, 2])
+    frame = _rotate_atoms_to_plane(Atoms(cell=atoms.cell), plane)[1]
+    axis = int(np.argmax(np.abs(frame[:, 2])))
+    return atoms.positions[:, axis], float(np.array(atoms.cell)[axis, axis])
+
+
+def _warn_if_given_atoms_far_outside_along_z(
+    configurations: Sequence[Atoms], plane="xy"
+) -> None:
+    """Warn about the atoms given more than `FACE_SLICE_WARNING_DISTANCE`
+    outside the cell along z of a non-periodic potential that does not
+    transform its cell, or only rotates it to `plane`. They are folded into the
+    cell as images of the repeated structure, which is unlikely to be meant if
+    the cell should enclose them."""
+    counts = []
+    for atoms in configurations:
+        heights, height = _heights_along_plane_normal(atoms, plane)
+        counts.append(int(_far_outside_faces(heights, height).sum()))
+    if not any(counts):
+        return
+
+    warnings.warn(
+        f"{max(counts)} atom(s) are given more than {FACE_SLICE_WARNING_DISTANCE} "
+        f"Å outside the cell along z (0 to {height:.4g} Å). A non-periodic "
+        "potential is cut out of the repeated structure, so they are taken as "
+        "their images in the cell. If the cell should enclose them, make it "
+        "taller.",
+        stacklevel=_stacklevel_outside_package(),
+    )
+
 
 class _FieldBuilderFromAtoms(_FieldBuilder):
-    # _sliced_atoms is derived state: get_sliced_atoms() builds it lazily from the
-    # atoms, the slicing and the cell, which are compared already. Declared where
-    # it is created, so that Potential, MagneticField and VectorPotential inherit it.
+    # _sliced_atoms is derived state: get_sliced_atoms() builds it lazily from
+    # the atoms, the slicing and the cell, all of which are compared already.
+    # Declared here, where the attribute is created, so that Potential,
+    # MagneticField and VectorPotential all inherit it rather than one of them
+    # carrying it for the others. Without it a built field stopped comparing
+    # equal to an identical unbuilt one, i.e. equality depended on whether a
+    # result had been computed.
+    #
+    # The exclusion is blunt, and deliberately so for now. get_sliced_atoms()
+    # returns this object rather than a copy, so a caller who mutates what it
+    # returned changes what the field builds while `==` still reports equal.
+    # Both cache classes compare correctly (SliceIndexedAtoms for
+    # projection="infinite", SlicedAtoms for "finite"), so the exclusion gives
+    # up a real check on either path. Comparing derived state only when both
+    # operands have it is the better rule, and belongs with the same question
+    # for lazy arrays -- both are abTEM issue #413 -- rather than here.
     _eq_exclude = ("_sliced_atoms",)
 
     def __init__(
@@ -687,7 +1267,7 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
         array_object: Type[FieldArray],
         gpts: Optional[int | tuple[int, int]] = None,
         sampling: Optional[float | tuple[float, float]] = None,
-        slice_thickness: float | tuple[float, ...] = 1,
+        slice_thickness: Optional[float | tuple[float, ...]] = None,
         exit_planes: Optional[int | tuple[int, ...]] = None,
         plane: (
             str | tuple[tuple[float, float, float], tuple[float, float, float]]
@@ -697,11 +1277,26 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
         periodic: bool = True,
         integrator=None,
         device: Optional[str] = None,
+        num_slices: Optional[int] = None,
+        commensurate: bool = True,
     ):
         self._frozen_phonons = _validate_frozen_phonons(atoms)
         self._integrator = integrator
         self._sliced_atoms: Optional[BaseSlicedAtoms] = None
         self._array_object = array_object
+
+        gpts, sampling, slice_thickness, gpts_is_default = _resolve_grid_and_slicing(
+            self._frozen_phonons,
+            gpts=gpts,
+            sampling=sampling,
+            slice_thickness=slice_thickness,
+            num_slices=num_slices,
+            commensurate=commensurate,
+            box=box,
+            plane=plane,
+            origin=origin,
+            periodic=periodic,
+        )
 
         super().__init__(
             array_object=array_object,
@@ -716,6 +1311,62 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
             box=box,
             periodic=periodic,
         )
+        # Without a `gpts` or `sampling` the grid is a default: waves that have a
+        # `gpts` or `sampling` of their own override it, see `Grid.match`.
+        self.grid._gpts_is_default = gpts_is_default
+
+        # Every build folds atoms given far outside along z into the cell; this
+        # says so where the potential is made, which names the caller's line for
+        # a lazy build too. A builder rebuilt from this one (a lazy block) does
+        # not repeat it. The members of a lazily read trajectory are not known
+        # here; each block checks its own as it is made (_from_partitioned_args).
+        if not _box_strain_warning_suppressed.get() and self._reports_given_atoms():
+            _warn_if_given_atoms_far_outside_along_z(
+                _given_configurations(self._frozen_phonons), self.plane
+            )
+
+    def _copy_kwargs(self, exclude: tuple[str, ...] = (), cls=None) -> dict:
+        # A copy is given the grid and the slicing as they were resolved, i.e. its
+        # gpts and slice thicknesses, which it uses exactly as given.
+        return super()._copy_kwargs(
+            exclude=tuple(exclude) + ("num_slices", "commensurate"), cls=cls
+        )
+
+    def _chunk_builder(self):
+        # Each build of an ensemble makes its members again, and with them the
+        # slicing of their atoms, which the members keep: the chunks of one call
+        # share one set of members.
+        if not self.ensemble_shape:
+            return super()._chunk_builder()
+
+        members = [
+            (index, wrapped.item()) for index, _, wrapped in self.generate_blocks(1)
+        ]
+        return lambda first_slice, last_slice: self.build(
+            first_slice=first_slice,
+            last_slice=last_slice,
+            lazy=False,
+            _members=members,
+        )
+
+    def _reports_given_atoms(self) -> bool:
+        """Whether atoms given far outside the cell along z are reported: for a
+        non-periodic potential that uses its cell as it is or only rotates it to
+        the plane. A cut cell (`cut_cell`) folds them silently."""
+        if self.periodic:
+            return False
+        if not self._requires_cell_transform():
+            return True
+        # The rotate-only path of _transform_atoms.
+        cell = self._frozen_phonons.cell
+        if not (
+            is_cell_orthogonal(cell)
+            and self.plane != "xy"
+            and tuple(self.origin) == (0.0, 0.0, 0.0)
+        ):
+            return False
+        rotated = _rotate_atoms_to_plane(Atoms(cell=cell), self.plane)[0]
+        return tuple(np.diag(rotated.cell)) == self.box
 
     @property
     def frozen_phonons(self) -> BaseFrozenPhonons:
@@ -732,6 +1383,25 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
         """The integrator determining how the projection integrals for each slice is
         calculated."""
         return self._integrator
+
+    def _requires_cell_transform(self) -> bool:
+        """Whether the atoms are transformed (rotated, translated, repeated or
+        strained) to fill the potential."""
+        return _require_cell_transform(
+            self._frozen_phonons.cell,
+            box=self.box,
+            plane=self.plane,
+            origin=self.origin,
+        )
+
+    def _folds_atoms_far_outside_along_z(self) -> bool:
+        """Whether atoms given in the potential's own cell, more than
+        `FACE_SLICE_WARNING_DISTANCE` outside it along z, are folded into the cell
+        (`_fold_far_outside_faces`) when the slices are built: for a non-periodic
+        potential that is not cut from a transformed cell
+        (`_reports_given_atoms`) and whose integrator is infinite. A finite one
+        wraps them by its margins."""
+        return self._reports_given_atoms() and not self.integrator.finite
 
     def _cutoffs(self):
         atoms = self.frozen_phonons.atoms
@@ -751,7 +1421,9 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
         transformed_atoms : Atoms
             Transformed atoms.
         """
-        return self._transform_atoms()[0]
+        atoms = self._transform_atoms()[0]
+        atoms.arrays.pop(SOURCE_INDEX, None)
+        return atoms
 
     def _margins(self) -> tuple[float, float, float]:
         """The margin the integrator needs along each axis beyond the cell.
@@ -772,32 +1444,53 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
 
         return (margin, margin, margin)
 
-    def _transform_atoms(self) -> tuple[Atoms, bool]:
-        """The transformed atoms, and whether they were cut out of a larger
+    def _transform_atoms(self) -> tuple[Atoms, bool, np.ndarray]:
+        """The transformed atoms; whether they were cut out of a larger
         repeated structure, in which case they already carry the integrator's
-        margin and must not be padded again."""
-        atoms = self.frozen_phonons.atoms
-        if is_cell_orthogonal(atoms.cell) and self.plane != "xy":
-            atoms = rotate_atoms_to_plane(atoms, self.plane)
+        margin and must not be padded again; and the linear map from the
+        Cartesian axes of the frozen phonons' atoms to those of the transformed
+        atoms, acting on row vectors.
+
+        Each transformed atom carries, in the ``SOURCE_INDEX`` array, the index
+        of the atom of the frozen phonons' atoms it is a copy of.
+        """
+        atoms = self.frozen_phonons.atoms.copy()
+        atoms.set_array(SOURCE_INDEX, np.arange(len(atoms)))
+
+        # An orthogonal cell that only changes plane is rotated, as long as the
+        # rotated cell is the box and there is no origin to translate it by.
+        if (
+            is_cell_orthogonal(atoms.cell)
+            and self.plane != "xy"
+            and tuple(self.origin) == (0.0, 0.0, 0.0)
+        ):
+            rotated, frame = _rotate_atoms_to_plane(atoms, self.plane)
+            if tuple(np.diag(rotated.cell)) == self.box:
+                return rotated, False, frame
 
         # `diag(atoms.cell) == self.box` is not by itself proof the cell is
         # orthogonal: for a near-orthorhombic cell with off-diagonal noise
-        # below ~2e-8 relative, the box norms round to the exact diagonal
-        # entries in float64. Also require is_cell_orthogonal so such noisy
-        # cells still reach orthogonalize_cell instead of being used as-is.
-        elif tuple(np.diag(atoms.cell)) != self.box or not is_cell_orthogonal(
-            atoms.cell
+        # below ~2e-8 relative, best_orthogonal_cell's box norms round to
+        # the exact diagonal entries in float64 (see the matching guard in
+        # atoms.py's orthogonalize_cell). _require_cell_transform checks
+        # is_cell_orthogonal first, so such noisy cells still reach
+        # orthogonalize_cell below instead of being silently used as-is.
+        if _require_cell_transform(
+            atoms.cell, box=self.box, plane=self.plane, origin=self.origin
         ):
             if self.periodic:
-                atoms = orthogonalize_cell(
+                plane_frame = _plane_frame(
+                    atoms, self.plane, small_cell_components=1e-6
+                )
+                atoms, affine = orthogonalize_cell(
                     atoms,
                     box=self.box,
                     plane=self.plane,
                     origin=self.origin,
-                    return_transform=False,
+                    return_transform_matrix=True,
                     allow_transform=True,
                 )
-                return atoms, False
+                return atoms, False, plane_frame @ affine
             else:
                 # The margin comes from the larger repeated structure, so it
                 # is the true neighbourhood of a cell that need not be
@@ -807,6 +1500,7 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
                 # of a transformed non-periodic cell many times over. An
                 # infinite projection's cutoff is infinite, which cut every
                 # atom; it needs no margin.
+                plane_frame = _plane_frame(atoms, self.plane)
                 atoms = cut_cell(
                     atoms,
                     cell=self.box,
@@ -814,66 +1508,185 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
                     origin=self.origin,
                     margin=self._margins(),
                 )
-                return atoms, True
+                return atoms, True, plane_frame
 
-        return atoms, False
+        return atoms, False, np.eye(3)
 
-    def _prepare_atoms(self):
-        atoms, is_cut = self._transform_atoms()
+    def _displace(self, atoms: Atoms, frame: np.ndarray) -> Atoms:
+        """The frozen phonons' displacement of atoms this potential transformed,
+        as an object this potential owns."""
+        displaced = self.frozen_phonons._randomize_transformed(atoms, frame)
+        if displaced is not atoms:
+            # Only `atoms` is known to be this potential's own copy; an
+            # ensemble may return an object it keeps, such as a stored
+            # configuration, which the wrap below must not change.
+            displaced = displaced.copy()
+        return displaced
 
-        if self.integrator.finite:
-            cutoffs = self._cutoffs()
-            margins = max(cutoffs) if len(cutoffs) else 0.0
-        else:
-            margins = 0.0
+    def _configuration(self) -> tuple[Atoms, Atoms, tuple[float, float, float]]:
+        """This configuration of the atoms; the atoms as they are sliced; and
+        the margin the integrator needs beyond the cell along each axis.
+
+        The configuration is the transformed atoms, displaced, and wrapped
+        into the cell when the potential is periodic. When it is non-periodic,
+        atoms given outside the cell are images of the repeated structure it is
+        cut from, and are folded into the cell before they are displaced: the
+        atoms that the padding does not keep with all their images
+        (`_wrap_far_atoms`) are wrapped along the axes the integrator pads, and
+        for the infinite projection, which does not pad, the atoms given more
+        than `FACE_SLICE_WARNING_DISTANCE` outside the cell along z are wrapped
+        along z. An atom closer to a face than that keeps its position, and the
+        infinite projection puts it in the face slice, as it does an atom the
+        frozen phonons displace out of the cell. The atoms to slice add the
+        atoms within the margin outside the cell: images of the configuration
+        for a periodic potential, and for a non-periodic one the surrounding
+        atoms, displaced independently of those in the cell.
+        """
+        atoms, is_cut, frame = self._transform_atoms()
+        margins = self._margins()
 
         if self.periodic:
-            atoms = self.frozen_phonons.randomize(atoms)
+            atoms = self._displace(atoms, frame)
             # Shared with SliceIndexedAtoms, which applies the same wrap to the
             # atoms it is handed directly -- e.g. explicit core-loss ``sites``
             # and CrystalPotential's tiled atoms, which do not come through
-            # here.
-            #
-            # Copy, because these atoms are *not* this method's own. For
-            # DummyFrozenPhonons -- the wrapper every plain Potential(atoms)
-            # gets -- get_transformed_atoms() and randomize() are both the
-            # identity, so writing in place here mutates the object the
-            # potential stores and ships into the task graph as ONE shared
-            # node, and for a list of atoms or a pre-built frozen-phonons
-            # object it is the CALLER's own object. _wrap_and_snap_atoms copies
-            # only when it has to change something.
-            atoms = _wrap_and_snap_atoms(atoms)
+            # here. In place, because _displace returns atoms this potential
+            # owns: neither the atoms the potential stores nor an object the
+            # frozen phonons keep can be reached from here.
+            configuration = wrap_and_snap_atoms(atoms, copy=False)
+            # Repeats exactly the axes with a nonzero margin. A periodic
+            # potential's atoms are never cut.
+            return configuration, pad_atoms(configuration, margins=margins), margins
 
+        # A non-periodic potential is displaced after padding, so that the
+        # atoms in the margin are displaced independently of those in the
+        # cell. A cut cell already holds the margin cut_cell supplied.
         if is_cut:
-            # cut_cell already supplied exactly the margin padding would add.
-            pass
-        elif not self.integrator.periodic and self.integrator.finite:
-            # A real-space integrator takes its in-plane images from pad_atoms,
-            # which does not reach an atom given far outside the cell, and the
-            # build is periodic in-plane.
-            atoms = atoms.copy()
-            _wrap_far_atoms(atoms, (margins,) * 3, "xy")
-            atoms = pad_atoms(atoms, margins=margins)
-        elif self.integrator.periodic:
-            atoms = pad_atoms(atoms, margins=margins, directions="z")
+            in_cell = _in_cell(atoms)
+        else:
+            # The images of an atom given outside the cell come from pad_atoms,
+            # which does not reach an atom given far outside: in-plane for a
+            # real-space integrator (the build is periodic in-plane), and along
+            # z for every finite one.
+            directions = ("" if self.integrator.periodic else "xy") + (
+                "z" if self.integrator.finite else ""
+            )
+            _wrap_far_atoms(atoms, margins, directions)
+            if not self.integrator.finite:
+                _fold_far_outside_faces(atoms)
+            atoms, in_cell = _pad_atoms_marking_images(atoms, margins)
 
-        if not self.periodic:
-            atoms = self.frozen_phonons.randomize(atoms)
+        atoms = self._displace(atoms, frame)
+
+        if len(atoms) == len(in_cell):
+            configuration = atoms[in_cell]
+        else:
+            # The frozen phonons returned a different number of atoms.
+            configuration = atoms.copy()
+
+        return configuration, atoms, margins
+
+    def _prepare_atoms(self):
+        _, atoms, margins = self._configuration()
+        atoms.arrays.pop(SOURCE_INDEX, None)
 
         if self.integrator.finite:
             sliced_atoms = SlicedAtoms(
-                atoms=atoms, slice_thickness=self.slice_thickness, z_padding=margins
+                atoms=atoms,
+                slice_thickness=self.slice_thickness,
+                z_padding=margins[2],
             )
         else:
             sliced_atoms = SliceIndexedAtoms(
                 atoms=atoms,
                 slice_thickness=self.slice_thickness,
                 # Non-periodic potentials are randomised after padding and are
-                # deliberately never wrapped.
+                # deliberately never wrapped; see the note in
+                # SliceIndexedAtoms.__init__.
                 wrap=self.periodic,
             )
 
         return sliced_atoms
+
+    def to_atoms_ensemble(self) -> AtomsEnsemble | EnergyResolvedAtomsEnsemble:
+        """
+        The atomic configurations this potential simulates, one for each frozen
+        phonon configuration.
+
+        Each configuration is the atoms in the potential's box: transformed to
+        its plane, origin and box, displaced by the frozen phonons, and wrapped
+        into the box when the potential is periodic. A potential built from a
+        configuration alone, with this potential's `gpts` (as
+        ``gpts=potential.gpts``; a `sampling` that derives the grid from the atoms,
+        such as a numeric one, may give the displaced atoms another grid)
+        and the same slicing, projection and `periodic`, and the default plane,
+        origin and box, reproduces that configuration's member of this
+        potential's ensemble. A non-periodic potential whose integrator is
+        real-space in-plane (quadrature) first wraps in-plane the given atoms
+        that the padding does not keep with all their images.
+
+        The exception is a non-periodic potential with a finite projection.
+        It also integrates the atoms within its cutoff outside the box, each
+        displaced independently, which are not part of a configuration; a
+        potential built from a configuration uses images of the configuration's
+        own atoms there instead.
+
+        Iterating the frozen phonons gives configurations of the untransformed
+        atoms instead, which are different ones whenever the potential
+        transforms the cell.
+
+        Returns
+        -------
+        atoms_ensemble : AtomsEnsemble or EnergyResolvedAtomsEnsemble
+            An :class:`~abtem.inelastic.phonons.EnergyResolvedAtomsEnsemble` for
+            frozen phonons of that type, with its energies and axes, otherwise an
+            :class:`~abtem.inelastic.phonons.AtomsEnsemble` with the axes of the
+            frozen phonons.
+
+        Raises
+        ------
+        NotImplementedError
+            For frozen phonons with more than one ensemble axis, other than an
+            :class:`~abtem.inelastic.phonons.EnergyResolvedAtomsEnsemble`.
+        """
+        frozen_phonons = self.frozen_phonons
+
+        def configuration(potential):
+            atoms = potential._configuration()[0]
+            atoms.arrays.pop(SOURCE_INDEX, None)
+            return atoms
+
+        if not self.ensemble_shape:
+            return AtomsEnsemble([configuration(self)])
+
+        if len(self.ensemble_shape) > 1 and not isinstance(
+            frozen_phonons, EnergyResolvedAtomsEnsemble
+        ):
+            raise NotImplementedError(
+                f"The frozen phonons have {len(self.ensemble_shape)} ensemble "
+                "axes; configurations can be returned for one axis, or for an "
+                "EnergyResolvedAtomsEnsemble."
+            )
+
+        configurations = np.empty(self.ensemble_shape, dtype=object)
+        for index, _, wrapped in self.generate_blocks(1):
+            itemset(configurations, index, configuration(wrapped.item()))
+
+        axes_metadata = [copy.deepcopy(axis) for axis in self.ensemble_axes_metadata]
+
+        if isinstance(frozen_phonons, EnergyResolvedAtomsEnsemble):
+            return EnergyResolvedAtomsEnsemble(
+                configurations,
+                energies=frozen_phonons.energies,
+                ensemble_mean=frozen_phonons.ensemble_mean,
+                ensemble_axes_metadata=axes_metadata,
+            )
+
+        return AtomsEnsemble(
+            list(configurations),
+            ensemble_mean=frozen_phonons.ensemble_mean,
+            ensemble_axes_metadata=axes_metadata,
+        )
 
     def get_sliced_atoms(self) -> BaseSlicedAtoms:
         """
@@ -910,17 +1723,14 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
 
         Yields
         ------
-        slices : generator of np.ndarray
+        slices : generator of numpy.ndarray
             Generator for the array of slices.
         """
-        if last_slice is None:
-            last_slice = len(self)
+        first_slice, last_slice = self._slice_range(first_slice, last_slice)
 
         xp = get_array_module(self.device)
 
         sliced_atoms = self.get_sliced_atoms()
-
-        numbers = np.unique(sliced_atoms.atoms.numbers)
 
         exit_plane_after = self._exit_plane_after
 
@@ -929,7 +1739,7 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
         for start, stop in generate_chunks(
             last_slice - first_slice, chunks=1, start=first_slice
         ):
-            if len(numbers) > 1 or stop - start > 1:
+            if stop - start > 1:
                 array = xp.zeros(
                     (stop - start,) + self.base_shape[1:],
                     dtype=get_dtype(complex=False),
@@ -986,13 +1796,24 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
         return self.frozen_phonons.ensemble_shape
 
     @classmethod
-    def _from_partitioned_args_func(cls, *args, frozen_phonons_partial, **kwargs):
+    def _from_partitioned_args_func(
+        cls, *args, frozen_phonons_partial, check_given_atoms=False, **kwargs
+    ):
         args = unpack_blockwise_args(args)
 
         frozen_phonons = frozen_phonons_partial(*args)
         frozen_phonons = frozen_phonons.item()
 
-        new_potential = cls(frozen_phonons, **kwargs)
+        # The box was reported when the potential was constructed.
+        with _box_strain_warning_silenced():
+            new_potential = cls(frozen_phonons, **kwargs)
+
+        # The members of a lazily read trajectory, which the construction could
+        # not check, are known now: once per block, not per slice.
+        if check_given_atoms:
+            _warn_if_given_atoms_far_outside_along_z(
+                _given_configurations(frozen_phonons), new_potential.plane
+            )
 
         ndims = max(len(new_potential.ensemble_shape), 1)
         new_potential = _wrap_with_array(new_potential, ndims)
@@ -1000,11 +1821,27 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
 
     def _from_partitioned_args(self, *args, **kwargs):
         frozen_phonons_partial = self.frozen_phonons._from_partitioned_args()
-        kwargs = self._copy_kwargs(exclude=("atoms", "sampling"))
+        # integrator is excluded from the deep-copied kwargs and passed through
+        # by reference: generate_blocks()/ensemble_blocks() reconstruct a fresh
+        # Potential per ensemble member, and integrators (e.g.
+        # QuadratureProjectionIntegrals) lazily cache per-symbol projection
+        # tables and, on GPU, device-resident arrays specifically so repeated
+        # calls across many slices don't re-upload them (see the PR #309
+        # discussion in integrals.py). Deep-copying the integrator per member
+        # silently defeats that cache for every single ensemble member -- on
+        # GPU this means a real device-to-device copy of the cached arrays for
+        # every member, for no benefit, since the copy is used once and
+        # discarded.
+        kwargs = self._copy_kwargs(exclude=("atoms", "sampling", "integrator"))
+        kwargs["integrator"] = self.integrator
 
         return partial(
             self._from_partitioned_args_func,
             frozen_phonons_partial=frozen_phonons_partial,
+            check_given_atoms=isinstance(
+                getattr(self.frozen_phonons, "trajectory", None), da.Array
+            )
+            and self._reports_given_atoms(),
             **kwargs,
         )
 
@@ -1052,19 +1889,45 @@ class Potential(_FieldBuilderFromAtoms, BasePotential):
         Atoms or FrozenPhonons defining the atomic configuration(s) used in the
         independent atom model for calculating the electrostatic potential(s).
     gpts : one or two int, optional
-        Number of grid points in `x` and `y` describing each slice of the potential.
-        Provide either "sampling" (spacing between consecutive grid points) or "gpts"
-        (total number of grid points).
+        Number of grid points in `x` and `y` describing each slice of the potential,
+        used exactly as given. Provide either `sampling` or `gpts`.
     sampling : one or two float, optional
-        Sampling of the potential in `x` and `y` [Å].
-        Provide either "sampling" or "gpts".
+        Largest accepted sampling of the potential in `x` and `y` [Å]. Provide
+        either `sampling` or `gpts`. The number of grid points is chosen to be
+        commensurate with the atom positions, so that translation-equivalent
+        atoms are discretized identically: it is the smallest multiple of the
+        number of atom-plane periods along each axis that meets the sampling, and
+        a fast FFT size (all prime factors in {2, 3, 5, 7}) whenever that is
+        compatible with commensurability (see `abtem.slicing.commensurate_gpts`;
+        set the configuration option 'grid.round-to-fast-fft' to False for the
+        plain commensurate grid). The realized sampling is never coarser than
+        requested. Where the commensurate grid would need more than 15 % more grid
+        points than the plain grid, or along an axis on which the atoms are not
+        periodic (`pbc`), or for an `AtomsEnsemble` of several independent
+        configurations (e.g. an MD trajectory), the plain grid is used, rounded up to
+        a fast FFT size. With `commensurate=False` the sampling gives the plain grid,
+        as for the waves.
+        If neither `sampling` nor `gpts` is given, the configured default
+        ('potential.sampling', 0.05 Å) is used, but only as a default: waves that
+        are matched to the potential adopt it, unless they have a `gpts` or
+        `sampling` of their own, which then takes precedence.
     slice_thickness : float or sequence of float, optional
-        Thickness of the potential slices in the propagation direction in [Å]
-        (default is 1 Å).
-        If given as a float, the number of slices is calculated by dividing the slice
-        thickness into the `z`-height of supercell. The slice thickness may be given as
-        a sequence of values for each slice, in which case an error will be thrown if
-        the sum of slice thicknesses is not equal to the height of the atoms.
+        Largest accepted thickness of the potential slices in the propagation
+        direction [Å]. If not given, the configured default
+        ('potential.slice-thickness', 1.0 Å) is used. Each atomic plane
+        lies inside its own slice, so a slice limit does not cut an atom (except at
+        the cell faces), with planes on a lattice along z sliced in equal steps and
+        neighbouring planes merged as long as the slice stays within the thickness
+        (see `abtem.slicing.commensurate_slice_thickness`). Planes are atoms whose z
+        positions agree within 0.2 Å, so with a thickness below that a slice limit
+        can fall inside a buckled plane. For
+        atoms that are not periodic along the propagation direction, an
+        `AtomsEnsemble` of several configurations, or with `commensurate=False`,
+        the height of the potential is instead divided into the fewest equal
+        slices that are no thicker than the thickness.
+        The slice thickness may also be given as a sequence of values for each slice,
+        which is used exactly as given; an error is raised if the sum of slice
+        thicknesses is not equal to the height of the potential.
     parametrization : 'lobato' or 'kirkland', optional
         The potential parametrization describes the radial dependence of the potential
         for each element. Two of the most accurate parametrizations are available
@@ -1074,23 +1937,39 @@ class Potential(_FieldBuilderFromAtoms, BasePotential):
         If 'finite' the 3D potential is numerically integrated between the slice
         boundaries. If 'infinite' (default), the infinite potential projection of each
         atom will be assigned to a single slice.
+
+        On GPU, ``projection='finite'`` is not bit-reproducible: its radial
+        interpolation kernel accumulates overlapping atoms' contributions with
+        an atomic add, whose order (and therefore float32 rounding) varies
+        from run to run (deviation ~1e-7 relative). ``projection='infinite'``
+        has no such accumulation and is deterministic on both CPU and GPU, as
+        is ``'finite'`` on CPU. Compare finite-projection GPU results with a
+        relative tolerance of at least 1e-6 rather than exact equality, and
+        build on CPU (or use ``'infinite'``) where bit-for-bit reproducibility
+        matters.
     exit_planes : int or tuple of int, optional
         The `exit_planes` argument can be used to calculate thickness series.
         Providing `exit_planes` as a tuple of int indicates that the tuple contains the
         slice indices after which an exit plane is desired, and hence during a
         multislice simulation a measurement is created. If `exit_planes` is an integer
-        a measurement will be collected every `exit_planes` number of slices.
+        `n`, a measurement is collected every `n` slices and after the last slice. The
+        first measurement is then taken at the entrance surface (zero thickness),
+        before any scattering, so the thickness series has ``1 + ceil(num_slices / n)``
+        planes; index it with ``[-1]`` for the exit surface. If `n` exceeds the number
+        of slices, only the exit surface is returned and no thickness axis is added.
     plane : str or two tuples of three float, optional
         The plane relative to the provided atoms mapped to `xy` plane of the potential,
         i.e. provided plane is perpendicular to the propagation direction. If string,
         it must be a concatenation of two of 'x', 'y' and 'z'; the default value 'xy'
         indicates that potential slices are cuts along the `xy`-plane of the atoms.
-        The plane may also be specified with two arbitrary 3D vectors, which are mapped
-        to the `x` and `y` directions of the potential, respectively. The length of the
-        vectors has no influence. If the vectors are not perpendicular, the second
-        vector is rotated in the plane to become perpendicular to the first.
-        Providing a value of ((1., 0., 0.), (0., 1., 0.)) is equivalent to providing
-        'xy'.
+        The atoms are rotated to the plane, never mirrored, so for 'xz', 'yx' and
+        'zy' the second axis is reversed (see
+        `abtem.atoms.rotate_atoms_to_plane`). The plane may also be specified with two
+        arbitrary 3D vectors, which are mapped to the `x` and `y` directions of the
+        potential, respectively. The length of the vectors has no influence. If the
+        vectors are not perpendicular, the second vector is rotated in the plane to
+        become perpendicular to the first. Providing a value of
+        ((1., 0., 0.), (0., 1., 0.)) is equivalent to providing 'xy'.
     origin : three float, optional
         The origin relative to the provided atoms mapped to the origin of the potential.
         This is equivalent to translating the atoms. The default is (0., 0., 0.).
@@ -1098,19 +1977,43 @@ class Potential(_FieldBuilderFromAtoms, BasePotential):
         The extent of the potential in `x`, `y` and `z`. If not given this is determined
         from the atoms' cell. If the box size does not match an integer number of the
         atoms' supercell, an affine transformation may be necessary to preserve
-        periodicity, determined by the `periodic` keyword.
+        periodicity, determined by the `periodic` keyword. A periodic box must hold at
+        least one period of the atoms' cell along each direction (about half the cell
+        or more), and is otherwise rejected with a `ValueError`; the atoms are strained
+        to fit the box, however large the strain, and a `UserWarning` quotes the stretch
+        of each axis and the shear when either exceeds 0.1 %. The same warning is given
+        for the box chosen for a non-orthogonal cell when none is given (a box given
+        and equal to it is not checked). The box is filled with repetitions of the
+        atoms' cell whatever their `pbc`; it never adds vacuum.
     periodic : bool, True
         If a transformation of the atomic structure is required, `periodic` determines
         how the atomic structure is transformed. If True, the periodicity of the Atoms
         is preserved, which may require applying a small affine transformation to the
         atoms. If False, the transformed potential is effectively cut out of a larger
-        repeated potential, which may not preserve periodicity.
+        repeated potential, which may not preserve periodicity. Atoms given outside
+        the cell are then images of that repeated structure, folded into the cell,
+        except along `z` within 2 Å of a face: such an atom, as frozen phonons
+        displace them, is kept where it is, and the infinite projection puts it in
+        the face slice. The slice of an atom given outside along `z` therefore jumps
+        at 2 Å from the face slice to that of its image; the finite integrators
+        spread its potential over the atom and its images at any distance. Atoms
+        given more than 2 Å outside along `z` are reported when the potential is
+        made.
     integrator : ProjectionIntegrator, optional
         Provide a custom integrator for the projection integrals of the potential
         slicing.
     device : str, optional
         The device used for calculating the potential, 'cpu' or 'gpu'. The default is
         determined by the user configuration file.
+    num_slices : int, optional
+        Number of slices of equal thickness that the height of the potential is
+        divided into, used exactly as given. Provide either `slice_thickness` or
+        `num_slices`.
+    commensurate : bool, optional
+        If True (default), the grid and the slices derived from `sampling` and
+        `slice_thickness` (or their defaults) are commensurate with the atoms, as
+        described above. If False, they are the plain grid and uniform slices.
+        `gpts`, `num_slices` and a sequence of slice thicknesses are not affected.
     """
 
     _exclude_from_copy = ("parametrization", "projection")
@@ -1120,7 +2023,7 @@ class Potential(_FieldBuilderFromAtoms, BasePotential):
         atoms: Atoms | BaseFrozenPhonons,
         gpts: int | tuple[int, int] | None = None,
         sampling: float | tuple[float, float] | None = None,
-        slice_thickness: float | tuple[float, ...] = 1,
+        slice_thickness: float | tuple[float, ...] | None = None,
         parametrization: str | Parametrization = "lobato",
         projection: str = "infinite",
         exit_planes: int | tuple[int, ...] | None = None,
@@ -1132,6 +2035,8 @@ class Potential(_FieldBuilderFromAtoms, BasePotential):
         periodic: bool = True,
         integrator: FieldIntegrator | None = None,
         device: str | None = None,
+        num_slices: int | None = None,
+        commensurate: bool = True,
     ):
         if integrator is None:
             if projection == "finite":
@@ -1158,6 +2063,8 @@ class Potential(_FieldBuilderFromAtoms, BasePotential):
             box=box,
             periodic=periodic,
             integrator=integrator,
+            num_slices=num_slices,
+            commensurate=commensurate,
         )
 
 
@@ -1181,7 +2088,9 @@ class FieldArray(BaseField, ArrayObject):
         self._exit_planes = _validate_exit_planes(
             exit_planes, len(self._slice_thickness)
         )
-        self._grid = Grid(extent=extent, gpts=array.shape[-2:], sampling=sampling)
+        self._grid = Grid(
+            extent=extent, gpts=array.shape[-2:], sampling=sampling, lock_gpts=True
+        )
 
         super().__init__(
             array=array,
@@ -1205,6 +2114,21 @@ class FieldArray(BaseField, ArrayObject):
     def exit_planes(self) -> tuple[int, ...]:
         return self._exit_planes
 
+    @property
+    def _slice_kwargs(self) -> dict:
+        """The constructor arguments, besides the array and thicknesses, that a
+        slice or chunk of this array shares with it."""
+        return {"extent": self.extent, "metadata": self.metadata}
+
+    def _warn_if_ensemble(self):
+        if np.prod(self.ensemble_shape) > 1:
+            warnings.warn(
+                f"{type(self).__name__} has an ensemble axis of shape "
+                f"{self.ensemble_shape}; only the slices of its first member are "
+                "generated. Index the array to choose a member.",
+                stacklevel=_stacklevel_outside_package(),
+            )
+
     def build(
         self,
         first_slice: int = 0,
@@ -1218,6 +2142,9 @@ class FieldArray(BaseField, ArrayObject):
         """
         Generate the slices for the potential.
 
+        An array with an ensemble axis (frozen phonons) of more than one member
+        generates the slices of its first member, with a warning.
+
         Parameters
         ----------
         first_slice : int, optional
@@ -1227,11 +2154,12 @@ class FieldArray(BaseField, ArrayObject):
 
         Yields
         ------
-        slices : generator of np.ndarray
-            Generator for the array of slices.
+        FieldArray
+            A single slice, of the same class as this array.
         """
-        if last_slice is None:
-            last_slice = len(self)
+        self._warn_if_ensemble()
+
+        first_slice, last_slice = self._slice_range(first_slice, last_slice)
 
         exit_plane_after = self._exit_plane_after
         # cum_thickness = np.cumsum(self.slice_thickness)
@@ -1239,11 +2167,11 @@ class FieldArray(BaseField, ArrayObject):
         stop = first_slice + 1
 
         for i in range(first_slice, last_slice):
-            s = (0,) * (len(self.array.shape) - 3) + (i,)
+            s = (0,) * (len(self.array.shape) - self._base_dims) + (i,)
             array = self.array[s][None]
 
             slic = self.__class__(
-                array, self.slice_thickness[i : i + 1], extent=self.extent
+                array, self.slice_thickness[i : i + 1], **self._slice_kwargs
             )
 
             exit_planes = tuple(np.where(exit_plane_after[start:stop])[0])
@@ -1254,6 +2182,86 @@ class FieldArray(BaseField, ArrayObject):
             stop += 1
 
             yield slic
+
+    def generate_chunked_slices(
+        self,
+        first_slice: int = 0,
+        last_slice: Optional[int] = None,
+        chunk_size: int | str = "auto",
+    ):
+        """
+        Generate potential slices in memory-budgeted chunks.
+
+        For a pre-built ``PotentialArray`` the data is already in memory
+        (or backed by a dask array whose single chunk spans all slices).
+        This method yields views into the existing array without any new
+        allocation or copy, so chunking only controls iteration grouping.
+
+        Note: if the array is dask-backed, the full potential is still
+        materialized as a single chunk when computed (dask never chunks
+        along the slice axis). To benefit from true memory-bounded
+        slice chunking, pass an unbuilt :class:`.Potential` to the
+        multislice algorithm instead.
+
+        An array with an ensemble axis (frozen phonons) of more than one member
+        generates the chunks of its first member, with a warning.
+
+        Parameters
+        ----------
+        first_slice : int, optional
+            Index of the first slice.
+        last_slice : int, optional
+            Index of the last slice.
+        chunk_size : int or str, optional
+            Number of slices per chunk. ``"auto"`` selects based on the
+            configured memory budget.
+
+        Yields
+        ------
+        FieldArray
+            A view into the existing array covering a chunk of slices, of the
+            same class as this array.
+        """
+        self._warn_if_ensemble()
+
+        from abtem.core.chunks import (
+            estimate_potential_chunk_size,
+            generate_chunks,
+        )
+
+        first_slice, last_slice = self._slice_range(first_slice, last_slice)
+
+        if chunk_size == "auto":
+            chunk_size = estimate_potential_chunk_size(
+                self.base_shape[1:], self.device
+            )
+
+        # Cap so the whole range is one chunk when it fits in the budget,
+        # then distribute evenly so the last chunk is never smaller than
+        # necessary (equal_sized_chunks inside generate_chunks handles this).
+        chunk_size = min(chunk_size, last_slice - first_slice)
+
+        exit_plane_after = self._exit_plane_after
+
+        for chunk_start, chunk_end in generate_chunks(
+            last_slice - first_slice, chunks=chunk_size, start=first_slice
+        ):
+            s = (0,) * (len(self.array.shape) - self._base_dims) + (
+                slice(chunk_start, chunk_end),
+            )
+            chunk_array = self.array[s]
+
+            exit_planes = tuple(
+                np.where(exit_plane_after[chunk_start:chunk_end])[0]
+            )
+
+            chunk = self.__class__(
+                chunk_array,
+                slice_thickness=self.slice_thickness[chunk_start:chunk_end],
+                **self._slice_kwargs,
+            )
+            chunk._exit_planes = exit_planes
+            yield chunk
 
     def __getitem__(self, items):
         if isinstance(items, (Number, slice)):
@@ -1296,7 +2304,9 @@ class FieldArray(BaseField, ArrayObject):
         # the exit planes index the slices, hence they have to be mapped into the
         # sliced potential; those falling outside it are dropped, and if none
         # remain the exit plane defaults to the last slice of the new potential
-        selected = np.atleast_1d(np.arange(potential_array.num_slices)[slic_items[0]])
+        selected = np.atleast_1d(
+            np.arange(potential_array.num_slices)[slic_items[0]]
+        )
         exit_planes = tuple(
             int(np.flatnonzero(selected == plane)[0])
             for plane in potential_array.exit_planes
@@ -1470,7 +2480,7 @@ class PotentialArray(BasePotential, FieldArray):
 
     Parameters
     ----------
-    array: 3D np.ndarray
+    array: 3D numpy.ndarray
         The array representing the potential slices. The first dimension is the slice
         index and the last two are the spatial dimensions.
     slice_thickness: float
@@ -1485,8 +2495,12 @@ class PotentialArray(BasePotential, FieldArray):
         The `exit_planes` argument can be used to calculate thickness series.
         Providing `exit_planes` as a tuple of int indicates that the tuple contains the
         slice indices after which an exit plane is desired, and hence during a
-        multislice simulation a measurement is created. If `exit_planes` is an integer a
-        measurement will be collected every `exit_planes` number of slices.
+        multislice simulation a measurement is created. If `exit_planes` is an integer
+        `n`, a measurement is collected every `n` slices and after the last slice. The
+        first measurement is then taken at the entrance surface (zero thickness),
+        before any scattering, so the thickness series has ``1 + ceil(num_slices / n)``
+        planes; index it with ``[-1]`` for the exit surface. If `n` exceeds the number
+        of slices, only the exit surface is returned and no thickness axis is added.
     ensemble_axes_metadata : list of AxesMetadata
         Axis metadata for each ensemble axis. The axis metadata must be compatible with
         the shape of the array.
@@ -1523,9 +2537,9 @@ class PotentialArray(BasePotential, FieldArray):
 
     @staticmethod
     def _transmission_function(array, energy):
-        xp = get_array_module(array)
-        sigma = xp.array(energy2sigma(energy), dtype=get_dtype())
-        array = complex_exponential(sigma * array)
+        # complex_exponential_scaled fuses the sigma multiplication into the
+        # GPU sin/cos kernel, avoiding one slice-sized real temporary.
+        array = complex_exponential_scaled(array, energy2sigma(energy))
         return array
 
     @classmethod
@@ -1558,7 +2572,9 @@ class PotentialArray(BasePotential, FieldArray):
                 self._transmission_function,
                 self.array,
                 energy=energy,
-                meta=xp.array((), dtype=get_dtype(complex=True)),
+                meta=xp.array(
+                    (), dtype=np.result_type(self.array.dtype, np.complex64)
+                ),
             )
         else:
             array = self._transmission_function(self.array, energy=energy)
@@ -1568,6 +2584,9 @@ class PotentialArray(BasePotential, FieldArray):
             slice_thickness=self.slice_thickness,
             extent=self.extent,
             energy=energy,
+            exit_planes=self.exit_planes,
+            ensemble_axes_metadata=self.ensemble_axes_metadata,
+            metadata=self.metadata,
         )
         return t
 
@@ -1598,7 +2617,7 @@ class TransmissionFunction(PotentialArray, HasAcceleratorMixin):
 
     Parameters
     ----------
-    array : 3D np.ndarray
+    array : 3D numpy.ndarray
         The array representing the potential slices. The first dimension is the slice
         index and the last two are the spatial dimensions.
     slice_thickness : float
@@ -1611,6 +2630,13 @@ class TransmissionFunction(PotentialArray, HasAcceleratorMixin):
         Lateral sampling of the potential [1 / Å].
     energy : float
         Electron energy [eV].
+    exit_planes : int or tuple of int, optional
+        The slice indices after which an exit plane is desired, as for
+        :class:`.PotentialArray`.
+    ensemble_axes_metadata : list of AxisMetadata, optional
+        Axis metadata for each ensemble axis.
+    metadata : dict, optional
+        A dictionary defining the metadata of the transmission functions.
     """
 
     def __init__(
@@ -1620,20 +2646,30 @@ class TransmissionFunction(PotentialArray, HasAcceleratorMixin):
         extent: Optional[float | tuple[float, float]] = None,
         sampling: Optional[float | tuple[float, float]] = None,
         energy: Optional[float] = None,
+        exit_planes: Optional[int | tuple[int, ...]] = None,
+        ensemble_axes_metadata: Optional[list[AxisMetadata]] = None,
+        metadata: Optional[dict] = None,
     ):
         self._accelerator = Accelerator(energy=energy)
-        super().__init__(array, slice_thickness, extent, sampling)
+        super().__init__(
+            array,
+            slice_thickness,
+            extent,
+            sampling,
+            exit_planes=exit_planes,
+            ensemble_axes_metadata=ensemble_axes_metadata,
+            metadata=metadata,
+        )
+
+    @property
+    def _slice_kwargs(self) -> dict:
+        # The constructor takes no metadata: a transmission function always has
+        # the default metadata of a potential array.
+        return {"extent": self.extent, "energy": self.energy}
 
     def get_chunk(self, first_slice, last_slice) -> TransmissionFunction:
-        array = self.array[first_slice:last_slice]
-        if len(array.shape) == 2:
-            array = array[None]
-        return self.__class__(
-            array,
-            self.slice_thickness[first_slice:last_slice],
-            extent=self.extent,
-            energy=self.energy,
-        )
+        ensemble = (slice(None),) * len(self.ensemble_shape)
+        return self[ensemble + (slice(first_slice, last_slice),)]
 
     def transmission_function(self, energy) -> TransmissionFunction:
         """
@@ -1690,11 +2726,46 @@ class TransmissionFunction(PotentialArray, HasAcceleratorMixin):
         return waves
 
 
+def _snapshots_displaced_along_beam(snapshots) -> bool:
+    """Whether any snapshot moves an atom along the beam relative to the first.
+    Snapshots that are not in memory (a dask array) count as displaced, since
+    they cannot be inspected without computing them."""
+    if not isinstance(snapshots, np.ndarray):
+        return True
+    snapshots = [
+        atoms.item() if isinstance(atoms, np.ndarray) else atoms
+        for atoms in snapshots.ravel()
+    ]
+    reference = snapshots[0].positions[:, 2]
+    for atoms in snapshots[1:]:
+        if len(atoms) != len(reference) or not np.allclose(
+            atoms.positions[:, 2], reference, rtol=0.0, atol=1e-6
+        ):
+            return True
+    return False
+
+
+def _displaced_along_beam(unit: BasePotential) -> bool:
+    """Whether the configurations of `unit` may displace atoms along the beam:
+    frozen phonons with a z direction, or snapshots of an ensemble of atoms whose
+    z coordinates differ. The configurations of a precomputed potential cannot be
+    inspected."""
+    while isinstance(unit, CrystalPotential):
+        unit = unit.potential_unit
+    frozen_phonons = getattr(unit, "frozen_phonons", None)
+    if isinstance(frozen_phonons, FrozenPhonons):
+        return "z" in frozen_phonons.directions.lower()
+    if isinstance(frozen_phonons, AtomsEnsemble):
+        return _snapshots_displaced_along_beam(frozen_phonons.trajectory)
+    if isinstance(frozen_phonons, EnergyResolvedAtomsEnsemble):
+        return _snapshots_displaced_along_beam(frozen_phonons.snapshots)
+    return False
+
+
 def _has_finite_projection(unit) -> bool:
-    """Whether `unit` is a periodic IAM potential with a finite projection, the only
-    kind whose slices near a surface depend on the atoms beyond it and can be
-    recalculated without them."""
-    return isinstance(unit, Potential) and unit.integrator.finite and unit.periodic
+    """Whether `unit` is an IAM potential with a finite projection, the only kind
+    whose slices near a surface depend on the atoms beyond it."""
+    return isinstance(unit, Potential) and unit.integrator.finite
 
 
 class _SurfaceUnits(NamedTuple):
@@ -1714,8 +2785,8 @@ def _surface_units(
 ) -> _SurfaceUnits | None:
     """The units of a crystal of `unit` whose slices are calculated with its
     surfaces, or None when they need not be: when the surfaces are not corrected, for
-    a unit that is not a periodic IAM potential, and for one with an infinite
-    projection (an atom is in one slice)."""
+    a unit that is not an IAM potential, and for one with an infinite projection (an
+    atom is in one slice)."""
     if not correct_surfaces or not _has_finite_projection(unit):
         return None
     reach = safe_ceiling_int(unit._margins()[2] / float(unit.box[2]))
@@ -1732,21 +2803,6 @@ def _surface_units(
 # The distance from the entrance or exit plane of a crystal, in Å, within which the
 # potential of an atom is not corrected well by `correct_surfaces`.
 _SURFACE_ATOM_WARNING_DISTANCE = 0.3
-
-# Set while a crystal is rebuilt from an existing one (a lazy block): the atoms of
-# its unit near the entrance or exit plane were reported when the user made it.
-_surface_atom_warning_suppressed = contextvars.ContextVar(
-    "abtem_surface_atom_warning_suppressed", default=False
-)
-
-
-@contextmanager
-def _surface_atom_warning_silenced():
-    token = _surface_atom_warning_suppressed.set(True)
-    try:
-        yield
-    finally:
-        _surface_atom_warning_suppressed.reset(token)
 
 
 def _warn_if_atoms_near_surfaces(unit, repetitions_z: int) -> None:
@@ -1776,24 +2832,8 @@ def _warn_if_atoms_near_surfaces(unit, repetitions_z: int) -> None:
         "a focused probe the intensity at the columns of atoms on the plane can be "
         "off by 10 % or more. Center the atoms in the cell, e.g. with "
         "`atoms.center(axis=2)`, to move them away from the plane.",
-        stacklevel=3,
+        stacklevel=_stacklevel_outside_package(),
     )
-
-
-def _unit_configurations(unit: Potential) -> list[Atoms]:
-    """The atoms of every configuration of the periodic potential `unit` as it slices
-    them: transformed to its box, displaced by its frozen phonons and wrapped into the
-    box, in the order of its ensemble."""
-    if unit.ensemble_shape:
-        members = [member.item() for _, _, member in unit.generate_blocks(1)]
-    else:
-        members = [unit]
-
-    configurations = []
-    for member in members:
-        atoms = member.frozen_phonons.randomize(member._transform_atoms()[0])
-        configurations.append(_wrap_and_snap_atoms(atoms.copy()))
-    return configurations
 
 
 class CrystalPotential(_PotentialBuilder):
@@ -1827,30 +2867,36 @@ class CrystalPotential(_PotentialBuilder):
     num_frozen_phonons : int, optional
         Number of crystal realisations in the frozen-phonon ensemble; each
         realisation independently rebuilds its own pool of atomic
-        displacement snapshots.
+        displacement snapshots. Without `seeds`, the member seeds are spawned
+        from the crystal's root seed (see `seeds`).
     exit_planes : int or tuple of int, optional
         The `exit_planes` argument can be used to calculate thickness series.
         Providing `exit_planes` as a tuple of int indicates that the tuple contains the
         slice indices after which an exit plane is desired, and hence during a
         multislice simulation a measurement is created. If `exit_planes` is an integer
-        a measurement will be collected every `exit_planes` number of slices.
-    seeds: int or sequence of int
-        Seed for the random number generator (RNG), or one seed for each RNG in the
-        frozen phonon ensemble. Without `seeds` (and `num_frozen_phonons`), the
-        crystal is drawn from a root seed fixed when it is created, so that every
-        part of a simulation sees the same crystal: the seeds of the unit's
-        `FrozenPhonons` determine it, and a unit with several configurations but
-        no `FrozenPhonons` (a built potential ensemble, a list of GPAW
-        calculators) gets a random one. Two crystals made from one `FrozenPhonons`
-        unit are therefore the same crystal; pass `seeds` for independent ones.
+        `n`, a measurement is collected every `n` slices and after the last slice. The
+        first measurement is then taken at the entrance surface (zero thickness),
+        before any scattering, so the thickness series has ``1 + ceil(num_slices / n)``
+        planes; index it with ``[-1]`` for the exit surface. If `n` exceeds the number
+        of slices, only the exit surface is returned and no thickness axis is added.
+    seeds: int or sequence of int, optional
+        One seed for each member of the frozen-phonon ensemble. An int is the seed
+        of a one-member ensemble, or, with `num_frozen_phonons`, the seed the
+        member seeds are drawn from. Without `seeds`, the crystal is drawn from a
+        root seed fixed when it is created, so that every simulation of it sees
+        the same crystal: the seeds of the unit's `FrozenPhonons` determine it,
+        and a unit with several configurations but no `FrozenPhonons` (a built
+        potential ensemble, a list of GPAW calculators) gets a random one. Two
+        crystals made from one `FrozenPhonons` unit are therefore the same
+        crystal, with the same mosaic; pass different `seeds` for independent
+        crystals.
     ensemble_mean : bool, optional
         If True (default), the mean over the frozen-phonon ensemble is calculated.
         If False, the individual configurations are returned.
     correct_surfaces : bool, optional
         Whether to calculate the slices at the surfaces of the crystal as they are in
-        a slab, for a unit that is a periodic :class:`.Potential` with a finite
-        projection (it has no effect on any other unit). The default is False, as in
-        abTEM 1.0.11; it becomes True in abTEM 1.1.
+        a slab. The default is True for a unit that is a :class:`.Potential` with a
+        finite projection, and False otherwise.
 
         The slices of a finite projection hold the potential of the atoms within the
         integration cutoff of them. In a periodic stack of the unit, the first and last
@@ -1886,23 +2932,84 @@ class CrystalPotential(_PotentialBuilder):
 
         The potential of ``1 + min(repetitions[2], 2 * ceil(cutoff / unit height))``
         units is held per configuration of the unit, for the calculation of which
-        about ``4 * ceil(cutoff / unit height)`` units are needed, once per pool. An
-        infinite projection assigns each atom to one slice, so it has no surface to
-        correct. The potential of a unit that is not a periodic `Potential` (a
-        precomputed `PotentialArray`, `GPAWPotential`, a non-periodic `Potential`) is
-        not recalculated, and its surface slices are left as they are.
+        about ``4 * ceil(cutoff / unit height)`` units are needed, once per pool (so
+        once per ensemble member that reseeds its own). An infinite projection assigns
+        each atom to one slice, so it has no surface to correct. The potential of a
+        unit that is not a `Potential` (a precomputed `PotentialArray`,
+        `GPAWPotential`) cannot be recalculated, and its surface slices are left as
+        they are.
+    mixing : str, optional
+        How the configurations of a unit with frozen phonons are combined in
+        every slice. ``"random"`` (default) draws one configuration per lateral
+        tile, which needs a pool large enough that the tiles rarely
+        repeat a configuration; a small, heavily reused pool gives spurious
+        coherent features near the HOLZ rings.
+
+        ``"phase_scramble"`` combines all configurations of the unit in every
+        slice, as the sum of their transmission functions with independent
+        random phases, divided by their number, following the phase scrambling
+        algorithm of B.G. Mendis, Microsc. Microanal. 29 (2023) 1111. Its diffuse
+        intensity is not equal to that of frozen phonons: it depends on the pool
+        size and on the slicing, and it varies strongly from one pass to the
+        next. Use it only if you know the method and its limits; ``"random"``
+        is the choice for quantitative results. The pool is the unit's own, and a
+        unit without frozen phonons is not mixed. One set of phases mixes the
+        whole slice, so tiles of a mixed unit would be identical and put all
+        the scattering on the unit's reciprocal lattice: the unit must span the
+        lateral cell, and ``repetitions[:2]`` other than ``(1, 1)`` raise a
+        ValueError for a unit of more than one configuration. The
+        configurations should not be displaced along the beam
+        (``directions="xy"``), since an atom that crosses a slice
+        boundary in some configurations but not others adds pathways that do
+        not conserve the atoms, which strongly suppresses the Bragg-disk
+        contrast. A warning is given for frozen phonons with a z direction and
+        for an ensemble of atoms whose snapshots differ in z (a lazy trajectory,
+        which cannot be inspected without computing it, always warns).
+
+        The mixed slices are transmission functions, so they depend on the
+        energy and are only generated by ``generate_slices(energy=...)``, which
+        the Fourier multislice calls. Building, iterating and chunking the
+        crystal raise ``NotImplementedError``, as do the scattering matrix, the
+        core-loss multislice and `RealSpaceMultislice`. A mixed transmission
+        function is not unitary, so the multislice rescales every wave function
+        to its incident intensity after every slice. This also keeps the
+        intensity a static potential loses (beyond the antialiasing aperture,
+        or to an absorptive potential), so absolute intensities, such as those of
+        a thickness series, differ from those of ``mixing="random"``. The
+        complex transmission functions of the configurations are made on the
+        unit cell as the slices are first needed and are kept for the run, so
+        mixing holds up to twice the memory of the pool on top of it.
     """
 
-    # A crystal pickled before `correct_surfaces` loads without it.
-    _correct_surfaces = False
+    # Derived state: the sliced atoms, as on _FieldBuilderFromAtoms (built by
+    # this class's own get_sliced_atoms(); CrystalPotential descends from
+    # _PotentialBuilder, so it does not inherit that declaration), and the pools
+    # that _partition_args builds once, for all members or for each member, and
+    # the flag that makes it keep the pools of each member it builds.
+    _eq_exclude = (
+        "_sliced_atoms",
+        "_shared_pool",
+        "_member_pools",
+        "_hold_member_pools",
+    )
 
     # Appended to a FrozenPhonons unit's seeds to make the root seed of a
     # crystal (see _root_seed_of): "CRYS" in ASCII.
     _root_seed_tag = 0x43525953
 
-    # the derived state of get_sliced_atoms(), as in _FieldBuilderFromAtoms, which this
-    # class does not inherit from
-    _eq_exclude = ("_sliced_atoms",)
+    # A crystal pickled without a shared pool or member pools loads with none;
+    # `__setstate__` gives one pickled without a root seed that of a fresh crystal
+    # of its unit, or none when it has member seeds.
+    _shared_pool = None
+    _member_pools = None
+    _mixing = "random"
+
+    # `_holding_build_state` sets it on the instance for the duration of the
+    # context and restores the previous value.
+    _hold_member_pools = False
+
+    # A crystal pickled before `correct_surfaces` loads without it.
+    _correct_surfaces = False
 
     def __init__(
         self,
@@ -1912,7 +3019,8 @@ class CrystalPotential(_PotentialBuilder):
         exit_planes: int | None = None,
         seeds: int | tuple[int, ...] | None = None,
         ensemble_mean: bool = True,
-        correct_surfaces: bool = False,
+        correct_surfaces: bool | None = None,
+        mixing: str = "random",
         _root_seed: int | tuple[int, ...] | None = None,
     ):
         # _root_seed is given when a crystal is rebuilt, e.g. for a lazy block
@@ -1923,11 +3031,17 @@ class CrystalPotential(_PotentialBuilder):
                 root_seed = self._root_seed_of(potential_unit)
             self._seeds = None
         else:
-            if num_frozen_phonons is None and seeds:
-                assert isinstance(seeds, tuple)
+            if seeds is None:
+                root = np.random.SeedSequence(self._root_seed_of(potential_unit))
+                # one distinct seed per member: a repeat takes the next child
+                members = {}
+                while len(members) < num_frozen_phonons:
+                    for child in root.spawn(num_frozen_phonons - len(members)):
+                        members.setdefault(int(child.generate_state(1)[0]))
+                seeds = tuple(members)
+            elif num_frozen_phonons is None:
+                seeds = validate_seeds(seeds)
                 num_frozen_phonons = len(seeds)
-            elif num_frozen_phonons is None and seeds is None:
-                num_frozen_phonons = 1
 
             self._seeds = validate_seeds(seeds, num_frozen_phonons)
 
@@ -1968,11 +3082,25 @@ class CrystalPotential(_PotentialBuilder):
             periodic=True,
         )
 
+        # A unit without a `gpts` or `sampling` of its own has a default grid, which
+        # waves with a `gpts` or `sampling` of their own override (see `Grid.match`):
+        # so does the grid of the crystal made of it.
+        self.grid._gpts_is_default = bool(
+            getattr(potential_unit.grid, "gpts_is_default", False)
+        )
+
+        if mixing not in ("random", "phase_scramble"):
+            raise ValueError(
+                f"mixing must be 'random' or 'phase_scramble', got '{mixing}'"
+            )
+
         self._potential_unit = potential_unit
         self._repetitions = repetitions
         self._ensemble_mean = ensemble_mean
+        if correct_surfaces is None:
+            correct_surfaces = _has_finite_projection(potential_unit)
         self._correct_surfaces = bool(correct_surfaces)
-        if self._correct_surfaces and not _surface_atom_warning_suppressed.get():
+        if self._correct_surfaces and not _box_strain_warning_suppressed.get():
             _warn_if_atoms_near_surfaces(potential_unit, repetitions[2])
         if repetitions[2] > 1:
             # a crystal anywhere down the chain of units
@@ -1991,12 +3119,30 @@ class CrystalPotential(_PotentialBuilder):
                         "correct_surfaces=False to the crystal that corrects them."
                     )
                 unit = unit.potential_unit
+        self._mixing = mixing
+        if self._phase_scrambles and tuple(repetitions[:2]) != (1, 1):
+            raise ValueError(
+                "mixing='phase_scramble' mixes every slice with one set of phases, "
+                "so the lateral tiles of the unit would be identical and all the "
+                "scattering would lie on the unit's reciprocal lattice. Give the "
+                "crystal a unit that spans the lateral cell (repetitions[:2] == "
+                f"(1, 1), got {tuple(repetitions[:2])}) or use mixing='random'."
+            )
+        if self._phase_scrambles and _displaced_along_beam(potential_unit):
+            warnings.warn(
+                "mixing='phase_scramble' combines the configurations of the unit "
+                "in every slice, and its frozen phonons are displaced along the "
+                "beam: an atom that crosses a slice boundary in some "
+                "configurations but not others strongly suppresses the Bragg-disk "
+                "contrast. Use frozen phonons with directions='xy'.",
+                stacklevel=2,
+            )
         self._sliced_atoms: Optional[BaseSlicedAtoms] = None
         self._root_seed = root_seed
+        self._shared_pool: Optional[PotentialArray] = None
+        self._member_pools: Optional[tuple[PotentialArray, ...]] = None
 
     def __setstate__(self, state):
-        # A crystal pickled without a root seed gets that of a fresh crystal of
-        # its unit, or none when it has member seeds.
         self.__dict__.update(state)
         if "_root_seed" not in state:
             self._root_seed = (
@@ -2004,12 +3150,6 @@ class CrystalPotential(_PotentialBuilder):
                 if self._seeds is not None
                 else self._root_seed_of(self._potential_unit)
             )
-
-    def __eq__(self, other):
-        # The root seed is an identity, compared exactly: the generic equality
-        # compares numbers to a relative tolerance, under which two different
-        # 128-bit roots can compare equal.
-        return super().__eq__(other) and self._root_seed == other._root_seed
 
     @property
     def ensemble_mean(self) -> bool:
@@ -2035,6 +3175,69 @@ class CrystalPotential(_PotentialBuilder):
             return len(self._seeds)
 
     @property
+    def mixing(self) -> str:
+        """How the configurations of the unit are combined in every slice."""
+        return self._mixing
+
+    @property
+    def _phase_scrambles(self) -> bool:
+        """Whether the slices are phase-scrambled transmission functions: with
+        ``mixing="phase_scramble"`` and a unit of more than one configuration."""
+        return (
+            self._mixing == "phase_scramble"
+            and self.potential_unit.num_configurations > 1
+        )
+
+    def __iter__(self):
+        self._require_unmixed("Iterating over the slices")
+        return super().__iter__()
+
+    def _require_unmixed(self, method: str) -> None:
+        if self._phase_scrambles:
+            raise NotImplementedError(
+                f"{method} is not supported for mixing='phase_scramble': the mixed "
+                "slices are transmission functions, which depend on the energy. "
+                "Use generate_slices(energy=...) or the Fourier multislice."
+            )
+
+    def build(
+        self,
+        first_slice: int = 0,
+        last_slice: Optional[int] = None,
+        max_batch: int | str = 1,
+        lazy: Optional[bool] = None,
+        _members: Optional[list] = None,
+    ) -> FieldArray:
+        """
+        Build the potential.
+
+        Parameters
+        ----------
+        first_slice : int, optional
+            Index of the first slice of the generated potential.
+        last_slice : int, optional
+            Index of the last slice of the generated potential
+        max_batch : int or str, optional
+            Maximum number of slices to calculate in task. Default is 1.
+        lazy : bool, optional
+            If True, create the wave functions lazily, otherwise, calculate instantly.
+            If None, this defaults to the value set in the configuration file.
+
+        Returns
+        -------
+        potential_array : PotentialArray
+            The built potential as an array.
+
+        Raises
+        ------
+        NotImplementedError
+            For ``mixing="phase_scramble"``, whose slices are transmission
+            functions.
+        """
+        self._require_unmixed("build()")
+        return super().build(first_slice, last_slice, max_batch, lazy, _members)
+
+    @property
     def seeds(self):
         return self._seeds
 
@@ -2054,8 +3257,10 @@ class CrystalPotential(_PotentialBuilder):
             and (gpts[1] % self.repetitions[1] == 0)
         ):
             raise ValueError(
-                "Number of grid points must be divisible by the number of potential"
-                " repetitions."
+                f"The gpts {tuple(gpts)} are not divisible by the lateral repetitions "
+                f"{tuple(self.repetitions[:2])} of the CrystalPotential: the number "
+                "of grid points must be divisible by the number of potential "
+                "repetitions."
             )
         unit_gpts = (
             gpts[0] // self._repetitions[0],
@@ -2067,6 +3272,24 @@ class CrystalPotential(_PotentialBuilder):
         # The unit first: a unit that rejects its gpts leaves the crystal unchanged.
         self._potential_unit.gpts = unit_gpts
         self.grid.gpts = gpts
+
+    def _adopt_explicit_grid(self, gpts, sampling=None):
+        """
+        Take the grid of waves that override the default grid of this crystal (see
+        `Grid.match`). A `sampling` is rounded up to whole units, as the `sampling`
+        setter does; `gpts` must be divisible by the lateral repetitions.
+        """
+        if sampling is not None:
+            self.sampling = sampling
+            return
+        if any(g % r for g, r in zip(gpts, self.repetitions[:2])):
+            raise ValueError(
+                f"The waves have gpts {tuple(gpts)}, which the lateral repetitions "
+                f"{tuple(self.repetitions[:2])} of the CrystalPotential do not divide. "
+                "Give the waves gpts divisible by the repetitions or a sampling, or "
+                "give the unit gpts or a sampling of its own."
+            )
+        self.gpts = gpts
 
     def match_grid(self, other, check_match: bool = False):
         """Match the grid to another object with a Grid, keeping the unit in step."""
@@ -2144,24 +3367,24 @@ class CrystalPotential(_PotentialBuilder):
         The atoms of the full crystal grouped into the slices given by the slice
         thicknesses.
 
-        The atoms are reconstructed by tiling the unit potential's transformed
-        (orthogonalised) atoms by the crystal repetitions. This makes
-        ``CrystalPotential`` work with any code path that derives atomic sites
-        from a potential via ``get_sliced_atoms`` -- e.g. the core-loss EELS
-        driver's automatic site extraction -- without special-casing the
-        repeating-unit structure.
+        The atoms are those of the crystal that `generate_slices` builds. A unit
+        without frozen phonons is tiled: its transformed (orthogonalised) atoms
+        are repeated by the crystal repetitions. A unit with frozen phonons is a
+        pool of displaced configurations, and every repeated unit (each lateral
+        tile of every `z`-repetition) takes the displaced atoms of the pool
+        configuration its slices are built from, at the offset of that unit.
+        This makes ``CrystalPotential`` work with any code path that derives
+        atomic sites from a potential via ``get_sliced_atoms`` -- e.g. the
+        core-loss EELS drivers' automatic site extraction, whose sites then sit
+        on the displaced atoms the elastic slices hold, as for ``Potential``.
 
         Notes
         -----
-        - **Frozen phonons are not displaced.** ``get_transformed_atoms``
-          returns the equilibrium (mean) positions, so the returned sites are
-          the un-displaced atomic columns. This is deliberate: a
-          ``CrystalPotential`` ensemble draws an independent random unit
-          configuration per z-repetition, so there is no single displaced
-          realisation to return, and atomic-column site identification (the
-          main consumer) wants the equilibrium column positions anyway. This
-          differs from ``Potential.get_sliced_atoms``, which applies the
-          frozen-phonon displacement of its single configuration.
+        - The atoms are those of one crystal: of the first member of a
+          frozen-phonon ensemble (`seeds`), whose slices `generate_slices`
+          yields, as ``Potential.get_sliced_atoms`` returns those of its first
+          configuration. Each member of an ensemble is a crystal of its own,
+          and the core-loss drivers take the sites of each member from it.
         - The result is cached; the tile is non-trivial for large supercells.
 
         Returns
@@ -2179,8 +3402,11 @@ class CrystalPotential(_PotentialBuilder):
                 "PotentialArray). Pass the scattering sites explicitly instead."
             )
 
-        unit_atoms = self._potential_unit.get_transformed_atoms()
-        tiled_atoms = unit_atoms * self._repetitions
+        if self._has_displaced_atoms:
+            tiled_atoms = self._displaced_atoms()
+        else:
+            unit_atoms = self._potential_unit.get_transformed_atoms()
+            tiled_atoms = unit_atoms * self._repetitions
 
         self._sliced_atoms = SliceIndexedAtoms(
             tiled_atoms, slice_thickness=self.slice_thickness
@@ -2188,10 +3414,59 @@ class CrystalPotential(_PotentialBuilder):
 
         return self._sliced_atoms
 
+    @property
+    def _has_displaced_atoms(self) -> bool:
+        """Whether the unit is a pool of displaced configurations of atoms it
+        can return (see `_displaced_atoms`): the crystals of the members of an
+        ensemble then differ in their atoms."""
+        frozen_phonons = getattr(self._potential_unit, "frozen_phonons", None)
+        return (
+            hasattr(self._potential_unit, "to_atoms_ensemble")
+            and isinstance(frozen_phonons, BaseFrozenPhonons)
+            and not isinstance(frozen_phonons, DummyFrozenPhonons)
+        )
+
+    def _displaced_atoms(self) -> Atoms:
+        """The displaced atoms of the crystal `generate_slices` builds: for
+        every repeated unit, the configuration of the pool that `_draw_mosaic`
+        draws for it, translated to the offset of the unit."""
+        member_seed = None if self.seeds is None else int(self.seeds[0])
+        pool_unit = self._pool_unit_for_member(member_seed)
+        # The configurations of the pool, in the order its build stacks them:
+        # transformed to the unit's box, displaced, and wrapped into it (see
+        # Potential.to_atoms_ensemble), exactly as the pool's slices hold them.
+        configurations = list(
+            np.asarray(pool_unit.to_atoms_ensemble().trajectory, dtype=object).ravel()
+        )
+        drawn_tiles = self._draw_mosaic(len(configurations))
+        if drawn_tiles is None:
+            drawn_tiles = np.zeros(
+                (self.repetitions[2],) + tuple(self.repetitions[:2]), dtype=int
+            )
+
+        # The unit's box, as the mosaic places it: lateral tile (a, b) of
+        # z-repetition k is offset by (a, b, k) times the box.
+        box = np.asarray(pool_unit.box, dtype=float)
+        arrays: dict[str, list[np.ndarray]] = {
+            key: [] for key in configurations[0].arrays
+        }
+        for (k, a, b), config_idx in np.ndenumerate(drawn_tiles):
+            configuration = configurations[config_idx]
+            offset = box * (a, b, k)
+            for key in arrays:
+                value = configuration.arrays[key]
+                arrays[key].append(value + offset if key == "positions" else value)
+
+        displaced = Atoms(cell=np.diag(box * np.array(self.repetitions)), pbc=True)
+        for key, values in arrays.items():
+            displaced.arrays[key] = np.concatenate(values)
+        displaced.arrays.pop(SOURCE_INDEX, None)
+        return displaced
+
     @classmethod
     def _from_partitioned_args_func(cls, *args, **kwargs):
         args = unpack_blockwise_args(args)
-        potential, seed = args[0]
+        potential, seed, shared_pool, member_pools = args[0]
         if hasattr(potential, "item"):
             potential = potential.item()
 
@@ -2201,13 +3476,15 @@ class CrystalPotential(_PotentialBuilder):
             num_frozen_phonons = None
 
         # the atoms near a surface were reported where the crystal was made
-        with _surface_atom_warning_silenced():
+        with _box_strain_warning_silenced():
             new = cls(
                 potential_unit=potential,
                 seeds=seed,
                 num_frozen_phonons=num_frozen_phonons,
                 **kwargs,
             )
+        new._shared_pool = shared_pool
+        new._member_pools = member_pools
         return _wrap_with_array(new)
 
     def _from_partitioned_args(self):
@@ -2230,7 +3507,64 @@ class CrystalPotential(_PotentialBuilder):
         else:
             old_chunks = chunks
 
+        potential_unit = self.potential_unit
+        # A lazily built PotentialArray unit is computed once, here, for all
+        # ensemble members. Left lazy, every member's generate_slices would
+        # compute it again, as a nested compute inside that member's task.
+        unit_is_lazy = (
+            isinstance(potential_unit, PotentialArray) and potential_unit.is_lazy
+        )
+        # Unless every member reseeds its own frozen-phonon pool (see
+        # _pool_unit_for_member), the members of an unbuilt unit draw from one
+        # pool. It is built once, here, for all members and blocks, rather
+        # than by every member's generate_slices. Members that reseed their
+        # pools are given them in a lazy graph or hold them in
+        # _holding_build_state (see below).
+        shared_pool = self._shared_pool
+        member_pools = self._member_pools
+        fp = getattr(potential_unit, "frozen_phonons", None)
+        pool_per_member = (
+            self.seeds is not None
+            and isinstance(fp, FrozenPhonons)
+            and fp.num_configs > 1
+        )
+        build_pool = (
+            shared_pool is None
+            and not pool_per_member
+            and not isinstance(potential_unit, PotentialArray)
+        )
+
         if lazy:
+            if unit_is_lazy:
+                # one task of this graph, which every block depends on
+                lazy_unit = dask.delayed(
+                    partial(
+                        potential_unit.__class__,
+                        **potential_unit._copy_kwargs(exclude=("array",)),
+                    )
+                )(potential_unit.array)
+            else:
+                lazy_unit = dask.delayed(potential_unit)
+
+            if build_pool:
+                # one task of this graph, which every block depends on; it
+                # derives the pool from the graph's one copy of the unit
+                shared_pool = dask.delayed(self._build_shared_pool)(
+                    lazy_unit, self._min_pool_size, self._surface_repetitions
+                )
+            elif shared_pool is not None:
+                shared_pool = dask.delayed(shared_pool)
+
+            if pool_per_member and member_pools is None:
+                # One task per member, which every block of the member depends
+                # on, so that each member's pool is built once per graph rather
+                # than once per block. Like the shared pool, it is derived from
+                # the graph's one copy of the unit. A pool is held until the last
+                # block of its member has run.
+                member_pools = self._build_member_pools(
+                    lazy_unit, dask.delayed(self._build_member_pool)
+                )
+
             arrays = []
 
             for i, (start, stop) in enumerate(chunk_ranges(chunks)[0]):
@@ -2239,8 +3573,15 @@ class CrystalPotential(_PotentialBuilder):
                 else:
                     seeds = None
 
-                lazy_atoms = dask.delayed(self.potential_unit)
-                lazy_args = dask.delayed(_wrap_with_array)((lazy_atoms, seeds), ndims=1)
+                lazy_args = dask.delayed(_wrap_with_array)(
+                    (
+                        lazy_unit,
+                        seeds,
+                        shared_pool,
+                        None if member_pools is None else member_pools[start:stop],
+                    ),
+                    ndims=1,
+                )
                 lazy_array = da.from_delayed(lazy_args, shape=(1,), dtype=object)
                 arrays.append(lazy_array)
 
@@ -2250,7 +3591,16 @@ class CrystalPotential(_PotentialBuilder):
                 array = array[0]
 
         else:
-            potential_unit = self.potential_unit
+            if unit_is_lazy:
+                potential_unit = potential_unit.ensure_computed(progress_bar=False)
+            if build_pool:
+                shared_pool = self._build_shared_pool(
+                    potential_unit, self._min_pool_size, self._surface_repetitions
+                )
+            elif pool_per_member and member_pools is None and self._hold_member_pools:
+                member_pools = self._member_pools = self._build_member_pools(
+                    potential_unit, self._build_member_pool
+                )
 
             array = np.zeros((len(chunks[0]),), dtype=object)
             for i, (start, stop) in enumerate(chunk_ranges(chunks)[0]):
@@ -2259,15 +3609,56 @@ class CrystalPotential(_PotentialBuilder):
                 else:
                     seeds = None
 
-                itemset(array, i, (potential_unit, seeds))
+                # An eager ensemble runs its members one after another. A member
+                # that reseeds its pool builds it for each multislice it runs,
+                # unless it was given its pool as a member of a lazy block, or
+                # runs them inside _holding_build_state, which keeps the pool
+                # built above.
+                itemset(
+                    array,
+                    i,
+                    (
+                        potential_unit,
+                        seeds,
+                        shared_pool,
+                        None if member_pools is None else member_pools[start:stop],
+                    ),
+                )
 
             if old_chunks == ():
                 array = _wrap_with_array(array[0], ndims=0)
 
         return (array,)
 
+    def _build_member_pools(self, unit, build) -> tuple:
+        """The pools of the members of this crystal, one for each seed, made by
+        `build` (`_build_member_pool`, or a delayed version of it)."""
+        return tuple(
+            build(unit, self._min_pool_size, int(seed), self._surface_repetitions)
+            for seed in self.seeds
+        )
+
+    @contextmanager
+    def _holding_build_state(self):
+        """Holds the pools of the members that reseed their own for the
+        multislices inside the context (see `_partition_args`); on exit the
+        crystal holds the pools and the hold it had on entry. A crystal with N
+        members holds N pools inside the context; `SMatrix.build` enters it with
+        crystals of one member."""
+        prior_pools, prior_hold = self._member_pools, self._hold_member_pools
+        self._hold_member_pools = True
+        try:
+            yield
+        finally:
+            self._hold_member_pools = prior_hold
+            self._member_pools = prior_pools
+
     @property
-    def _n_lateral_tiles(self) -> int:
+    def _min_pool_size(self) -> int:
+        """The number of configurations the pool is enlarged to (see `_pool_unit`):
+        the number of lateral tiles, which is 1 for a phase-scrambled crystal, since
+        `__init__` refuses its lateral repetitions. A unit of one configuration is
+        not enlarged, whatever this returns."""
         return self.repetitions[0] * self.repetitions[1]
 
     @classmethod
@@ -2275,17 +3666,18 @@ class CrystalPotential(_PotentialBuilder):
         cls, potential_unit: BasePotential
     ) -> int | tuple[int, ...] | None:
         """The entropy of the ``np.random.SeedSequence`` that draws the mosaic
-        of a crystal without ``seeds``.
+        of a crystal without ``seeds``, and from which the member seeds of one
+        with only ``num_frozen_phonons`` are spawned.
 
         It is fixed when the crystal is created, so that every
-        ``generate_slices`` call of one crystal (every lazy block, plane-wave
-        batch and potential chunk of a simulation) draws the same crystal. For a
-        ``FrozenPhonons`` unit it is all of the unit's seeds followed by a tag,
-        so a seeded ``FrozenPhonons`` makes the crystal reproducible, and its
-        stream is independent of the ``default_rng(seed)`` streams
-        ``FrozenPhonons`` draws its configurations from. Any other unit with more
-        than one configuration gets fresh entropy. A unit with one configuration
-        draws no mosaic and gets none.
+        ``generate_slices`` call of one crystal (every lazy block, every pass
+        of a simulation) draws the same crystal. For a ``FrozenPhonons`` unit
+        it is all of the unit's seeds followed by a tag, so a seeded
+        ``FrozenPhonons`` makes the crystal reproducible, and its streams are
+        independent of the ``default_rng(seed)`` streams ``FrozenPhonons``
+        draws its configurations from. Any other unit with more than one
+        configuration gets fresh entropy. A unit with one configuration draws
+        no mosaic and gets none.
         """
         fp = getattr(potential_unit, "frozen_phonons", None)
         if isinstance(fp, FrozenPhonons):
@@ -2293,6 +3685,33 @@ class CrystalPotential(_PotentialBuilder):
         if potential_unit.num_configurations > 1:
             return np.random.SeedSequence().entropy
         return None
+
+    def _pool_unit_for_member(self, member_seed: Optional[int]) -> BasePotential:
+        """The unit to draw pool configurations from for one ensemble member, or
+        for the single default builder (see `_pool_unit`)."""
+        return self._pool_unit(self.potential_unit, self._min_pool_size, member_seed)
+
+    @classmethod
+    def _build_shared_pool(
+        cls, unit: BasePotential, n_tiles: int, surface_repetitions: int | None
+    ) -> PotentialArray:
+        """The pool every member draws from, unless each reseeds its own."""
+        return cls._build_pool_array(
+            cls._pool_unit(unit, n_tiles, None), surface_repetitions
+        )
+
+    @classmethod
+    def _build_member_pool(
+        cls,
+        unit: BasePotential,
+        n_tiles: int,
+        member_seed: int,
+        surface_repetitions: int | None,
+    ) -> PotentialArray:
+        """The pool of the member with seed `member_seed`, which reseeds its own."""
+        return cls._build_pool_array(
+            cls._pool_unit(unit, n_tiles, member_seed), surface_repetitions
+        )
 
     @property
     def _surface_repetitions(self) -> int | None:
@@ -2322,9 +3741,10 @@ class CrystalPotential(_PotentialBuilder):
         if units is None:
             return potentials
 
-        stack = cls._build_surface_stack(
-            pool_unit, _unit_configurations(pool_unit), units
-        )
+        configurations = np.asarray(
+            pool_unit.to_atoms_ensemble().trajectory, dtype=object
+        ).ravel()
+        stack = cls._build_surface_stack(pool_unit, configurations, units)
 
         array = potentials.array
         single = array.ndim == 3
@@ -2409,10 +3829,14 @@ class CrystalPotential(_PotentialBuilder):
         indices[entrance_surface] = n_unit + crystal[entrance_surface]
         return indices
 
-    def _pool_unit_for_member(self, member_seed: Optional[int]) -> BasePotential:
+    @staticmethod
+    def _pool_unit(
+        unit: BasePotential, n_tiles: int, member_seed: Optional[int]
+    ) -> BasePotential:
         """Return the unit potential to draw pool configurations from for one
         ensemble member (``member_seed`` is that member's seed), or for the
-        single default builder (``member_seed`` is None).
+        single default builder (``member_seed`` is None), of a crystal of
+        ``n_tiles`` lateral tiles of ``unit``.
 
         Two independent adjustments are made when the unit carries frozen
         phonons; a precomputed ``PotentialArray`` unit has a fixed pool and is
@@ -2440,8 +3864,6 @@ class CrystalPotential(_PotentialBuilder):
            member gets its own independent set of atomic snapshots. This adds
            no cost: the pool was already rebuilt once per member.
         """
-        unit = self.potential_unit
-        n_tiles = self._n_lateral_tiles
         fp = getattr(unit, "frozen_phonons", None)
         if not isinstance(fp, FrozenPhonons) or fp.num_configs <= 1:
             return unit
@@ -2477,35 +3899,20 @@ class CrystalPotential(_PotentialBuilder):
             return pool_unit
 
         kwargs = unit._copy_kwargs(exclude=("atoms",))
-        return type(unit)(new_fp, **kwargs)
+        # The unit's box was reported when the potential was constructed.
+        with _box_strain_warning_silenced():
+            return type(unit)(new_fp, **kwargs)
 
-    def generate_slices(
-        self,
-        first_slice: int = 0,
-        last_slice: Optional[int] = None,
-        return_depth: bool = False,
-    ):
-        """
-        Generate the slices for the potential.
-
-        Parameters
-        ----------
-        first_slice : int, optional
-            Index of the first slice of the generated potential.
-        last_slice : int, optional
-            Index of the last slice of the generated potential.
-        return_depth : bool
-            If True, return the depth of each generated slice.
-
-        Yields
-        ------
-        slices : generator of np.ndarray
-            Generator for the array of slices.
-        """
-        # if hasattr(self.potential_unit, "array")
-        #    potentials = self.potential_unit
-        member_seed = None if self.seeds is None else int(self.seeds[0])
-        pool_unit = self._pool_unit_for_member(member_seed)
+    def _built_pool(self) -> PotentialArray:
+        """The configurations the slices are drawn from, in memory, with a leading
+        configuration axis."""
+        if self._shared_pool is not None:
+            pool_unit = self._shared_pool
+        elif self._member_pools is not None:
+            pool_unit = self._member_pools[0]
+        else:
+            member_seed = None if self.seeds is None else int(self.seeds[0])
+            pool_unit = self._pool_unit_for_member(member_seed)
         if not isinstance(pool_unit, PotentialArray):
             potentials = self._build_pool_array(pool_unit, self._surface_repetitions)
         else:
@@ -2521,40 +3928,150 @@ class CrystalPotential(_PotentialBuilder):
         # eager consumers such as build(lazy=False) cannot place those into a
         # CuPy array, and on CPU compute them one slice at a time. The unit cell
         # is small; materialise it once, into a new object, so that the caller's
-        # unit stays lazy.
-        if potentials.is_lazy:
-            potentials = potentials.__class__(
-                potentials.array.compute(scheduler="synchronous"),
-                **potentials._copy_kwargs(exclude=("array",)),
-            )
+        # unit stays lazy. Blocks from _partition_args already receive it in
+        # memory; this covers direct calls. The synchronous scheduler keeps a
+        # compute that runs inside a task from starting a nested thread pool,
+        # and CuPy kernels from running concurrently.
+        return potentials.ensure_computed(scheduler="synchronous", progress_bar=False)
 
-        if member_seed is None:
-            rng = np.random.default_rng(np.random.SeedSequence(self._root_seed))
-        else:
-            rng = np.random.default_rng(member_seed)
+    def _mixing_rng(self) -> np.random.Generator:
+        # The seed of the first member, as the pool uses (see `_built_pool`), or,
+        # without seeds, the crystal's root seed, so every call draws the same.
+        if self.seeds is None:
+            return np.random.default_rng(np.random.SeedSequence(self._root_seed))
+        return np.random.default_rng(int(self.seeds[0]))
 
-        if last_slice is None:
-            last_slice = len(self)
+    def _draw_scramble_phases(self, n_configs: int) -> np.ndarray:
+        """The random phases [cycles] with which ``mixing="phase_scramble"``
+        combines the pool configurations: ``n_configs - 1`` for every slice of
+        the crystal (the first configuration keeps phase zero). Drawn for the
+        whole crystal at once, so every chunk of it sees the same phases."""
+        return self._mixing_rng().random((len(self._pool_indices()), n_configs - 1))
+
+    def _draw_mosaic(self, n_configs: int) -> Optional[np.ndarray]:
+        """The pool configuration of every repeated unit of the crystal, drawn
+        from a pool of `n_configs` configurations: an index into the pool for
+        every lateral tile of every z-repetition, with axes z-repetition,
+        ``repetitions[0]`` and ``repetitions[1]``. None for a pool of one
+        configuration, which is tiled instead.
+
+        The draws come from the seed of the first member, as the pool does (see
+        `_built_pool`), or, without seeds, from the crystal's root seed, so
+        every call draws the same mosaic. `generate_slices` assembles the slices
+        from it and `get_sliced_atoms` places the displaced atoms on it; both
+        must take it from here, or the core-loss sites stop following the
+        configurations the elastic slices are built from.
+        """
+        if n_configs <= 1:
+            return None
+
+        rng = self._mixing_rng()
+
+        tile_xy = self.repetitions[:2]
+        n_tiles = tile_xy[0] * tile_xy[1]
+
+        # Balanced global drawing: every pool configuration receives a total
+        # usage budget of floor/ceil(total_slots / n_configs) over the whole
+        # crystal (all lateral tiles x all z-repetitions), and each z-layer
+        # draws the ``n_tiles`` configurations with the most budget remaining
+        # (random tie-breaking keeps assignments uniform). Drawing each layer
+        # independently instead (i.e. with replacement across z) lets the
+        # same configuration recur in many layers even when the pool is large
+        # enough to avoid it, correlating slices along z and measurably
+        # inflating thermal-diffuse statistics above the tiled-atoms ground
+        # truth. With budgets, reuse is the minimum the pool size allows and
+        # is spread evenly: once ``n_configs >= n_tiles * repetitions[2]``
+        # every unit cell in the crystal receives a distinct configuration --
+        # statistically identical to tiling the displaced atoms directly.
+        # Within a layer draws remain distinct whenever the pool allows (no
+        # in-plane duplication), as before.
+        total_slots = n_tiles * self.repetitions[2]
+        base, extra = divmod(total_slots, n_configs)
+        budgets = np.full(n_configs, base, dtype=np.int64)
+        if extra:
+            budgets[rng.permutation(n_configs)[:extra]] += 1
+
+        def _draw_config_tiles() -> np.ndarray:
+            if n_configs >= n_tiles:
+                # The ``n_tiles`` most-underused configurations, in random
+                # order (permute first; the stable sort then orders by budget
+                # only, keeping ties shuffled).
+                order = rng.permutation(n_configs)
+                chosen = order[np.argsort(-budgets[order], kind="stable")[:n_tiles]]
+            else:
+                # Pool smaller than a single layer: in-plane repeats are
+                # unavoidable; cycle freshly shuffled permutations to spread
+                # them as evenly as possible.
+                n_perms = -(-n_tiles // n_configs)  # ceil
+                chosen = np.concatenate(
+                    [rng.permutation(n_configs) for _ in range(n_perms)]
+                )[:n_tiles]
+            np.subtract.at(budgets, chosen, 1)
+            return chosen.reshape(tile_xy)
+
+        # One layer after another, in z order: the draws of a layer depend on
+        # the budgets the layers before it left.
+        return np.stack([_draw_config_tiles() for _ in range(self.repetitions[2])])
+
+    def generate_slices(
+        self,
+        first_slice: int = 0,
+        last_slice: Optional[int] = None,
+        return_depth: bool = False,
+        energy: Optional[float] = None,
+    ):
+        """
+        Generate the slices for the potential.
+
+        Parameters
+        ----------
+        first_slice : int, optional
+            Index of the first slice of the generated potential.
+        last_slice : int, optional
+            Index of the last slice of the generated potential.
+        return_depth : bool
+            If True, return the depth of each generated slice.
+        energy : float, optional
+            Electron energy [eV]. Required for ``mixing="phase_scramble"``, whose
+            slices are transmission functions; not used otherwise.
+
+        Returns
+        -------
+        slices : generator of PotentialArray or TransmissionFunction
+            Generator for the array of slices, which are `TransmissionFunction`
+            objects for ``mixing="phase_scramble"``.
+        """
+        if self._phase_scrambles and energy is None:
+            self._require_unmixed("generate_slices() without energy")
+        return self._generate_slices(first_slice, last_slice, return_depth, energy)
+
+    def _generate_slices(
+        self,
+        first_slice: int,
+        last_slice: Optional[int],
+        return_depth: bool,
+        energy: Optional[float],
+    ):
+        potentials = self._built_pool()
+
+        first_slice, last_slice = self._slice_range(first_slice, last_slice)
 
         exit_plane_after = self._exit_plane_after
         cum_thickness = np.cumsum(self.slice_thickness)
         unit_slices = len(self.potential_unit)
         global_idx = 0  # global slice counter across all z-repetitions
-        # The slice of the pool every slice of the crystal is drawn from: its unit's,
-        # or, with corrected surfaces, one of the surface stack that follows them.
         pool_indices = self._pool_indices()
 
-        # Lazy cache of tiled unit slices, keyed by (config_idx, slice_idx).
+        # Lazy cache of tiled pool slices, keyed by (config_idx, slice_idx).
         # Without it each (z-rep, unit-slice) pair re-tiles the same array via
         # ``.tile(self.repetitions[:2])`` — for the no-frozen-phonon case
         # (n_configs == 1) every z-rep produces an identical result so the
         # cost scales linearly with ``repetitions[2]``. The cache turns this
-        # into ``n_configs * len(self.potential_unit)`` unique tile calls.
+        # into ``n_configs * len(pool)`` unique tile calls.
         # For the SrTiO3 tutorial (reps=(4,4,25), 2 unit slices, no FP) this
         # is 2 tiles instead of 50; the cache footprint is bounded by the
-        # tiled-unit byte size and freed when the generator is exhausted.
+        # tiled-unit byte size and released with the generator.
         tiled_cache: dict[tuple[int, int], PotentialArray] = {}
-        unit_generators: dict[int, object] = {}
         tile_xy = self.repetitions[:2]
 
         n_configs = potentials.shape[0]
@@ -2569,26 +4086,47 @@ class CrystalPotential(_PotentialBuilder):
             cached = tiled_cache.get(key)
             if cached is not None:
                 return cached
-            if j >= unit_slices:
-                # a slice of the surface stack: the unit generator below only
-                # runs in order over the slices of the unit
-                slic = potentials.__class__(
-                    xp.tile(_pool_array[config_idx, j], tile_xy)[None],
-                    potentials.slice_thickness[j : j + 1],
-                    extent=self.extent,
-                )
-                tiled_cache[key] = slic
-                return slic
-            gen = unit_generators.get(config_idx)
-            if gen is None:
-                gen = potentials[config_idx].generate_slices()
-                unit_generators[config_idx] = gen
-            slic = next(gen).tile(tile_xy)
+            slic = potentials.__class__(
+                xp.tile(_pool_array[config_idx, j], tile_xy)[None],
+                potentials.slice_thickness[j : j + 1],
+                extent=self.extent,
+            )
             tiled_cache[key] = slic
             return slic
 
+        use_phase_scramble = self._phase_scrambles
+
+        if use_phase_scramble:
+            sigma = float(energy2sigma(energy))
+            antialias = AntialiasAperture()
+
+            def _phase_scrambled_slice(global_idx: int, j: int) -> TransmissionFunction:
+                # Mendis 2023, eq. 7c: Q'(r) = (1 / N) sum_n exp(i theta_n) Q_n(r),
+                # one set of phases over the whole slice (`__init__` refuses
+                # lateral tiles). The Q_n are made one at a time and not kept:
+                # each lazy block runs its own generator, so a cache of them would
+                # be held once per block computed at the same time.
+                combined = complex_exponential(sigma * _pool_array[0, j])
+                for n, phase in enumerate(scramble_phases[global_idx], start=1):
+                    # a Python scalar keeps the precision of the array on every
+                    # backend
+                    combined += complex(np.exp(2j * np.pi * phase)) * (
+                        complex_exponential(sigma * _pool_array[n, j])
+                    )
+                combined = combined[None] / n_configs
+                # the multislice step does not bandlimit a TransmissionFunction
+                return antialias.bandlimit(
+                    TransmissionFunction(
+                        combined,
+                        slice_thickness=(potentials.slice_thickness[j],),
+                        extent=self.extent,
+                        energy=energy,
+                    ),
+                    in_place=True,
+                )
+
         def _mosaic_slice(config_tiles: np.ndarray, j: int) -> PotentialArray:
-            # Assemble sub-slice ``j`` of the lateral supercell by placing an
+            # Assemble pool slice ``j`` of the lateral supercell by placing an
             # *independently drawn* pool configuration at every lateral
             # repetition (a mosaic), rather than replicating a single displaced
             # unit across all tiles. This is what reproduces genuine lateral
@@ -2612,60 +4150,22 @@ class CrystalPotential(_PotentialBuilder):
                 extent=self.extent,
             )
 
-        n_tiles = tile_xy[0] * tile_xy[1]
-
-        # Balanced global drawing: every pool configuration receives a total
-        # usage budget of floor/ceil(total_slots / n_configs) over the whole
-        # crystal (all lateral tiles x all z-repetitions), and each z-layer
-        # draws the ``n_tiles`` configurations with the most budget remaining
-        # (random tie-breaking keeps assignments uniform). Drawing each layer
-        # independently instead (i.e. with replacement across z) lets the
-        # same configuration recur in many layers even when the pool is large
-        # enough to avoid it, correlating slices along z and measurably
-        # inflating thermal-diffuse statistics above the tiled-atoms ground
-        # truth. With budgets, reuse is the minimum the pool size allows and
-        # is spread evenly: once ``n_configs >= n_tiles * repetitions[2]``
-        # every unit cell in the crystal receives a distinct configuration --
-        # statistically identical to tiling the displaced atoms directly.
-        # Within a layer draws remain distinct whenever the pool allows (no
-        # in-plane duplication), as before.
-        if n_configs > 1:
-            total_slots = n_tiles * self.repetitions[2]
-            base, extra = divmod(total_slots, n_configs)
-            budgets = np.full(n_configs, base, dtype=np.int64)
-            if extra:
-                budgets[rng.permutation(n_configs)[:extra]] += 1
-
-        def _draw_config_tiles() -> np.ndarray:
-            if n_configs >= n_tiles:
-                # The ``n_tiles`` most-underused configurations, in random
-                # order (permute first; the stable sort then orders by budget
-                # only, keeping ties shuffled).
-                order = rng.permutation(n_configs)
-                chosen = order[np.argsort(-budgets[order], kind="stable")[:n_tiles]]
-            else:
-                # Pool smaller than a single layer: in-plane repeats are
-                # unavoidable; cycle freshly shuffled permutations to spread
-                # them as evenly as possible.
-                n_perms = -(-n_tiles // n_configs)  # ceil
-                chosen = np.concatenate(
-                    [rng.permutation(n_configs) for _ in range(n_perms)]
-                )[:n_tiles]
-            np.subtract.at(budgets, chosen, 1)
-            return chosen.reshape(tile_xy)
+        # The whole mosaic is drawn up front, whatever the requested window, so
+        # that different chunks of the same crystal see the same per-layer
+        # configuration draws (see _draw_mosaic). Phase scrambling combines every
+        # pool configuration in every slice instead of drawing a mosaic; its
+        # phases are drawn up front for the same reason.
+        if use_phase_scramble:
+            drawn_tiles = None
+            scramble_phases = self._draw_scramble_phases(n_configs)
+        else:
+            drawn_tiles = self._draw_mosaic(n_configs)
 
         for i in range(self.repetitions[2]):
-            # Draw an independent displaced realisation per unit cell in the x,
-            # y and z supercell directions. For a single-config pool this
+            # An independent displaced realisation per unit cell in the x, y
+            # and z supercell directions. For a single-config pool this
             # collapses to the cheap cached ``.tile()`` path below.
-            # Always draw (even for z-repetitions skipped below) so the
-            # frozen-phonon sequence and the pool budget accounting stay
-            # consistent regardless of first_slice -- different chunks of the
-            # same crystal must see the same per-layer configuration draws.
-            if n_configs > 1:
-                config_tiles = _draw_config_tiles()
-            else:
-                config_tiles = None
+            config_tiles = None if drawn_tiles is None else drawn_tiles[i]
 
             if global_idx + unit_slices <= first_slice:
                 # This entire z-repetition is before the requested window;
@@ -2678,28 +4178,23 @@ class CrystalPotential(_PotentialBuilder):
                 return
 
             for j in range(unit_slices):
-                # Iterate j from 0 even for slices before first_slice in a
-                # partially-overlapping rep, so the unit generator advances in
-                # order (j=0, j=1, ...). The tiling cache ensures each
-                # (config, j) pair is tiled at most once. Surface reps are whole
-                # reps, so the unit slices of a rep are still drawn in order.
-                pool_idx = int(pool_indices[global_idx])
-                if config_tiles is None:
-                    slic = _tiled_slice(0, pool_idx)
-                else:
-                    slic = _mosaic_slice(config_tiles, pool_idx)
-
                 if global_idx >= first_slice:
+                    # The slice of the pool this slice of the crystal is drawn
+                    # from: its unit's, or one calculated with a surface.
+                    pool_idx = int(pool_indices[global_idx])
+                    if use_phase_scramble:
+                        slic = _phase_scrambled_slice(global_idx, pool_idx)
+                    elif config_tiles is None:
+                        slic = _tiled_slice(0, pool_idx)
+                    else:
+                        slic = _mosaic_slice(config_tiles, pool_idx)
+
                     exit_planes = tuple(
                         np.where(exit_plane_after[global_idx : global_idx + 1])[0]
                     )
-                    # Mutating the cached slice is safe in the standard
-                    # sequential consumption pattern (the consumer reads
-                    # ``slic.exit_planes`` immediately upon receiving the yield
-                    # and never holds a back-reference across iterations — see
-                    # multislice.py:672). Reset the value on every yield so
-                    # re-entering the same cached slice on a different z-rep
-                    # still carries the right metadata.
+                    # Mutating the cached slice's exit_planes is safe: consumer
+                    # reads exit_planes immediately on each yield and holds no
+                    # back-reference across iterations.
                     slic._exit_planes = exit_planes
 
                     if return_depth:
@@ -2711,3 +4206,91 @@ class CrystalPotential(_PotentialBuilder):
 
                 if global_idx >= last_slice:
                     return
+
+    def generate_chunked_slices(
+        self,
+        first_slice: int = 0,
+        last_slice: Optional[int] = None,
+        chunk_size: int | str = "auto",
+    ):
+        """
+        Generate potential slices in memory-budgeted chunks.
+
+        The chunks hold exactly the slices of ``generate_slices``, each written
+        into one preallocated array rather than stacked from a list of slices.
+        A unit with one configuration is built once and each slice is tiled
+        straight into its chunk. A frozen-phonon unit takes its slices from one
+        ``generate_slices`` call (the pool is built and the mosaic drawn once
+        for all chunks), and its pool, enlarged to the number of lateral tiles
+        when smaller, is held on top of the chunk budget for the whole call. With
+        `correct_surfaces` the pool also holds the slices of the surface stack, so
+        it has ``1 + min(repetitions[2], 2 * ceil(cutoff / unit height))`` times the
+        slices of the unit.
+
+        The dtype of the output follows the unit potential's array dtype,
+        which is set by the abtem ``precision`` config key (float32 / float64).
+        ``mixing="phase_scramble"`` raises ``NotImplementedError``: the chunks
+        are potentials, and the mixed slices are transmission functions.
+        """
+        self._require_unmixed("generate_chunked_slices()")
+        return self._generate_chunked_slices(first_slice, last_slice, chunk_size)
+
+    def _generate_chunked_slices(
+        self,
+        first_slice: int,
+        last_slice: Optional[int],
+        chunk_size: int | str,
+    ):
+        from abtem.core.chunks import estimate_potential_chunk_size
+
+        first_slice, last_slice = self._slice_range(first_slice, last_slice)
+
+        if chunk_size == "auto":
+            chunk_size = estimate_potential_chunk_size(self.gpts, self.device)
+        chunk_size = min(chunk_size, last_slice - first_slice)
+
+        xp = get_array_module(self.device)
+        exit_plane_after = self._exit_plane_after
+        if self.potential_unit.num_configurations == 1:
+            pool = self._built_pool()
+            pool_array = pool.array[0]
+            pool_thickness = pool.slice_thickness
+            pool_indices = self._pool_indices()
+            slices = (
+                (
+                    xp.tile(pool_array[pool_indices[i]], self.repetitions[:2]),
+                    pool_thickness[pool_indices[i]],
+                )
+                for i in range(first_slice, last_slice)
+            )
+        else:
+            slices = (
+                (slic.array[0], slic.slice_thickness[0])
+                for slic in self.generate_slices(first_slice, last_slice)
+            )
+
+        for chunk_start, chunk_end in generate_chunks(
+            last_slice - first_slice, chunks=chunk_size, start=first_slice
+        ):
+            out = None
+            slice_thicknesses = []
+
+            for k in range(chunk_end - chunk_start):
+                array, thickness = next(slices)
+                if out is None:
+                    out = xp.empty(
+                        (chunk_end - chunk_start,) + array.shape, dtype=array.dtype
+                    )
+                out[k] = array
+                slice_thicknesses.append(thickness)
+
+            exit_planes = tuple(
+                np.where(exit_plane_after[chunk_start:chunk_end])[0]
+            )
+            chunk = PotentialArray(
+                out,
+                slice_thickness=tuple(slice_thicknesses),
+                extent=self.extent,
+            )
+            chunk._exit_planes = exit_planes
+            yield chunk

@@ -12,8 +12,10 @@ import pytest
 
 import abtem
 
+ENERGIES = (50e3, 60e3, 70e3)
+
 # the 43 x 74 grid is not divisible by an interpolation factor of 2, and the 3 x 5
-# scan is not a whole number of pixels on the interpolated reduction
+# scan is not a whole number of pixels on the upsampled reduction
 pytestmark = [
     pytest.mark.filterwarnings(
         "ignore:The interpolation factor does not exactly divide:UserWarning"
@@ -59,38 +61,39 @@ def _probe(potential, energy, detector, lazy):
 
 
 def _assert_equal_to_fresh(reused, fresh):
-    np.testing.assert_allclose(reused, fresh, rtol=0, atol=1e-12 * np.abs(fresh).max())
+    np.testing.assert_allclose(
+        reused, fresh, rtol=0, atol=1e-12 * np.abs(fresh).max()
+    )
 
 
+# interpolation=1 takes the same matching path; it is scanned in
+# test_prism_auto_outer_is_the_dummy_probes_cutoff.
 @pytest.mark.parametrize("lazy", [False, True])
-@pytest.mark.parametrize("interpolation", [1, 2])
-@pytest.mark.parametrize(
-    "make",
-    [
-        lambda: abtem.AnnularDetector(20),
-        lambda: abtem.FlexibleAnnularDetector(step_size=5),
-    ],
-    ids=["annular", "flexible_annular"],
-)
-def test_prism_scan_leaves_the_users_detector_unmatched(make, interpolation, lazy):
-    detector = make()
-    _prism(_potential(), 60e3, detector, lazy=lazy, interpolation=interpolation)
+def test_prism_scan_leaves_the_users_detector_unmatched(lazy):
+    detectors = [abtem.AnnularDetector(20), abtem.FlexibleAnnularDetector(step_size=5)]
+    _prism(_potential(), 60e3, detectors, lazy=lazy, interpolation=2)
 
-    assert detector.outer is None
+    for detector in detectors:
+        assert detector.outer is None, type(detector).__name__
+        assert not detector._outer_is_explicit, type(detector).__name__
 
 
-def test_s_matrix_array_reduce_leaves_the_users_detector_unmatched():
+@pytest.mark.parametrize("upsample", [False, True])
+def test_s_matrix_array_reduce_leaves_the_users_detector_unmatched(upsample):
     potential = _potential()
+    kwargs = dict(upsample=True, blend_angle="auto") if upsample else {}
     s_matrix = abtem.SMatrix(
         potential=potential,
         energy=60e3,
         semiangle_cutoff=20,
         interpolation=2,
+        **kwargs,
     ).build(lazy=False)
     detector = abtem.AnnularDetector(20)
     reduced = s_matrix.reduce(scan=_scan(potential), detectors=detector)
 
     assert detector.outer is None
+    assert not detector._outer_is_explicit
 
     # the detector's own result is that of a new detector
     fresh = s_matrix.reduce(scan=_scan(potential), detectors=abtem.AnnularDetector(20))
@@ -102,6 +105,7 @@ def test_an_explicit_outer_is_not_changed_by_a_prism_scan():
     _prism(_potential(), 60e3, detector)
 
     assert detector.outer == 30
+    assert detector._outer_is_explicit
 
 
 @pytest.mark.parametrize("lazy", [False, True])
@@ -126,3 +130,50 @@ def test_annular_detector_reused_after_prism_detects_like_a_fresh_one():
     reused = detector.detect(waves).array
     fresh = abtem.AnnularDetector(20).detect(waves).array
     _assert_equal_to_fresh(reused, fresh)
+
+
+def test_prism_multi_energy_lazy_equals_eager_for_an_auto_outer():
+    potential = _potential()
+    eager = _prism(potential, list(ENERGIES), abtem.AnnularDetector(20)).array
+    lazy = _prism(
+        potential, list(ENERGIES), abtem.AnnularDetector(20), lazy=True
+    ).array
+
+    np.testing.assert_allclose(lazy, eager, rtol=0, atol=1e-6 * np.abs(eager).max())
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        dict(interpolation=1),
+        dict(interpolation=2),
+        dict(interpolation=2, upsample=True, blend_angle="auto"),
+    ],
+    ids=["interpolation_1", "interpolation_2", "interpolation_2_upsampled"],
+)
+def test_prism_auto_outer_is_the_dummy_probes_cutoff(kwargs):
+    potential = _potential()
+    s_matrix = abtem.SMatrix(
+        potential=potential, energy=60e3, semiangle_cutoff=20, **kwargs
+    )
+    outer = min(s_matrix.dummy_probes().cutoff_angles)
+
+    auto = _prism(potential, 60e3, abtem.AnnularDetector(20), **kwargs).array
+    pinned = _prism(potential, 60e3, abtem.AnnularDetector(20, outer), **kwargs).array
+
+    np.testing.assert_array_equal(auto, pinned)
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_annular_detector_reused_after_prism_matches_a_fresh_one_for_each_energy(
+    lazy,
+):
+    potential = _potential()
+    detector = abtem.AnnularDetector(20)
+    _prism(potential, 60e3, detector)
+    reused = _probe(potential, list(ENERGIES), detector, lazy)
+
+    axis = [type(a).__name__ for a in reused.axes_metadata].index("EnergyAxis")
+    for i, energy in enumerate(ENERGIES):
+        fresh = _probe(potential, energy, abtem.AnnularDetector(20), False).array
+        _assert_equal_to_fresh(np.take(reused.array, i, axis=axis), fresh)

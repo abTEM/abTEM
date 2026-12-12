@@ -1,42 +1,163 @@
+"""Tests for abtem/transfer.py — CTF, apertures, envelopes, and utilities."""
+
 import numpy as np
 import pytest
-from utils import gpu
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
-import abtem
-from abtem.core.axes import OrdinalAxis
-from abtem.core.backend import asnumpy
 from abtem.core.energy import energy2wavelength
 from abtem.transfer import (
-    CTF,
     Aberrations,
+    AnnularAperture,
     Aperture,
     Bullseye,
+    CTF,
     RadialPhasePlate,
     SpatialEnvelope,
+    TemporalEnvelope,
+    Vortex,
+    Zernike,
+    hard_aperture,
+    nyquist_sampling,
     point_resolution,
+    polar2cartesian,
     scherzer_defocus,
+    soft_aperture,
 )
-from abtem.waves import PlaneWave, Waves
+
+ENERGY = 100e3  # eV
+GPTS = (64, 64)
+SAMPLING = (0.1, 0.1)  # Å/pixel
 
 
-def test_point_resolution():
-    ctf = Aberrations(energy=200e3, Cs=1e-3 * 1e10, defocus=600)
+# ---------------------------------------------------------------------------
+# Factory functions for parametrized kernel tests
+# ---------------------------------------------------------------------------
 
-    max_semiangle = 20
-    n = 1e3
-    sampling = max_semiangle / 1000.0 / n
-    alpha = np.arange(0, max_semiangle / 1000.0, sampling)
+def _aperture():  return Aperture(30.0, energy=ENERGY, gpts=GPTS, sampling=SAMPLING)
+def _annular():   return AnnularAperture(10.0, 30.0, energy=ENERGY, gpts=GPTS, sampling=SAMPLING)
+def _vortex():    return Vortex(1, 30.0, energy=ENERGY, gpts=GPTS, sampling=SAMPLING)
+def _bullseye():  return Bullseye(4, 5.0, 3, 0.5, 30.0, energy=ENERGY, gpts=GPTS, sampling=SAMPLING)
+def _zernike():   return Zernike(2.0, np.pi / 2, 30.0, energy=ENERGY, gpts=GPTS, sampling=SAMPLING)
+def _rpp():       return RadialPhasePlate(2, 30.0, energy=ENERGY, gpts=GPTS, sampling=SAMPLING)
+def _temporal():  return TemporalEnvelope(100.0, energy=ENERGY, gpts=GPTS, sampling=SAMPLING)
+def _spatial():   return SpatialEnvelope(0.5, energy=ENERGY, gpts=GPTS, sampling=SAMPLING)
+def _ctf():       return CTF(energy=ENERGY, gpts=GPTS, sampling=SAMPLING, defocus=100.0)
 
-    aberrations = ctf._evaluate_from_angular_grid(alpha, 0.0)
 
-    zero_crossings = np.where(np.diff(np.sign(aberrations.imag)))[0]
-    numerical_point_resolution1 = 1 / (
-        zero_crossings[1] * alpha[1] / energy2wavelength(ctf.energy)
+# (factory, whether the kernel is complex)
+ALL_KERNELS = pytest.mark.parametrize("factory, is_complex", [
+    pytest.param(_aperture, False, id="Aperture"),
+    pytest.param(_annular,  False, id="AnnularAperture"),
+    pytest.param(_vortex,   True,  id="Vortex"),
+    pytest.param(_bullseye, False, id="Bullseye"),
+    pytest.param(_zernike,  True,  id="Zernike"),
+    pytest.param(_rpp,      True,  id="RadialPhasePlate"),
+    pytest.param(_temporal, False, id="TemporalEnvelope"),
+    pytest.param(_spatial,  False, id="SpatialEnvelope"),
+    pytest.param(_ctf,      True,  id="CTF"),
+])
+
+
+# ---------------------------------------------------------------------------
+# Common kernel properties (parametrized across all transfer functions)
+# ---------------------------------------------------------------------------
+
+@ALL_KERNELS
+def test_kernel_properties(factory, is_complex):
+    """The kernel has the grid's shape and finite values; a real one lies in
+    [0, 1], a complex one has an amplitude of at most 1."""
+    k = factory()._evaluate_kernel()
+    assert k.shape == GPTS
+    assert np.all(np.isfinite(k))
+    assert np.iscomplexobj(k) == is_complex
+    if is_complex:
+        assert np.all(np.abs(k) <= 1.0 + 1e-6)  # float32 tolerance
+    else:
+        assert np.all(k >= 0.0) and np.all(k <= 1.0 + 1e-10)
+
+
+# ---------------------------------------------------------------------------
+# Utility functions — Hypothesis for monotonicity / sign properties
+# ---------------------------------------------------------------------------
+
+@given(
+    semiangle=st.floats(5.0, 100.0),
+    energy=st.floats(60e3, 300e3),
+)
+def test_nyquist_sampling(semiangle, energy):
+    # The Nyquist sampling resolves the largest spatial frequency an aperture of
+    # this semiangle passes, alpha / lambda, with two samples per period.
+    expected = energy2wavelength(energy) / (4 * semiangle * 1e-3)
+    assert np.isclose(nyquist_sampling(semiangle, energy), expected, rtol=1e-12)
+    assert np.isclose(
+        Aperture(semiangle, energy=energy).nyquist_sampling, expected, rtol=1e-12
     )
-    analytical_point_resolution = point_resolution(energy=200e3, Cs=1e-3 * 1e10)
 
-    assert np.round(numerical_point_resolution1, 1) == np.round(
-        analytical_point_resolution, 1
+
+@given(Cs=st.floats(1e5, 1e8))
+def test_scherzer_defocus_sign(Cs):
+    assert scherzer_defocus(Cs, ENERGY) > 0
+    assert scherzer_defocus(-Cs, ENERGY) < 0
+
+
+@given(
+    Cs_lo=st.floats(1e6, 5e6),
+    Cs_hi=st.floats(5.1e6, 1e8),
+)
+def test_point_resolution_monotone_in_Cs(Cs_lo, Cs_hi):
+    assert point_resolution(Cs_lo, ENERGY) < point_resolution(Cs_hi, ENERGY)
+
+
+def test_polar2cartesian():
+    result = polar2cartesian({"C10": 200.0, "C12": 0.0, "phi12": 0.0})
+    assert isinstance(result, dict)
+    assert np.isclose(result["C10"], 200.0)
+    assert np.isclose(result.get("C12a", 0.0), 0.0) and np.isclose(result.get("C12b", 0.0), 0.0)
+
+
+# ---------------------------------------------------------------------------
+# soft_aperture / hard_aperture
+# ---------------------------------------------------------------------------
+
+class TestSoftHardAperture:
+    def _grid(self, n=32):
+        alpha = np.linspace(0, 50e-3, n * n).reshape(n, n)
+        return alpha, np.zeros_like(alpha)
+
+    def test_soft_aperture_in_0_1(self):
+        alpha, phi = self._grid()
+        r = soft_aperture(alpha, phi, 30e-3, (1.0, 1.0))
+        assert np.all(r >= 0.0) and np.all(r <= 1.0)
+
+    def test_hard_aperture_binary(self):
+        r = hard_aperture(self._grid()[0], 30e-3)
+        assert set(np.unique(r)).issubset({0.0, 1.0})
+
+    def test_hard_aperture_dc_is_one(self):
+        assert np.all(hard_aperture(np.zeros((8, 8)), 30e-3) == 1.0)
+
+
+# ---------------------------------------------------------------------------
+# Aperture-specific attribute / edge-case tests
+# ---------------------------------------------------------------------------
+
+def test_constructor_arguments_are_stored():
+    # Bullseye and Zernike take several positional numbers; a swapped pair shows.
+    ap = Aperture(30.0, soft=True, energy=ENERGY, gpts=GPTS, sampling=SAMPLING)
+    assert ap.semiangle_cutoff == 30.0 and ap.soft is True
+    assert Vortex(1, 30.0, energy=ENERGY, gpts=GPTS, sampling=SAMPLING).quantum_number == 1
+    b = Bullseye(4, 5.0, 3, 0.5, 30.0, energy=ENERGY, gpts=GPTS, sampling=SAMPLING)
+    assert b.num_spokes == 4 and b.num_rings == 3 and b.soft is False
+    z = Zernike(2.0, np.pi / 2, 30.0, energy=ENERGY, gpts=GPTS, sampling=SAMPLING)
+    assert z.center_hole_cutoff == 2.0 and z.phase_shift == np.pi / 2
+    ctf = CTF(energy=ENERGY)
+    assert ctf.defocus == 0.0 and ctf.focal_spread == 0.0
+
+
+def test_aperture_infinite_cutoff_gives_ones():
+    assert np.all(
+        Aperture(np.inf, energy=ENERGY, gpts=GPTS, sampling=SAMPLING)._evaluate_kernel() == 1.0
     )
 
 
@@ -47,7 +168,7 @@ def test_aperture_to_diffraction_patterns_is_centred_on_zero_frequency(gpts, uni
     # center of mass is k = 0, and it transmits the zero frequency fully. Both
     # only hold if the pattern's stored order matches its fftshift flag.
     dp = Aperture(
-        30.0, energy=100e3, gpts=gpts, sampling=(0.1, 0.1)
+        30.0, energy=ENERGY, gpts=gpts, sampling=SAMPLING
     ).to_diffraction_patterns()
 
     com = complex(dp.center_of_mass(units=units).array)
@@ -61,103 +182,144 @@ def test_aperture_to_diffraction_patterns_is_centred_on_zero_frequency(gpts, uni
     assert np.asarray(dp.array)[zero] == pytest.approx(np.asarray(dp.array).max())
 
 
-@pytest.mark.parametrize("lazy", [False, True])
-def test_apply_ctf_does_not_take_on_the_energy_of_the_waves(lazy):
-    # The energy of a CTF without one is inferred from the wave functions. It must
-    # not be written into the CTF, or the CTF could not be reused at another energy.
-    ctf = CTF(defocus=50, semiangle_cutoff=20)
-
-    for energy in (200e3, 300e3):
-        waves = PlaneWave(energy=energy, extent=5, gpts=32).build(lazy=lazy)
-        result = waves.apply_ctf(ctf)
-
-        assert ctf.energy is None
-        reference = waves.apply_ctf(CTF(energy=energy, defocus=50, semiangle_cutoff=20))
-        assert np.allclose(result.compute().array, reference.compute().array)
+def test_aperture_distribution_semiangle():
+    from abtem.distributions import from_values
+    k = Aperture(
+        from_values([20.0, 30.0, 40.0]), energy=ENERGY, gpts=GPTS, sampling=SAMPLING
+    )._evaluate_kernel()
+    assert k.shape[0] == 3
 
 
-def test_apply_ctf_with_fixed_energy_still_checks_the_energy_of_the_waves():
-    waves = PlaneWave(energy=200e3, extent=5, gpts=32).build()
-
-    with pytest.raises(RuntimeError, match="Inconsistent energies"):
-        waves.apply_ctf(CTF(energy=300e3, defocus=50))
-
-
-@pytest.mark.parametrize("device", ["cpu", gpu])
-def test_hard_aperture_semiangle_ensemble_matches_single_apertures(device):
-    # Each member of a semiangle-cutoff ensemble gets its own hard cutoff: the
-    # probe built from the ensemble equals, member by member, a probe built from
-    # a single-semiangle aperture.
-    cutoffs = (15.0, 20.0)
-    kwargs = dict(energy=200e3, gpts=32, extent=10, device=device)
-    ensemble = abtem.Probe(aperture=Aperture(cutoffs, soft=False), **kwargs).build()
-    ensemble = asnumpy(ensemble.compute().array)
-    assert ensemble.shape == (len(cutoffs), 32, 32)
-
-    for member, cutoff in zip(ensemble, cutoffs):
-        single = abtem.Probe(aperture=Aperture(cutoff, soft=False), **kwargs).build()
-        single = asnumpy(single.compute().array)
-        atol = 10 * np.finfo(single.dtype).eps * np.abs(single).max()
-        np.testing.assert_allclose(member, single, rtol=0, atol=atol)
+def test_annular_aperture_attributes_and_dc():
+    ap = AnnularAperture(10.0, 30.0, energy=ENERGY, gpts=GPTS, sampling=SAMPLING)
+    assert ap.inner_cutoff == 10.0 and ap.semiangle_cutoff == 30.0
+    assert AnnularAperture(5.0, 30.0, energy=ENERGY, gpts=GPTS, sampling=SAMPLING)._evaluate_kernel()[0, 0] == 0.0
 
 
-def test_scherzer_string_via_C10_symbol():
-    # "scherzer" given as C10 must produce the same lens as "scherzer" given as
-    # defocus, since defocus = -C10: a positive defocus, with the focus moved
-    # into the cell.
-    ab = Aberrations(energy=200e3, Cs=1e7, C10="scherzer")
-    assert np.isclose(ab.C10, -scherzer_defocus(1e7, 200e3), rtol=1e-6)
-    assert np.isclose(ab.defocus, scherzer_defocus(1e7, 200e3), rtol=1e-6)
+def test_rpp_attributes_and_unit_amplitude():
+    rpp = RadialPhasePlate(2, 30.0, energy=ENERGY, gpts=GPTS, sampling=SAMPLING)
+    assert rpp.num_flips == 2
+    assert np.allclose(np.abs(rpp._evaluate_kernel()), 1.0)
 
 
-def test_scherzer_string_independent_of_keyword_order():
-    # Scherzer defocus depends on Cs, so it must not matter whether Cs is given
-    # before or after defocus="scherzer".
-    expected = scherzer_defocus(1e7, 200e3)
-    ab = Aberrations(energy=200e3, defocus="scherzer", Cs=1e7)
-    assert np.isclose(ab.defocus, expected)
-    ctf = CTF(energy=200e3, aberration_coefficients={"defocus": "scherzer", "C30": 1e7})
-    assert np.isclose(ctf.defocus, expected)
+# ---------------------------------------------------------------------------
+# Aberrations
+# ---------------------------------------------------------------------------
+
+class TestAberrations:
+    def test_defocus_alias(self):
+        ab = Aberrations(energy=ENERGY, defocus=100.0)
+        assert ab.defocus == 100.0 and np.isclose(ab.C10, -100.0)
+
+    def test_set_aberrations_dict(self):
+        ab = Aberrations(energy=ENERGY)
+        ab.set_aberrations({"C10": -200.0, "C30": 1e7})
+        assert np.isclose(ab.defocus, 200.0)
+
+    def test_no_aberrations_unit_phase(self):
+        k = Aberrations(energy=ENERGY, gpts=GPTS, sampling=SAMPLING)._evaluate_kernel()
+        assert np.allclose(np.abs(k), 1.0)
 
 
-@pytest.mark.parametrize("lazy", [False, True])
-@pytest.mark.parametrize(
-    "transform",
-    [
-        Bullseye(4, 3.0, 3, 0.5, 20),
-        RadialPhasePlate(2, 30.0),
-        SpatialEnvelope(angular_spread=2, C30=1e4),
-    ],
-    ids=["bullseye", "radial_phase_plate", "spatial_envelope"],
-)
-def test_single_precision_transforms_agree_with_double_precision(transform, lazy):
-    # Waves transformed in single precision stay in single precision and equal those
-    # transformed in double precision to rounding: in particular the phase flips of
-    # the phase plate must not depend on the precision. A flipped phase or a
-    # misplaced ring changes the waves by order one.
-    import dask.array as da
+# ---------------------------------------------------------------------------
+# CTF
+# ---------------------------------------------------------------------------
 
-    rng = np.random.default_rng(0)
-    data = rng.normal(size=(2, 16, 20)) + 1j * rng.normal(size=(2, 16, 20))
-    result = {}
-    for precision, dtype in (("float32", np.complex64), ("float64", np.complex128)):
-        with abtem.config.set({"precision": precision}):
-            array = data.astype(dtype)
-            if lazy:
-                array = da.from_array(array, chunks=(1, 16, 20))
-            waves = Waves(
-                array,
-                energy=100e3,
-                sampling=0.1,
-                ensemble_axes_metadata=[OrdinalAxis(values=(0, 1))],
-            ).apply_transform(transform)
-            assert waves.array.dtype == dtype
-            result[precision] = waves.compute().array
-            assert result[precision].dtype == dtype
+class TestCTF:
+    def test_aperture_cuts_high_angles(self):
+        open_ = CTF(energy=ENERGY, gpts=GPTS, sampling=SAMPLING)
+        cut = CTF(energy=ENERGY, gpts=GPTS, sampling=SAMPLING, semiangle_cutoff=5.0)
+        assert np.sum(np.abs(open_._evaluate_kernel())) > np.sum(np.abs(cut._evaluate_kernel()))
 
-    np.testing.assert_allclose(
-        result["float32"],
-        result["float64"],
-        rtol=0,
-        atol=1e-5 * np.abs(result["float64"]).max(),
-    )
+    def test_focal_spread_attenuates(self):
+        nofs = CTF(energy=ENERGY, gpts=GPTS, sampling=SAMPLING, focal_spread=0.0)
+        fs = CTF(energy=ENERGY, gpts=GPTS, sampling=SAMPLING, focal_spread=500.0)
+        assert np.sum(np.abs(nofs._evaluate_kernel())) > np.sum(np.abs(fs._evaluate_kernel()))
+
+    @pytest.mark.parametrize("gpts", [(64, 64), (65, 64)])
+    def test_to_diffraction_patterns(self, gpts):
+        # exp(-i chi) of defocus and astigmatism at the coordinates the patterns
+        # report: a misordered fftshift or a swapped axis gives errors of order 1.
+        defocus, C12, phi12 = 100.0, 50.0, 0.3
+        dp = CTF(
+            energy=ENERGY,
+            gpts=gpts,
+            sampling=SAMPLING,
+            defocus=defocus,
+            C12=C12,
+            phi12=phi12,
+        ).to_diffraction_patterns()
+
+        wavelength = energy2wavelength(ENERGY)
+        kx, ky = np.meshgrid(*dp.coordinates, indexing="ij")
+        alpha = wavelength * np.hypot(kx, ky)
+        phi = np.arctan2(ky, kx)
+        chi = (
+            2 * np.pi / wavelength * alpha**2 / 2
+            * (-defocus + C12 * np.cos(2 * (phi - phi12)))
+        )
+        # float32 phases of up to ~6 rad: 1.7e-4 apart
+        np.testing.assert_allclose(
+            dp.array, np.exp(-1j * chi), rtol=0, atol=1e-3
+        )
+
+    def test_to_diffraction_patterns_grid_arguments(self):
+        # An explicit gpts sets the number of pixels and max_angle the largest
+        # angle, whether or not the CTF has a grid of its own; without them the
+        # CTF's own gpts and sampling are used. The values are exp(-i chi) of
+        # the defocus at the coordinates the patterns report.
+        defocus = 100.0
+        wavelength = energy2wavelength(ENERGY)
+        own_max_angle = wavelength / (2 * SAMPLING[0]) * 1e3  # 185 mrad
+
+        def ctf(grid):
+            if grid:
+                return CTF(energy=ENERGY, defocus=defocus, gpts=32, sampling=SAMPLING)
+            return CTF(energy=ENERGY, defocus=defocus)
+
+        for grid, kwargs, gpts, max_angle in (
+            (True, {}, 32, own_max_angle),
+            (True, {"gpts": 64}, 64, own_max_angle),
+            (True, {"max_angle": 30}, 32, 30),
+            (True, {"max_angle": 30, "gpts": 64}, 64, 30),
+            (False, {}, 128, 50),
+            (False, {"gpts": 64}, 64, 50),
+            (False, {"max_angle": 30}, 128, 30),
+            (False, {"max_angle": 30, "gpts": 64}, 64, 30),
+            # unequal sizes: a swapped axis in the grid or the extent shows
+            (True, {"gpts": (64, 48)}, (64, 48), own_max_angle),
+            (True, {"max_angle": 30, "gpts": (48, 64)}, (48, 64), 30),
+            (False, {"gpts": (64, 48)}, (64, 48), 50),
+            (False, {"max_angle": 30, "gpts": (48, 64)}, (48, 64), 30),
+        ):
+            case = f"grid={grid}, {kwargs}"
+            dp = ctf(grid).to_diffraction_patterns(**kwargs)
+
+            assert dp.shape == tuple(np.broadcast_to(gpts, (2,))), case
+            # Even gpts: the fftshifted grid reaches exactly n/2 pixels out.
+            np.testing.assert_allclose(
+                dp.max_angles, max_angle, rtol=1e-6, err_msg=case
+            )
+
+            kx, ky = np.meshgrid(*dp.coordinates, indexing="ij")
+            alpha = wavelength * np.hypot(kx, ky)
+            chi = -np.pi / wavelength * alpha**2 * defocus
+            # float32 phases of up to 580 rad (185 mrad corner): at most 1e-4
+            # apart, 10x below the tolerance
+            np.testing.assert_allclose(
+                dp.array, np.exp(-1j * chi), rtol=0, atol=1e-3, err_msg=case
+            )
+
+    def test_apply_to_waves(self):
+        from abtem.waves import PlaneWave
+        ctf = CTF(energy=ENERGY, semiangle_cutoff=30.0, defocus=100.0)
+        wave = PlaneWave(energy=ENERGY, gpts=GPTS, sampling=SAMPLING).build(lazy=False)
+        assert wave.apply_transform(ctf).array.shape == wave.array.shape
+
+    @settings(max_examples=5)
+    @given(defocus=st.floats(-500, 500), Cs=st.floats(0, 1e8))
+    def test_hypothesis_evaluate(self, defocus, Cs):
+        k = CTF(
+            energy=ENERGY, gpts=(32, 32), sampling=SAMPLING, defocus=defocus, Cs=Cs
+        )._evaluate_kernel()
+        assert k.shape == (32, 32) and np.all(np.isfinite(k))

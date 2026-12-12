@@ -2,8 +2,6 @@
 
 import numpy as np
 import pytest
-from ase.build import bulk
-from utils import gpu
 
 from abtem.core.axes import ScanAxis, UnknownAxis
 from abtem.detectors import AnnularDetector
@@ -14,21 +12,18 @@ from abtem.noise import (
     _apply_displacement_field,
     _make_displacement_field,
     _pixel_times,
+    _single_axis_distortion,
 )
 from abtem.potentials.iam import Potential
 from abtem.scan import GridScan
 from abtem.waves import Probe
-
-
-def make_images(shape=(32, 32), sampling=(0.1, 0.1)):
-    # a non-constant image, as a distorted constant image is unchanged
-    return Images(np.random.default_rng(0).random(shape), sampling=sampling)
+from test_measure import make_images
+from utils import gpu, si_cubic_atoms
 
 
 # ---------------------------------------------------------------------------
 # _pixel_times
 # ---------------------------------------------------------------------------
-
 
 @pytest.mark.parametrize("shape", [(4, 32), (32, 4), (7, 5)])
 def test_pixel_times_raster_model(shape):
@@ -61,8 +56,35 @@ def test_pixel_times_raster_model(shape):
 
 
 # ---------------------------------------------------------------------------
+# _single_axis_distortion
+# ---------------------------------------------------------------------------
+
+def test_single_axis_distortion_shape_and_seed():
+    time = _pixel_times(1e-6, 1e-4, (16, 16))
+    d1 = _single_axis_distortion(time, 500, 10, seed=42)
+    d2 = _single_axis_distortion(time, 500, 10, seed=42)
+    assert d1.shape == (16, 16) and np.allclose(d1, d2)
+    assert not np.allclose(d1, _single_axis_distortion(time, 500, 10, seed=99))
+
+
+def test_single_axis_distortion_zero_components():
+    time = _pixel_times(1e-6, 1e-4, (8, 8))
+    assert np.allclose(_single_axis_distortion(time, 500, 0, seed=0), 0.0)
+
+
+# ---------------------------------------------------------------------------
 # _make_displacement_field
 # ---------------------------------------------------------------------------
+
+def test_make_displacement_field_properties():
+    time = _pixel_times(1e-6, 1e-4, (16, 16))
+    dx1, dy1 = _make_displacement_field(time, 500, 20, rms_power=0.1, seed=0)
+    dx2, _ = _make_displacement_field(time, 500, 20, rms_power=10.0, seed=0)
+    assert dx1.shape == (16, 16) and dy1.shape == (16, 16)
+    # same seed → same result; larger rms_power → larger displacements
+    dx1b, dy1b = _make_displacement_field(time, 500, 20, rms_power=0.1, seed=0)
+    assert np.allclose(dx1, dx1b) and np.allclose(dy1, dy1b)
+    assert np.std(dx2) > np.std(dx1)
 
 
 def test_make_displacement_field_seeded_profiles_independent():
@@ -137,58 +159,81 @@ def test_make_displacement_field_rms_normalisation():
     gx = np.gradient(dx, axis=0)
     gy = np.gradient(dy, axis=1)
     frame = (1 + gx) * (1 + gy) - 1
-    np.testing.assert_allclose(np.sqrt(np.mean(frame**2)), rms_power / 235.5, rtol=1e-3)
+    np.testing.assert_allclose(
+        np.sqrt(np.mean(frame**2)), rms_power / 235.5, rtol=1e-3
+    )
 
 
 # ---------------------------------------------------------------------------
-# ScanNoiseTransform
+# _apply_displacement_field
 # ---------------------------------------------------------------------------
 
+class TestApplyDisplacementField:
+    def test_integer_displacement_rolls_the_image(self):
+        # The image is periodic with period n: zero displacement returns it
+        # unchanged and an integer displacement rolls it, every row and column
+        # included. Regression (#588): positions wrapped modulo n - 1, so the
+        # last row and column were replaced by the first even with zero
+        # displacement (a difference of up to 0.78 here).
+        img = np.random.default_rng(0).random((16, 12))
+        zeros = np.zeros_like(img)
+        for dx, dy in ((0, 0), (1, 0), (0, -2), (3, 5)):
+            result = _apply_displacement_field(img, zeros + dx, zeros + dy)
+            expected = np.roll(img, (-dx, -dy), axis=(0, 1))
+            np.testing.assert_allclose(result, expected, rtol=0, atol=1e-12,
+                                       err_msg=str((dx, dy)))
 
-class TestScanNoiseTransform:
-    def test_samples_get_independent_reproducible_distortions(self):
-        imgs = make_images((16, 24))
-
-        def transform(seeds, samples=3):
-            return ScanNoiseTransform(
-                rms_power=5.0,
-                dwell_time=1e-6,
-                flyback_time=1e-4,
-                samples=samples,
-                seeds=seeds,
-                num_components=20,
-            )
-
-        noisy = transform(0).apply(imgs).compute().array
-        assert noisy.shape == (3, 16, 24)
-        # each sample is a separate distortion realisation ...
-        for i, j in [(0, 1), (0, 2), (1, 2)]:
-            assert not np.allclose(noisy[i], noisy[j])
-        # ... the same seed reproduces all of them exactly ...
-        assert np.array_equal(noisy, transform(0).apply(imgs).compute().array)
-        # ... and sample k is the realisation of its own entry in `seeds`, so a
-        # sample does not depend on which other samples are drawn with it
-        for k, seed in enumerate(transform(0).seeds.values):
-            single = transform((int(seed),), samples=None).apply(imgs).compute()
-            np.testing.assert_array_equal(single.array[0], noisy[k])
-
-    def test_unseeded_samples_are_random(self):
-        imgs = make_images((16, 24))
-        snt = ScanNoiseTransform(
-            rms_power=5.0,
-            dwell_time=1e-6,
-            flyback_time=1e-4,
-            samples=3,
-            num_components=20,
+    def test_half_pixel_displacement_interpolates_between_neighbours(self):
+        # The x displacement is added to the axis-0 coordinate, and the image is
+        # interpolated linearly: half a pixel gives the mean of each pixel and
+        # its periodic neighbour along axis 0, the last row with the first.
+        img = np.random.default_rng(1).random((16, 12))
+        result = _apply_displacement_field(img, np.ones_like(img) * 0.5, np.zeros_like(img))
+        np.testing.assert_allclose(
+            result, 0.5 * (img + np.roll(img, -1, axis=0)), rtol=0, atol=1e-12
         )
-        noisy = snt.apply(imgs).compute().array
-        assert noisy.shape == (3, 16, 24)
-        for i, j in [(0, 1), (0, 2), (1, 2)]:
-            assert not np.allclose(noisy[i], noisy[j])
+
+    def test_output_finite_with_realistic_field(self):
+        img = np.random.default_rng(2).random((16, 16))
+        time = _pixel_times(1e-6, 1e-4, (16, 16))
+        dx, dy = _make_displacement_field(time, 500, 20, 1.0, seed=0)
+        assert np.all(np.isfinite(_apply_displacement_field(img, dx, dy)))
 
 
 # ---------------------------------------------------------------------------
-# ScanNoiseTransform on lazy (dask-backed) images
+# NoiseTransform
+# ---------------------------------------------------------------------------
+
+class TestNoiseTransform:
+    def _images(self, shape=(16, 16), value=100.0):
+        return make_images(shape, value=value)
+
+    def test_attributes(self):
+        nt = NoiseTransform(dose=1000.0, samples=5)
+        assert nt.dose == 1000.0 and nt.samples == 5
+        assert "label" in nt.metadata
+
+    def test_apply_returns_images_and_shape(self):
+        from abtem.measurements import Images
+        nt = NoiseTransform(dose=1000.0, samples=4)
+        result = nt.apply(self._images()).compute()
+        assert isinstance(result, Images) and result.shape[0] == 4
+
+    def test_nonnegative_and_reproducible(self):
+        imgs = self._images()
+        r1 = NoiseTransform(dose=500.0, seeds=42).apply(imgs).compute()
+        r2 = NoiseTransform(dose=500.0, seeds=42).apply(imgs).compute()
+        assert np.all(r1.array >= 0)
+        assert np.allclose(r1.array, r2.array)
+
+    def test_ensemble_axes_metadata(self):
+        from abtem.distributions import from_values
+        assert NoiseTransform(dose=1000.0).ensemble_axes_metadata == []
+        assert len(NoiseTransform(dose=from_values([500.0, 1000.0])).ensemble_axes_metadata) == 1
+
+
+# ---------------------------------------------------------------------------
+# Poisson statistics of poisson_noise
 # ---------------------------------------------------------------------------
 
 
@@ -208,12 +253,143 @@ def _assert_poisson(counts, lam):
 
 
 def _to_device(measurement, device):
+    # `gpu` resolves to whichever accelerator is present ("gpu" or "mps")
     return measurement if device == "cpu" else measurement.copy_to_device(device)
 
 
 def _to_cpu_array(measurement):
     return measurement.compute().to_cpu().array
 
+
+@pytest.mark.parametrize("device", ["cpu", gpu])
+@pytest.mark.parametrize("lam", [0.5, 50.0])
+class TestPoissonNoiseStatistics:
+    def test_images_dose_per_area(self, lam, device):
+        # Expected counts per pixel = intensity * dose_per_area * pixel area.
+        intensity, sampling = 0.25, (0.1, 0.2)
+        dose_per_area = lam / (intensity * sampling[0] * sampling[1])
+        images = _to_device(
+            make_images((400, 500), sampling=sampling, value=intensity), device
+        )
+        noisy = images.poisson_noise(dose_per_area=dose_per_area, seed=11)
+        _assert_poisson(_to_cpu_array(noisy), lam)
+
+    def test_diffraction_patterns_total_dose(self, lam, device):
+        # A pattern normalised to unit total intensity, spread uniformly over
+        # N detector pixels, receiving `total_dose` electrons: lam = total_dose / N.
+        n_det = 512 * 400
+        total_dose = lam * n_det
+        dp = DiffractionPatterns(np.full((512, 400), 1.0 / n_det), sampling=0.1)
+        noisy = _to_device(dp, device).poisson_noise(total_dose=total_dose, seed=12)
+        _assert_poisson(_to_cpu_array(noisy), lam)
+
+    def test_diffraction_patterns_dose_per_area(self, lam, device):
+        # 4D-STEM: electrons per probe position = dose_per_area * scan pixel area;
+        # a normalised uniform pattern over N detector pixels gives
+        # lam = dose_per_area * dx * dy / N.
+        n_det = 32 * 32
+        scan_sampling = (0.2, 0.25)
+        dose_per_area = lam * n_det / (scan_sampling[0] * scan_sampling[1])
+        dp = DiffractionPatterns(
+            np.full((20, 10, 32, 32), 1.0 / n_det),
+            sampling=0.1,
+            ensemble_axes_metadata=[
+                ScanAxis(label="x", sampling=scan_sampling[0], units="Å"),
+                ScanAxis(label="y", sampling=scan_sampling[1], units="Å"),
+            ],
+        )
+        noisy = _to_device(dp, device).poisson_noise(
+            dose_per_area=dose_per_area, seed=13
+        )
+        _assert_poisson(_to_cpu_array(noisy), lam)
+
+    def test_samples_are_independent_draws(self, lam, device):
+        # Each of the `samples` draws must itself be Poisson(lam), and distinct
+        # draws must be uncorrelated: for independent draws the sample Pearson
+        # correlation over n pixels has standard error ~1/sqrt(n).
+        samples, intensity, sampling = 4, 1.0, (0.1, 0.1)
+        dose_per_area = lam / (intensity * sampling[0] * sampling[1])
+        images = _to_device(
+            make_images((250, 200), sampling=sampling, value=intensity), device
+        )
+        noisy = images.poisson_noise(
+            dose_per_area=dose_per_area, samples=samples, seed=14
+        )
+        array = _to_cpu_array(noisy)
+        assert array.shape == (samples, 250, 200)
+        flat = array.reshape(samples, -1).astype(np.float64)
+        for draw in flat:
+            _assert_poisson(draw, lam)
+        corr = np.corrcoef(flat)
+        off_diagonal = corr[~np.eye(samples, dtype=bool)]
+        assert np.all(np.abs(off_diagonal) < 5 / np.sqrt(flat.shape[1]))
+
+
+# ---------------------------------------------------------------------------
+# ScanNoiseTransform
+# ---------------------------------------------------------------------------
+
+class TestScanNoiseTransform:
+    def _images(self):
+        return make_images((16, 16), value=1.0)
+
+    def test_construction_and_properties(self):
+        snt = ScanNoiseTransform(
+            rms_power=2.0, dwell_time=1e-5, flyback_time=2e-4,
+            max_frequency=300, num_components=50,
+        )
+        assert snt.rms_power == 2.0 and snt.dwell_time == 1e-5
+        assert snt.max_frequency == 300 and snt.num_components == 50
+        assert snt.samples == 1
+
+    def test_apply_returns_images_with_correct_shape(self):
+        from abtem.measurements import Images
+        snt = ScanNoiseTransform(1.0, 1e-6, 1e-4, num_components=10)
+        imgs = self._images()
+        result = snt.apply(imgs).compute()
+        assert isinstance(result, Images) and result.base_shape == imgs.base_shape
+
+    def test_samples_get_independent_reproducible_distortions(self):
+        # A non-constant image is needed: a distorted constant image is unchanged.
+        imgs = make_images((16, 24))
+
+        def transform(seeds, samples=3):
+            return ScanNoiseTransform(
+                rms_power=5.0, dwell_time=1e-6, flyback_time=1e-4,
+                samples=samples, seeds=seeds, num_components=20,
+            )
+
+        noisy = transform(0).apply(imgs).compute().array
+        assert noisy.shape == (3, 16, 24)
+        # each sample is a separate distortion realisation ...
+        for i, j in [(0, 1), (0, 2), (1, 2)]:
+            assert not np.allclose(noisy[i], noisy[j])
+        # ... the same seed reproduces all of them exactly ...
+        assert np.array_equal(noisy, transform(0).apply(imgs).compute().array)
+        # ... and sample k is the realisation of its own entry in `seeds`, so a
+        # sample does not depend on which other samples are drawn with it
+        for k, seed in enumerate(transform(0).seeds.values):
+            single = transform((int(seed),), samples=None).apply(imgs).compute()
+            np.testing.assert_array_equal(single.array[0], noisy[k])
+
+    def test_unseeded_samples_are_random(self):
+        imgs = make_images((16, 24))
+        snt = ScanNoiseTransform(
+            rms_power=5.0, dwell_time=1e-6, flyback_time=1e-4,
+            samples=3, num_components=20,
+        )
+        noisy = snt.apply(imgs).compute().array
+        assert noisy.shape == (3, 16, 24)
+        for i, j in [(0, 1), (0, 2), (1, 2)]:
+            assert not np.allclose(noisy[i], noisy[j])
+
+    def test_ensemble_axes_metadata(self):
+        assert ScanNoiseTransform(1.0, 1e-6, 1e-4).ensemble_axes_metadata == []
+
+
+# ---------------------------------------------------------------------------
+# ScanNoiseTransform on lazy (dask-backed) images
+# ---------------------------------------------------------------------------
 
 _SCAN_NOISE_KWARGS = dict(
     dwell_time=1e-6, flyback_time=1e-4, max_frequency=500, num_components=20
@@ -225,19 +401,15 @@ def _scan_noise_oracle(image, rms_powers, seeds):
     per (rms_power, seed) pair, bypassing the ensemble/chunking machinery."""
     image = np.asarray(image)
     time = _pixel_times(
-        _SCAN_NOISE_KWARGS["dwell_time"],
-        _SCAN_NOISE_KWARGS["flyback_time"],
+        _SCAN_NOISE_KWARGS["dwell_time"], _SCAN_NOISE_KWARGS["flyback_time"],
         image.shape,
     )
     out = np.zeros((len(rms_powers), len(seeds)) + image.shape, dtype=image.dtype)
     for i, rms_power in enumerate(rms_powers):
         for j, seed in enumerate(seeds):
             dx, dy = _make_displacement_field(
-                time,
-                _SCAN_NOISE_KWARGS["max_frequency"],
-                _SCAN_NOISE_KWARGS["num_components"],
-                rms_power,
-                seed=int(seed),
+                time, _SCAN_NOISE_KWARGS["max_frequency"],
+                _SCAN_NOISE_KWARGS["num_components"], rms_power, seed=int(seed),
             )
             out[i, j] = _apply_displacement_field(image, dx, dy)
     return out
@@ -330,7 +502,7 @@ class TestLazyScanNoise:
         # A lazy scan returns images chunked along their own (scan) axes; this
         # one includes a size-1 chunk.
         potential = Potential(
-            bulk("Si", cubic=True), gpts=64, slice_thickness=2.0, device=device
+            si_cubic_atoms(), gpts=64, slice_thickness=2.0, device=device
         )
         probe = Probe(energy=100e3, semiangle_cutoff=20, device=device)
         lazy_images = probe.scan(
@@ -396,17 +568,17 @@ def _scan_patterns(scan_shape=(4, 6), pattern_shape=(8, 8), value=None):
     )
 
 
+# One seed, a sample axis, and a dose distribution with a sample axis: none, one
+# and two noise-ensemble axes in front of the scan axes.
+_POISSON_NOISE_KWARGS = {
+    "seed": dict(dose=1.0, seeds=0),
+    "samples": dict(dose=1.0, seeds=0, samples=3),
+    "dose-distribution": dict(dose=np.array([0.5, 2.0]), seeds=1, samples=3),
+}
+
+
 @pytest.mark.parametrize("device", ["cpu", gpu])
 class TestLazyPoissonNoise:
-    @pytest.mark.parametrize(
-        "kwargs",
-        [
-            dict(dose=1.0, seeds=0),
-            dict(dose=1.0, seeds=0, samples=3),
-            dict(dose=np.array([0.5, 2.0]), seeds=1, samples=3),
-        ],
-        ids=["seed", "samples", "dose-distribution"],
-    )
     @pytest.mark.parametrize(
         "chunks, max_batch",
         [
@@ -417,23 +589,28 @@ class TestLazyPoissonNoise:
         ],
         ids=["one-chunk", "scan-chunks", "all-split", "sample-split"],
     )
-    def test_lazy_equals_eager(self, device, kwargs, chunks, max_batch):
+    def test_lazy_equals_eager(self, device, chunks, max_batch):
         patterns = _to_device(_scan_patterns(), device)
-        transform = NoiseTransform(**kwargs)
+        for name, kwargs in _POISSON_NOISE_KWARGS.items():
+            transform = NoiseTransform(**kwargs)
 
-        eager = transform.apply(patterns)
-        lazy = transform.apply(patterns.ensure_lazy(chunks=chunks), max_batch=max_batch)
-        assert lazy.is_lazy and not eager.is_lazy
-        assert lazy.shape == eager.shape
-        if max_batch == 1:
-            # every noise-ensemble (dose/sample) axis and the first scan axis
-            n_split = lazy.ensemble_dims - 1
-            assert all(len(c) > 1 for c in lazy.array.chunks[:n_split])
-        if max_batch == 2 and lazy.ensemble_dims > 2:
-            # the leading noise-ensemble axis is split, the scan axes are not
-            assert len(lazy.array.chunks[0]) > 1
+            eager = transform.apply(patterns)
+            lazy = transform.apply(
+                patterns.ensure_lazy(chunks=chunks), max_batch=max_batch
+            )
+            assert lazy.is_lazy and not eager.is_lazy, name
+            assert lazy.shape == eager.shape, name
+            if max_batch == 1:
+                # every noise-ensemble (dose/sample) axis and the first scan axis
+                n_split = lazy.ensemble_dims - 1
+                assert all(len(c) > 1 for c in lazy.array.chunks[:n_split]), name
+            if max_batch == 2 and lazy.ensemble_dims > 2:
+                # the leading noise-ensemble axis is split, the scan axes are not
+                assert len(lazy.array.chunks[0]) > 1, name
 
-        np.testing.assert_array_equal(_to_cpu_array(lazy), _to_cpu_array(eager))
+            np.testing.assert_array_equal(
+                _to_cpu_array(lazy), _to_cpu_array(eager), err_msg=name
+            )
 
     def test_poisson_noise_method_lazy_equals_eager(self, device):
         patterns = _to_device(_scan_patterns(), device)

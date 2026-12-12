@@ -3,14 +3,11 @@ propagator does at orders 1 and 2: the beams are translated by tan(tilt) per uni
 depth (issue #627)."""
 
 import ase.build
-import dask.array as da
 import numpy as np
 import pytest
+from utils import synthetic_transition_potential, to_host_array
 
 import abtem
-from abtem.core.axes import OrdinalAxis
-from abtem.core.backend import asnumpy
-from abtem.inelastic.core_loss import TransitionPotentialArray
 from abtem.multislice import (
     FourierMultislice,
     RealSpaceMultislice,
@@ -18,30 +15,6 @@ from abtem.multislice import (
 )
 
 pytestmark = pytest.mark.filterwarnings("ignore::UserWarning")
-
-
-def to_host_array(measurement):
-    array = measurement.array if hasattr(measurement, "array") else measurement
-    if isinstance(array, da.core.Array):
-        array = array.compute()
-    return asnumpy(array)
-
-
-def synthetic_transition_potential(gpts, extent, n_transitions=2, Z=14, seed=0):
-    # a seeded TransitionPotentialArray with a random payload, which needs no GPAW
-    rng = np.random.default_rng(seed)
-    array = (
-        rng.standard_normal((n_transitions, *gpts))
-        + 1j * rng.standard_normal((n_transitions, *gpts))
-    ).astype(np.complex64)
-    return TransitionPotentialArray(
-        Z=Z,
-        array=array,
-        energy=100e3,
-        extent=extent,
-        ensemble_axes_metadata=[OrdinalAxis(values=tuple(range(n_transitions)))],
-        metadata={"Z": Z, "n": 1, "l": 0},
-    )
 
 
 def silicon_potential(slice_thickness):
