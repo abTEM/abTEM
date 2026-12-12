@@ -12,9 +12,10 @@ Fixes that were also released in 1.0.11 are listed under that version as well.
 Features:
 
 - `CrystalPotential(..., mixing="phase_scramble")` combines all frozen-phonon configurations of the unit in every slice,
-  as the sum of their transmission functions with independent random phases divided by their number (B.G. Mendis,
-  Microsc. Microanal. 29 (2023) 1111), so that a single pass samples all frozen-phonon pathways and a small pool gives a
-  smooth thermal diffuse background; the default `mixing="random"` draws one configuration per lateral tile as before.
+  as the sum of their transmission functions with independent random phases divided by their number, following
+  B.G. Mendis, Microsc. Microanal. 29 (2023) 1111. Its diffuse intensity is not equal to that of frozen phonons and
+  depends on the pool size and the slicing; the default `mixing="random"`, which draws one configuration per lateral
+  tile as before, is the choice for quantitative results.
   The pool is the unit's own. One set of phases mixes the whole slice, so a unit with more than one configuration must
   span the lateral cell: `repetitions[:2]` other than `(1, 1)` raise a `ValueError`. A unit without frozen phonons is
   not mixed, and a unit known to be displaced along the beam warns at construction. The mixed slices are transmission
