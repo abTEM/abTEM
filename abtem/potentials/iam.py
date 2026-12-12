@@ -2947,10 +2947,12 @@ class CrystalPotential(_PotentialBuilder):
 
         ``"phase_scramble"`` combines all configurations of the unit in every
         slice, as the sum of their transmission functions with independent
-        random phases, divided by their number (the phase scrambling algorithm of
-        B.G. Mendis, Microsc. Microanal. 29 (2023) 1111). A single pass then
-        samples all frozen-phonon pathways at once, so a small pool gives a
-        smooth thermal diffuse background. The pool is the unit's own, and a
+        random phases, divided by their number, following the phase scrambling
+        algorithm of B.G. Mendis, Microsc. Microanal. 29 (2023) 1111. Its diffuse
+        intensity is not equal to that of frozen phonons: it depends on the pool
+        size and on the slicing, and it varies strongly from one pass to the
+        next. Use it only if you know the method and its limits; ``"random"``
+        is the choice for quantitative results. The pool is the unit's own, and a
         unit without frozen phonons is not mixed. One set of phases mixes the
         whole slice, so tiles of a mixed unit would be identical and put all
         the scattering on the unit's reciprocal lattice: the unit must span the
