@@ -34,6 +34,7 @@ from abtem.ebsd.orientations import (
 from abtem.ebsd.projections import HemisphereProjection, validate_projection
 from abtem.ebsd.reciprocity import (
     EBSD,
+    ECP,
     DepthWeight,
     _averaged,
     _energy_metadata,
@@ -50,7 +51,9 @@ from abtem.multislice import FourierMultislice
 from abtem.potentials.iam import Potential
 
 __all__ = [
+    "BaseReferencePattern",
     "EBSDReferencePattern",
+    "ECPReferencePattern",
     "patch_half_angle",
     "fft_friendly_gpts",
 ]
@@ -111,7 +114,7 @@ def patch_half_angle(n_patches: int, coverage: float = 1.2) -> float:
 
 
 def _patch_intensities(
-    builder: "EBSDReferencePattern",
+    builder: "BaseReferencePattern",
     block: Atoms,
     slab_axis: np.ndarray,
     local: np.ndarray,
@@ -131,7 +134,7 @@ def _patch_intensities(
     # the builder warns about a coarse sampling once
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", AntialiasLossWarning)
-        result = EBSD(
+        result = builder._engine(
             Potential(
                 _displaced(slab, rotation, builder._frozen_phonons),
                 gpts=gpts,
@@ -143,104 +146,23 @@ def _patch_intensities(
                 device=builder._device,
             ),
             BackscatterDetector(directions=local),
-            energy=builder.energy,
-            depth_weight=builder._depth_weight,
-            backscatter_energy=builder._backscatter_energy,
-            device=builder._device,
-            algorithm=builder._algorithm,
         ).build(max_batch_directions=max_batch_directions, lazy=False)
 
     return np.asarray(result.array)
 
 
-class EBSDReferencePattern(CopyMixin, EqualityMixin):
-    """A hemisphere-wide EBSD reference pattern, tiled from zone-axis patches.
+class BaseReferencePattern(CopyMixin, EqualityMixin):
+    """A hemisphere-wide reference pattern, tiled from zone-axis patches.
 
-    Parameters
-    ----------
-    atoms : ase.Atoms or FrozenPhonons
-        The unit cell of the crystal. Give :class:`~abtem.FrozenPhonons` of it
-        for thermal vibrations: every slab is displaced as the unit cell would
-        be, and the pattern is averaged over the configurations, at
-        `num_configs` times the cost.
-    energy : float
-        Energy of the incident beam [eV].
-    slab_cell : tuple of three float
-        Dimensions of the slab cut for each patch [Å]; the third entry is the
-        thickness along the slab's axis. There is no default, since the right
-        size depends on the crystal and the accuracy needed.
-
-        The bands build up over the first ~100 Å, so 60-100 Å is a typical
-        thickness. The width controls the seams: a wave at an angle ``θ`` to
-        the slab's axis moves ``θ T`` sideways over a thickness ``T`` and then
-        meets the slab's non-periodic edge. 30-40 Å wide slabs keep this error
-        to a few percent. To make a run cheaper, lower `gpts` rather than the
-        slab size.
-    n_patches : int, optional
-        Number of zone-axis patches tiling each hemisphere (default 400). More
-        patches keep every direction closer to its slab's axis.
-    gpts : int, optional
-        Pixels along each axis of a projected image (default 128). Sets the
-        default density of the sampled directions.
-    projection : str or HemisphereProjection, optional
-        Projection whose even grid the directions are drawn from, ``'lambert'``
-        (default) or ``'stereographic'``. The equal-area Lambert grid samples
-        the hemisphere uniformly and can be interpolated to either projection.
-    sampling : float, optional
-        Real-space sampling of the potentials [Å]. Defaults to
-        :func:`~abtem.ebsd.sampling.potential_sampling` for `atoms`.
-    slice_thickness : float, optional
-        Multislice slice thickness [Å] (default 1.0).
-    direction_gpts : int, optional
-        Number of points per axis of the grid the directions are drawn from.
-        Defaults to ``ceil(1.15 * gpts)``, made odd, so that a Lambert grid is
-        written to an EMsoft file as calculated.
-    max_angle : float, optional
-        Angular radius of each patch [mrad]; directions farther than this from
-        their patch's axis are left out, with a warning. Defaults to
-        :func:`patch_half_angle`, which covers every direction.
-    repetitions : tuple of three int, optional
-        Repetitions of `atoms` in the block the slabs are cut from; see
-        :func:`~abtem.ebsd.orientations.rotated_slab`.
-    origin : np.ndarray, optional
-        Point of `atoms` to place at the centre of every slab, passed to
-        :func:`rotated_slab`. Defaults to the centroid.
-    hemisphere : {'north', 'south', 'both'}, optional
-        Which directions to calculate (default 'north'). For a centrosymmetric
-        crystal the other hemisphere is the inversion image, which the pattern
-        provides (:attr:`SphericalPattern.southern`). For a crystal without an
-        inversion centre, such as GaN, calculate 'both'. The southern
-        directions are ``(x, y, -z)`` below the northern ones, as in EMsoft.
-    centrosymmetric : bool, optional
-        Whether the crystal has an inversion centre. Recorded in the pattern;
-        it decides whether the inversion image stands in for the hemisphere not
-        calculated without a warning. If None (default), it is determined with
-        spglib when first needed, which can be slow or fail for a large cell
-        without lattice symmetry. Without spglib (the ``abtem[ebsd]`` extra)
-        the pattern records it as unknown.
-    backscatter_energy : float or sequence of float or BaseDistribution, optional
-        Energies of the backscattered electrons [eV]; several add a leading
-        :class:`~abtem.core.axes.BackscatterEnergyAxis`, or are averaged over
-        when a distribution asks for it. See
-        :class:`~abtem.ebsd.reciprocity.EBSD`.
-    depth_weight, device, algorithm :
-        Passed to :class:`~abtem.ebsd.reciprocity.EBSD`.
-
-    Notes
-    -----
-    Every atom emits by its backscattering cross-section and is lit evenly, as
-    in EMsoft (see :mod:`abtem.ebsd.emission`).
-
-    A direction ``d`` is where the backscattered electrons go. By reciprocity
-    it is calculated with a plane wave travelling along ``-d``, so each patch
-    is calculated in a slab cut along the opposite of its centre.
-
-    The intensity leaving a crystal along ``-d`` equals the intensity leaving
-    its inversion image along ``d``. The southern hemisphere is therefore
-    calculated as the northern hemisphere of the crystal inverted about the
-    slab origin. For a crystal with an inversion centre at the origin the two
-    calculations are identical.
+    The tiling of :class:`EBSDReferencePattern` and
+    :class:`ECPReferencePattern`. A direction ``d`` of the pattern points away
+    from the sample, so its wave travels along ``-d``: for EBSD the reciprocal
+    of the electrons leaving along ``d``, for ECP the beam arriving from ``d``.
+    The parameters are those of :class:`EBSDReferencePattern`.
     """
+
+    #: The pattern, recorded as ``metadata["technique"]``.
+    _technique: str
 
     def __init__(
         self,
@@ -517,7 +439,7 @@ class EBSDReferencePattern(CopyMixin, EqualityMixin):
                 south = bool(centre[2] < 0.0)
                 sign = -1.0 if south else 1.0
 
-                # electrons leaving along d: reciprocity waves along -d
+                # waves along -d, in a slab cut along them
                 slab_axis = -sign * centre
                 local = -sign * directions[indices] @ zone_axis_rotation(slab_axis).T
                 keep = local[:, 2] > cutoff
@@ -575,14 +497,14 @@ class EBSDReferencePattern(CopyMixin, EqualityMixin):
         pattern = SphericalPattern.concatenate(patterns)
         pattern.metadata.update(
             {
-                **_energy_metadata(self._energy, energies, energy_axis),
+                **self._source_metadata(energies, energy_axis),
                 "label": "backscattered intensity",
+                "technique": self._technique,
                 "n_patches": self._n_patches,
                 "max_angle": self._max_angle,
                 "sampling": self._sampling,
                 "gpts": gpts,
                 "projection": self._projection.name,
-                "source": "uniform",
                 "num_configs": (
                     1
                     if self._frozen_phonons is None
@@ -594,3 +516,195 @@ class EBSDReferencePattern(CopyMixin, EqualityMixin):
         )
 
         return pattern
+
+
+class EBSDReferencePattern(BaseReferencePattern):
+    """A hemisphere-wide EBSD reference pattern, tiled from zone-axis patches.
+
+    Parameters
+    ----------
+    atoms : ase.Atoms or FrozenPhonons
+        The unit cell of the crystal. Give :class:`~abtem.FrozenPhonons` of it
+        for thermal vibrations: every slab is displaced as the unit cell would
+        be, and the pattern is averaged over the configurations, at
+        `num_configs` times the cost.
+    energy : float
+        Energy of the incident beam [eV].
+    slab_cell : tuple of three float
+        Dimensions of the slab cut for each patch [Å]; the third entry is the
+        thickness along the slab's axis. There is no default, since the right
+        size depends on the crystal and the accuracy needed.
+
+        The bands build up over the first ~100 Å, so 60-100 Å is a typical
+        thickness. The width controls the seams: a wave at an angle ``θ`` to
+        the slab's axis moves ``θ T`` sideways over a thickness ``T`` and then
+        meets the slab's non-periodic edge. 30-40 Å wide slabs keep this error
+        to a few percent. To make a run cheaper, lower `gpts` rather than the
+        slab size.
+    n_patches : int, optional
+        Number of zone-axis patches tiling each hemisphere (default 400). More
+        patches keep every direction closer to its slab's axis.
+    gpts : int, optional
+        Pixels along each axis of a projected image (default 128). Sets the
+        default density of the sampled directions.
+    projection : str or HemisphereProjection, optional
+        Projection whose even grid the directions are drawn from, ``'lambert'``
+        (default) or ``'stereographic'``. The equal-area Lambert grid samples
+        the hemisphere uniformly and can be interpolated to either projection.
+    sampling : float, optional
+        Real-space sampling of the potentials [Å]. Defaults to
+        :func:`~abtem.ebsd.sampling.potential_sampling` for `atoms`.
+    slice_thickness : float, optional
+        Multislice slice thickness [Å] (default 1.0).
+    direction_gpts : int, optional
+        Number of points per axis of the grid the directions are drawn from.
+        Defaults to ``ceil(1.15 * gpts)``, made odd, so that a Lambert grid is
+        written to an EMsoft file as calculated.
+    max_angle : float, optional
+        Angular radius of each patch [mrad]; directions farther than this from
+        their patch's axis are left out, with a warning. Defaults to
+        :func:`patch_half_angle`, which covers every direction.
+    repetitions : tuple of three int, optional
+        Repetitions of `atoms` in the block the slabs are cut from; see
+        :func:`~abtem.ebsd.orientations.rotated_slab`.
+    origin : np.ndarray, optional
+        Point of `atoms` to place at the centre of every slab, passed to
+        :func:`rotated_slab`. Defaults to the centroid.
+    hemisphere : {'north', 'south', 'both'}, optional
+        Which directions to calculate (default 'north'). For a centrosymmetric
+        crystal the other hemisphere is the inversion image, which the pattern
+        provides (:attr:`SphericalPattern.southern`). For a crystal without an
+        inversion centre, such as GaN, calculate 'both'. The southern
+        directions are ``(x, y, -z)`` below the northern ones, as in EMsoft.
+    centrosymmetric : bool, optional
+        Whether the crystal has an inversion centre. Recorded in the pattern;
+        it decides whether the inversion image stands in for the hemisphere not
+        calculated without a warning. If None (default), it is determined with
+        spglib when first needed, which can be slow or fail for a large cell
+        without lattice symmetry. Without spglib (the ``abtem[ebsd]`` extra)
+        the pattern records it as unknown.
+    backscatter_energy : float or sequence of float or BaseDistribution, optional
+        Energies of the backscattered electrons [eV]; several add a leading
+        :class:`~abtem.core.axes.BackscatterEnergyAxis`, or are averaged over
+        when a distribution asks for it. See
+        :class:`~abtem.ebsd.reciprocity.EBSD`.
+    depth_weight, device, algorithm :
+        Passed to :class:`~abtem.ebsd.reciprocity.EBSD`.
+
+    Notes
+    -----
+    Every atom emits by its backscattering cross-section and is lit evenly, as
+    in EMsoft (see :mod:`abtem.ebsd.emission`).
+
+    A direction ``d`` is where the backscattered electrons go. By reciprocity
+    it is calculated with a plane wave travelling along ``-d``, so each patch
+    is calculated in a slab cut along the opposite of its centre.
+
+    The intensity leaving a crystal along ``-d`` equals the intensity leaving
+    its inversion image along ``d``. The southern hemisphere is therefore
+    calculated as the northern hemisphere of the crystal inverted about the
+    slab origin. For a crystal with an inversion centre at the origin the two
+    calculations are identical.
+    """
+
+    _technique = "EBSD"
+
+    def _engine(self, potential, detector: BackscatterDetector) -> EBSD:
+        return EBSD(
+            potential,
+            detector,
+            energy=self._energy,
+            depth_weight=self._depth_weight,
+            backscatter_energy=self._backscatter_energy,
+            device=self._device,
+            algorithm=self._algorithm,
+        )
+
+    def _source_metadata(self, energies, energy_axis) -> dict:
+        return {
+            **_energy_metadata(self._energy, energies, energy_axis),
+            "source": "uniform",
+        }
+
+
+class ECPReferencePattern(BaseReferencePattern):
+    """A hemisphere-wide ECP reference pattern, tiled from zone-axis patches.
+
+    The channelling pattern of every beam direction, as EMsoft's ECP master
+    pattern: the tiling of :class:`EBSDReferencePattern`, with the waves the
+    incident beam itself, at the beam energy. A direction ``d`` is where the
+    beam arrives from, in the crystal frame: the beam travels along ``-d``, as
+    the reciprocal waves of EBSD do, and each patch is cut the same way. The ECP
+    from ``d`` therefore equals the EBSD leaving along ``d`` at the beam energy,
+    as EMsoft's ECP and EBSD master patterns are one calculation.
+
+    Parameters
+    ----------
+    atoms, energy, slab_cell, n_patches, gpts, projection, sampling, \
+    slice_thickness, direction_gpts, max_angle, repetitions, origin, \
+    hemisphere, centrosymmetric :
+        As for :class:`EBSDReferencePattern`; `energy` is the beam's.
+    depth_weight, device, algorithm :
+        Passed to :class:`~abtem.ebsd.reciprocity.ECP`.
+
+    Notes
+    -----
+    The ECP from ``-d`` equals that of the inverted crystal from ``d``, so the
+    southern hemisphere is calculated as the northern hemisphere of the crystal
+    inverted about the slab origin, as for EBSD.
+    """
+
+    _technique = "ECP"
+
+    def __init__(
+        self,
+        atoms: Atoms | FrozenPhonons,
+        energy: float,
+        slab_cell: tuple[float, float, float],
+        n_patches: int = 400,
+        gpts: int = 128,
+        projection: str | HemisphereProjection = "lambert",
+        sampling: Optional[float] = None,
+        slice_thickness: float = 1.0,
+        direction_gpts: Optional[int] = None,
+        max_angle: Optional[float] = None,
+        repetitions: Optional[tuple[int, int, int]] = None,
+        origin: Optional[np.ndarray] = None,
+        hemisphere: str = "north",
+        centrosymmetric: Optional[bool] = None,
+        depth_weight: Optional[DepthWeight] = None,
+        device: Optional[str] = None,
+        algorithm: FourierMultislice = FourierMultislice(),
+    ):
+        super().__init__(
+            atoms,
+            energy,
+            slab_cell,
+            n_patches=n_patches,
+            gpts=gpts,
+            projection=projection,
+            sampling=sampling,
+            slice_thickness=slice_thickness,
+            direction_gpts=direction_gpts,
+            max_angle=max_angle,
+            repetitions=repetitions,
+            origin=origin,
+            hemisphere=hemisphere,
+            centrosymmetric=centrosymmetric,
+            depth_weight=depth_weight,
+            device=device,
+            algorithm=algorithm,
+        )
+
+    def _engine(self, potential, detector: BackscatterDetector) -> ECP:
+        return ECP(
+            potential,
+            detector,
+            self._energy,
+            depth_weight=self._depth_weight,
+            device=self._device,
+            algorithm=self._algorithm,
+        )
+
+    def _source_metadata(self, energies, energy_axis) -> dict:
+        return {"energy": self._energy}

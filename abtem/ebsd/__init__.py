@@ -1,10 +1,17 @@
-"""Electron backscatter diffraction (EBSD) by multislice reciprocity."""
+"""Electron backscatter diffraction (EBSD), electron channelling patterns (ECP) and
+electron channelling contrast images (ECCI) by multislice."""
 
-from abtem.ebsd.detector_pattern import EBSDDetectorPattern
+from abtem.ebsd.detector_pattern import (
+    BaseOrientationPattern,
+    EBSDDetectorPattern,
+    ECPPattern,
+)
 from abtem.ebsd.detectors import BackscatterDetector, small_angle_error
-from abtem.ebsd.geometry import EBSDGeometry, bunge_rotation
+from abtem.ebsd.ecci import ECCI
+from abtem.ebsd.geometry import EBSDGeometry, ECPGeometry, bunge_rotation
 from abtem.ebsd.measurements import (
     EBSDPatternImages,
+    ECPPatternImages,
     ReferencePatternImages,
     SparseProjectionWarning,
     SphericalPattern,
@@ -25,9 +32,11 @@ from abtem.ebsd.projections import (
     pixel_centers,
     validate_projection,
 )
-from abtem.ebsd.reciprocity import EBSD
+from abtem.ebsd.reciprocity import EBSD, ECP, BaseBackscatterYield
 from abtem.ebsd.reference import (
+    BaseReferencePattern,
     EBSDReferencePattern,
+    ECPReferencePattern,
     fft_friendly_gpts,
     patch_half_angle,
 )
@@ -39,16 +48,25 @@ from abtem.ebsd.sampling import (
 
 __all__ = [
     "EBSD",
+    "ECP",
+    "ECCI",
+    "BaseBackscatterYield",
     "AntialiasLossWarning",
     "EBSDReferencePattern",
+    "ECPReferencePattern",
+    "BaseReferencePattern",
     "EBSDDetectorPattern",
+    "ECPPattern",
+    "BaseOrientationPattern",
     "patch_half_angle",
     "fft_friendly_gpts",
     "potential_sampling",
     "scattering_power_lost",
     "BackscatterDetector",
     "EBSDGeometry",
+    "ECPGeometry",
     "EBSDPatternImages",
+    "ECPPatternImages",
     "bunge_rotation",
     "small_angle_error",
     "SphericalPattern",

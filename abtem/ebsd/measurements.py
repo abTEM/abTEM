@@ -23,11 +23,12 @@ from abtem.measurements import Images
 if TYPE_CHECKING:
     from ase import Atoms
 
-    from abtem.ebsd.geometry import EBSDGeometry
+    from abtem.ebsd.geometry import EBSDGeometry, ECPGeometry
 
 __all__ = [
     "ReferencePatternImages",
     "EBSDPatternImages",
+    "ECPPatternImages",
     "SphericalPattern",
     "SparseProjectionWarning",
 ]
@@ -87,6 +88,33 @@ class EBSDPatternImages(Images):
             ),
             RealSpaceAxis(
                 label="y", sampling=self.sampling[1], units="µm", tex_label="$y$"
+            ),
+        ]
+
+
+class ECPPatternImages(Images):
+    """An electron channelling pattern, one beam direction per pixel.
+
+    Like :class:`~abtem.measurements.Images`, with the beam angle as base axes:
+    the tangents of its x and y components, which the pixels step evenly, as
+    laid out by :class:`~abtem.ebsd.geometry.ECPGeometry`. Pixel ``(i, j)`` is
+    EMsoft's ``ECPpattern(i, j)``.
+    """
+
+    @property
+    def base_axes_metadata(self) -> list[AxisMetadata]:
+        return [
+            RealSpaceAxis(
+                label="tan θx",
+                sampling=self.sampling[0],
+                units="",
+                tex_label="$\\tan\\theta_x$",
+            ),
+            RealSpaceAxis(
+                label="tan θy",
+                sampling=self.sampling[1],
+                units="",
+                tex_label="$\\tan\\theta_y$",
             ),
         ]
 
@@ -602,24 +630,31 @@ class SphericalPattern(CopyMixin, EqualityMixin):
                 SparseProjectionWarning,
             )
 
+    @property
+    def technique(self) -> str:
+        """The pattern, 'EBSD' or 'ECP'; a pattern that does not say is EBSD."""
+        return self._metadata.get("technique", "EBSD")
+
     def project(
         self,
-        geometry: "EBSDGeometry",
+        geometry: "EBSDGeometry | ECPGeometry",
         euler: np.ndarray | Sequence[float] = (0.0, 0.0, 0.0),
         degrees: bool = True,
-    ) -> "EBSDPatternImages":
-        """Project the pattern onto an EBSD detector.
+    ) -> "EBSDPatternImages | ECPPatternImages":
+        """Project the pattern onto an EBSD detector or the beam directions of an ECP.
 
-        Evaluates the pattern at the direction each pixel looks along, rotated
-        into the crystal frame. The values are a modulation about one, without
-        the Monte Carlo background. With
-        :meth:`~abtem.measurements.Images.poisson_noise`, ``total_dose`` is
+        Evaluates the pattern at the direction each pixel looks along, or for an
+        ECP the direction each pixel's beam arrives from, rotated into the
+        crystal frame. The
+        values are a modulation about one, without the Monte Carlo background.
+        With :meth:`~abtem.measurements.Images.poisson_noise`, ``total_dose`` is
         then the counts per pixel of a featureless specimen.
 
         Parameters
         ----------
-        geometry : EBSDGeometry
-            The detector geometry.
+        geometry : EBSDGeometry or ECPGeometry
+            The detector geometry of an EBSD pattern, or the beam directions of
+            an ECP. It must match :attr:`technique`.
         euler : np.ndarray, optional
             Bunge Euler angles of the crystal, of shape ``(3,)`` or ``(N, 3)``
             for several orientations at once (default no rotation).
@@ -628,11 +663,21 @@ class SphericalPattern(CopyMixin, EqualityMixin):
 
         Returns
         -------
-        images : EBSDPatternImages
+        images : EBSDPatternImages or ECPPatternImages
             Of shape ``(columns, rows)`` of ``geometry.shape`` (see
-            :class:`EBSDPatternImages`), with leading axes for any orientations
-            and for this pattern's own ensemble.
+            :class:`EBSDPatternImages`), or ``(npix, npix)`` for an ECP, with
+            leading axes for any orientations and for this pattern's own
+            ensemble.
         """
+        from abtem.ebsd.geometry import ECPGeometry
+
+        ecp = isinstance(geometry, ECPGeometry)
+        if ecp != (self.technique == "ECP"):
+            raise ValueError(
+                f"an {self.technique} pattern cannot be projected onto a "
+                f"{type(geometry).__name__}; an EBSD pattern takes an "
+                f"EBSDGeometry and an ECP pattern an ECPGeometry"
+            )
 
         directions = geometry.rotated_directions(
             np.asarray(euler, dtype=float), degrees=degrees
@@ -642,9 +687,11 @@ class SphericalPattern(CopyMixin, EqualityMixin):
         rows, columns = geometry.shape
 
         values = self.interpolate_directions(directions.reshape(-1, 3))
-        values = _detector_to_image(
-            values.reshape(self.ensemble_shape + orientation_shape + (rows, columns))
+        values = values.reshape(
+            self.ensemble_shape + orientation_shape + (rows, columns)
         )
+        if not ecp:
+            values = _detector_to_image(values)
 
         axes: list[AxisMetadata] = list(self.ensemble_axes_metadata)
         if orientation_shape:
@@ -656,7 +703,8 @@ class SphericalPattern(CopyMixin, EqualityMixin):
                 )
             ]
 
-        return EBSDPatternImages(
+        images = ECPPatternImages if ecp else EBSDPatternImages
+        return images(
             values,
             sampling=geometry.pixel_size,
             ensemble_axes_metadata=axes,
@@ -724,10 +772,11 @@ class SphericalPattern(CopyMixin, EqualityMixin):
         name: str = "abTEM reciprocity multislice",
         overwrite: bool = False,
     ) -> None:
-        """Write the pattern as an EMsoft EBSD master pattern file.
+        """Write the pattern as an EMsoft EBSD or ECP master pattern file.
 
-        EMsoft and kikuchipy read the file. Writing it requires h5py, and
-        spglib unless `space_group` is given.
+        EMsoft and kikuchipy read an EBSD file, and EMsoft's EMECP an ECP one
+        (see :attr:`technique`). Writing it requires h5py, and spglib unless
+        `space_group` is given.
 
         Parameters
         ----------
@@ -744,10 +793,11 @@ class SphericalPattern(CopyMixin, EqualityMixin):
             default.
         energy : float, optional
             Beam energy [eV], recorded as the Monte Carlo ``EkeV``. Defaults to
-            ``metadata["energy"]``. The master pattern's energy bin, ``EkeVs``,
-            is its backscattered electrons' energy,
+            ``metadata["energy"]``. The energy bin of an EBSD master pattern,
+            ``EkeVs``, is its backscattered electrons' energy,
             ``metadata["backscatter_energy"]`` (their mean, for a pattern
-            averaged over energies), or the beam energy if it has none.
+            averaged over energies), or the beam energy if it has none. An ECP
+            master pattern has the beam energy alone.
         space_group : int, optional
             Space group number. Determined with spglib if not given.
         sample_tilt : float, optional
@@ -807,6 +857,25 @@ class SphericalPattern(CopyMixin, EqualityMixin):
             ensemble_axes_metadata=[axis_from_dict(d) for d in axes],
             metadata=dict(metadata),
         )
+
+    @classmethod
+    def from_emsoft(cls, path: str) -> "SphericalPattern":
+        """Read an EMsoft EBSD or ECP master pattern file.
+
+        See :func:`~abtem.ebsd.emsoft.read_emsoft_master_pattern`.
+
+        Parameters
+        ----------
+        path : str
+            The ``.h5`` file.
+
+        Returns
+        -------
+        pattern : SphericalPattern
+        """
+        from abtem.ebsd.emsoft import read_emsoft_master_pattern
+
+        return read_emsoft_master_pattern(path)
 
     @classmethod
     def concatenate(cls, patterns: Sequence["SphericalPattern"]) -> "SphericalPattern":
