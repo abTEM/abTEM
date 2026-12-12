@@ -215,6 +215,14 @@ Features:
   fails when no test passed. `ABTEM_CI_DESELECT` takes a pytest `-k` expression of tests to leave out of the sweep, and
   the `status.tsv` summary names it. The recorded commit gets a `-dirty` suffix when tracked files differ from `HEAD`
   ([PR #708](https://github.com/abTEM/abTEM/pull/708))
+- `EBSD`, `EBSDReferencePattern` and `EBSDDetectorPattern` take `algorithm=FourierMultislice(order=...)`, exact by
+  default. The reciprocity waves are tilted `Waves` propagated by `FreeSpacePropagator` rather than by a kernel of
+  their own; at the exact order the evanescent components of steep directions now decay instead of being dropped,
+  which moves those directions by up to 0.2 %. `FreeSpacePropagator(paraxial_tilt="expansion")`, which EBSD uses,
+  applies orders 1 and 2 to a tilted beam as a whole, as to a beam whose tilt is in the wave function, so that the
+  error falls with the order; the default `"translation"` moves the beam by `tan(theta)` per unit depth, as before.
+  The propagator's cache now tells the orders apart, and a tilt series builds its exact kernel 64 tilts at a time
+  ([PR #726](https://github.com/abTEM/abTEM/pull/726))
 
 Performance:
 

@@ -4,7 +4,7 @@ import warnings
 import ase
 import numpy as np
 import pytest
-from utils import devices, gpu
+from utils import devices, gpu, to_host_array
 
 import abtem
 import abtem.ebsd.reciprocity as reciprocity
@@ -53,6 +53,7 @@ from abtem.ebsd.reference import (
 )
 from abtem.ebsd.sampling import potential_sampling, scattering_power_lost
 from abtem.inelastic.phonons import SOURCE_INDEX
+from abtem.multislice import FourierMultislice
 
 # The calculations here run on grids far coarser than a converged pattern
 # needs, to be quick, and the constructors warn about that; the tests of the
@@ -185,7 +186,7 @@ def featureless(monkeypatch):
     def without_scattering(*args, **kwargs):
         potential, emission = prepare(*args, **kwargs)
         vacuum = abtem.PotentialArray(
-            np.zeros_like(np.asarray(potential.array)),
+            np.zeros_like(to_host_array(potential)),
             slice_thickness=potential.slice_thickness,
             extent=potential.extent,
         )
@@ -1363,55 +1364,177 @@ class TestEBSD:
             EBSD(potential.build(lazy=False), detector, energy=30e3)
 
 
-class TestEnvelopePropagator:
-    """Exact propagation of the waves' periodic envelopes."""
+def directions_of(transverse):
+    """Unit directions into the slab with the given ``(x, y)`` components."""
+    transverse = np.atleast_2d(np.asarray(transverse, dtype=float))
+    z = np.sqrt(1.0 - (transverse**2).sum(-1, keepdims=True))
+    return np.hstack([transverse, z])
+
+
+# abTEM warns that a paraxial propagator is inexact, which is the point here
+PARAXIAL = "ignore:Maximum propagator phase error:UserWarning"
+
+
+@pytest.mark.filterwarnings(PARAXIAL)
+class TestPropagator:
+    """The reciprocity waves are abTEM's tilted waves, propagated by its
+    FreeSpacePropagator."""
 
     GPTS, SAMPLING, THICKNESS = (48, 48), (0.1, 0.1), 1.5
 
-    def kernel(self, wave_vectors):
-        from abtem.ebsd.reciprocity import _envelope_propagator_array
+    def kernel(self, transverse, order="exact", device="cpu"):
+        from abtem.ebsd.reciprocity import _direction_tilts, _reciprocity_waves
+        from abtem.multislice import FreeSpacePropagator
 
-        return _envelope_propagator_array(
-            np.asarray(wave_vectors, dtype=np.float32),
+        waves = _reciprocity_waves(
+            _direction_tilts(directions_of(transverse)),
             self.GPTS,
-            self.SAMPLING,
+            (self.GPTS[0] * self.SAMPLING[0], self.GPTS[1] * self.SAMPLING[1]),
             30e3,
-            self.THICKNESS,
-            np,
+            device,
         )
+        propagator = FreeSpacePropagator(paraxial_tilt="expansion")
+        return to_host_array(propagator.get_array(waves, self.THICKNESS, order=order))
 
-    def abtems(self):
+    def abtems(self, order="exact"):
         from abtem.antialias import antialias_aperture
         from abtem.multislice import _free_space_propagator_array
 
         plain = _free_space_propagator_array(
-            self.THICKNESS, self.GPTS, self.SAMPLING, 30e3, "cpu", order="exact"
+            self.THICKNESS, self.GPTS, self.SAMPLING, 30e3, "cpu", order=order
         )
         return plain, antialias_aperture(self.GPTS, self.SAMPLING, np)
 
-    def test_along_the_axis_is_abtems_propagator(self):
-        plain, aperture = self.abtems()
-        assert np.allclose(self.kernel([[0.0, 0.0]])[0], plain * aperture, atol=1e-5)
+    def test_a_tilt_travels_along_its_direction(self):
+        # abTEM's tilt (theta_x, theta_y) travels along (tan theta_x, tan theta_y,
+        # 1), so its transverse wave vector is K times the direction's
+        from abtem.ebsd.reciprocity import _direction_tilts
 
-        # and it leaves the envelope of a plane wave in any direction alone
-        k0 = 1 / energy2wavelength(30e3)
-        kernel = self.kernel([[0.1 * k0, 0.0], [0.2 * k0, -0.15 * k0]])
-        assert np.allclose(kernel[:, 0, 0], 1.0)
-        assert np.all(np.abs(kernel) <= 1.0 + 1e-6)
+        directions = random_hemisphere_directions(50)
+        tan = np.tan(_direction_tilts(directions) * 1e-3)
+        norm = np.sqrt(1.0 + (tan**2).sum(-1, keepdims=True))
+        assert np.allclose(tan / norm, directions[:, :2])
 
-    def test_tilted_is_abtems_propagator_shifted(self):
+    @devices
+    def test_along_the_axis_is_abtems_propagator(self, device):
+        for order in (1, 2, "exact"):
+            plain, aperture = self.abtems(order)
+            kernel = self.kernel([0.0, 0.0], order, device)[0]
+            assert np.allclose(kernel, plain * aperture, atol=1e-5), order
+
+            # and it leaves the envelope of a plane wave in any direction alone
+            kernel = self.kernel([[0.1, 0.0], [0.2, -0.15]], order, device)
+            assert np.allclose(kernel[:, 0, 0], 1.0), order
+            assert np.all(np.abs(kernel) <= 1.0 + 1e-6), order
+
+    @devices
+    def test_tilted_is_abtems_propagator_shifted(self, device):
         # For a tilt k on the grid, the envelope's component q propagates as
-        # the wave's component q + k does, relative to the carrier's phase.
-        plain, aperture = self.abtems()
+        # the wave's component q + k does, relative to the carrier's phase: at
+        # every order, as in a multislice whose waves hold their tilt
         shift = 3
-        kernel = self.kernel([[shift / (self.GPTS[0] * self.SAMPLING[0]), 0.0]])[0]
+        k = shift / (self.GPTS[0] * self.SAMPLING[0])
         rows = np.arange(-8, 9)  # small enough that q + k does not wrap around
-        expected = plain[(rows + shift) % self.GPTS[0]] / plain[shift, 0]
-        assert np.allclose(
-            kernel[rows % self.GPTS[0]],
-            expected * aperture[rows % self.GPTS[0]],
-            atol=1e-5,
+        for order in (1, 2, "exact"):
+            plain, aperture = self.abtems(order)
+            kernel = self.kernel([k * energy2wavelength(30e3), 0.0], order, device)[0]
+            expected = plain[(rows + shift) % self.GPTS[0]] / plain[shift, 0]
+            assert np.allclose(
+                kernel[rows % self.GPTS[0]],
+                expected * aperture[rows % self.GPTS[0]],
+                atol=1e-5,
+            ), order
+
+    @devices
+    def test_every_order_yields_one_for_a_featureless_specimen(
+        self, featureless, device
+    ):
+        directions = directions_of([[0.0, 0.0], [0.8, 0.3]])
+        detector = BackscatterDetector(directions=directions)
+        for order in (1, 2, "exact"):
+            patterns = make_ebsd(
+                silicon_slab(),
+                detector,
+                algorithm=FourierMultislice(order=order),
+                device=device,
+            ).build()
+            assert np.allclose(to_host_array(patterns), 1.0, atol=1e-5), order
+
+    @devices
+    def test_the_orders_differ_away_from_the_axis(self, device):
+        slab = silicon_slab()
+        near = BackscatterDetector(max_angle=50, gpts=4)
+        steep = BackscatterDetector(
+            directions=directions_of(np.sin(np.radians([[45.0, 0.0], [0.0, 60.0]])))
         )
+        assert make_ebsd(slab, near).algorithm == FourierMultislice()
+        for detector, close in [(near, True), (steep, False)]:
+            exact = to_host_array(make_ebsd(slab, detector, device=device).build())
+            for order in (1, 2):
+                for lazy in (False, True):
+                    paraxial = make_ebsd(
+                        slab,
+                        detector,
+                        algorithm=FourierMultislice(order=order),
+                        device=device,
+                    ).build(lazy=lazy)
+                    array = to_host_array(paraxial.compute())
+                    agree = np.allclose(array, exact, rtol=2e-3)
+                    assert agree == close, (order, lazy)
+
+    def test_the_incident_beam_is_expanded_as_the_waves_are(self, monkeypatch):
+        # at a paraxial order, a tilted source and the reciprocity waves follow
+        # the same convention: each is expanded as a whole
+        import abtem.ebsd.detector_pattern as detector_pattern
+        from abtem.multislice import FreeSpacePropagator
+
+        conventions = []
+
+        class Recorded(FreeSpacePropagator):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                conventions.append(self._paraxial_tilt)
+
+        monkeypatch.setattr(detector_pattern, "FreeSpacePropagator", Recorded)
+        monkeypatch.setattr(reciprocity, "FreeSpacePropagator", Recorded)
+        builder = detector_builder(
+            n_patches=None, algorithm=FourierMultislice(order=2)
+        )
+        builder.scan(abtem.PlaneWave(energy=30e3, tilt=(20.0, 10.0)))
+        assert len(conventions) > 1
+        assert set(conventions) == {"expansion"}
+
+    @pytest.mark.filterwarnings(PARTIAL)
+    def test_builders_pass_the_algorithm(self):
+        paraxial = FourierMultislice(order=1)
+        reference = tiny_reference(algorithm=paraxial)
+        assert reference._algorithm == paraxial
+        assert not np.allclose(
+            np.asarray(reference.build().array),
+            np.asarray(tiny_reference().build().array),
+            rtol=2e-4,
+            equal_nan=True,
+        )
+        assert detector_builder(algorithm=paraxial)._algorithm == paraxial
+
+    def test_rejects_other_algorithms(self):
+        from abtem.multislice import RealSpaceMultislice
+
+        detector = BackscatterDetector(max_angle=50, gpts=4)
+        with pytest.raises(NotImplementedError, match="Fourier space only"):
+            make_ebsd(silicon_slab(), detector, algorithm=RealSpaceMultislice())
+        for algorithm, match in [
+            (FourierMultislice(order=3), "order must be 1, 2 or 'exact'"),
+            (FourierMultislice(conjugate=True), "conjugated or transposed"),
+            (FourierMultislice(transpose=True), "conjugated or transposed"),
+        ]:
+            for make in (
+                lambda: make_ebsd(silicon_slab(), detector, algorithm=algorithm),
+                lambda: tiny_reference(algorithm=algorithm),
+                lambda: detector_builder(algorithm=algorithm),
+            ):
+                with pytest.raises(ValueError, match=match):
+                    make()
 
 
 class TestDepth:

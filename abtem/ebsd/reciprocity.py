@@ -18,12 +18,15 @@ of the atoms (see :mod:`abtem.ebsd.emission`), and :math:`w_z` the weight of
 depth :math:`z`. A specimen that does not scatter gives :math:`I = 1` in every
 direction, so the values are yields relative to a featureless specimen.
 
-The reciprocity waves are carried as periodic envelopes, in Bloch's form
+The reciprocity waves are tilted :class:`~abtem.Waves`, one tilt per
+direction, which abTEM carries as periodic envelopes in Bloch's form
 :math:`e^{2\\pi i \\mathbf{k} \\cdot \\mathbf{r}} u(\\mathbf{r})`, with
-:math:`u` periodic in the cell for any direction. The envelope is propagated
-with the exact propagator evaluated at :math:`\\mathbf{q} + \\mathbf{k}`. For a
-specimen periodic in the cell, every direction is then exact, and a wave's
-direction uses none of the antialias aperture.
+:math:`u` periodic in the cell for any direction. They are propagated by
+:class:`~abtem.multislice.FreeSpacePropagator` in the frame co-moving with each
+wave: exactly, or, at orders 1 and 2, with the paraxial expansion about the
+slab's axis applied to each wave as a whole. With the exact propagator, every
+direction is exact for a specimen periodic in the cell, and a wave's direction
+uses none of the antialias aperture.
 """
 
 from __future__ import annotations
@@ -36,13 +39,14 @@ import dask.array as da
 import numpy as np
 from ase import Atoms
 
-from abtem.antialias import AntialiasAperture, antialias_aperture
+from abtem.antialias import AntialiasAperture
 from abtem.array import _mark_device_work, validate_lazy
 from abtem.core.axes import (
     AxisMetadata,
     BackscatterEnergyAxis,
     NonLinearAxis,
     OrdinalAxis,
+    TiltAxis,
     _normalized_axis_weights,
 )
 from abtem.core.backend import (
@@ -52,10 +56,7 @@ from abtem.core.backend import (
     validate_device,
 )
 from abtem.core.chunks import chunk_ranges, validate_chunks
-from abtem.core.complex import complex_exponential
 from abtem.core.diagnostics import TqdmWrapper
-from abtem.core.energy import energy2wavelength
-from abtem.core.grid import spatial_frequencies
 from abtem.core.utils import CopyMixin, EqualityMixin, get_dtype
 from abtem.distributions import BaseDistribution
 from abtem.ebsd.detectors import BackscatterDetector
@@ -63,7 +64,11 @@ from abtem.ebsd.emission import EmissionSlices, configuration_atoms
 from abtem.ebsd.measurements import SphericalPattern
 from abtem.ebsd.sampling import AntialiasLossWarning, _warn_if_undersampled
 from abtem.measurements import DiffractionPatterns
-from abtem.multislice import FreeSpacePropagator, conventional_multislice_step
+from abtem.multislice import (
+    FourierMultislice,
+    FreeSpacePropagator,
+    conventional_multislice_step,
+)
 from abtem.potentials.iam import BasePotential, validate_potential
 from abtem.waves import Waves
 
@@ -373,66 +378,56 @@ def _propagate_block_intensities(
     return asnumpy(ebsd._propagate_block(prepared=prepared, **arguments))
 
 
-def _envelope_propagator_array(
-    wave_vectors, gpts: tuple[int, int], sampling, energy: float, thickness: float, xp
-):
-    """Exact free-space propagators for periodic envelopes, one per wave.
+def _validate_algorithm(algorithm: Optional[FourierMultislice]) -> FourierMultislice:
+    """A Fourier multislice of order 1, 2 or 'exact', applied as given."""
+    if algorithm is None:
+        return FourierMultislice()
 
-    The envelope ``u`` of ``exp(2 pi i k.r) u`` holds at frequency ``q`` what the
-    wave holds at ``q + k``. It is propagated with the exact propagator there,
-    relative to the carrier's phase, and band-limited by the antialias aperture.
+    if not isinstance(algorithm, FourierMultislice):
+        raise NotImplementedError(
+            f"the reciprocity waves are propagated in Fourier space only; give a "
+            f"FourierMultislice, not a {type(algorithm).__name__}"
+        )
+
+    if algorithm.order not in (1, 2, "exact"):
+        raise ValueError(
+            f"the propagator order must be 1, 2 or 'exact', got {algorithm.order!r}"
+        )
+
+    if algorithm.conjugate or algorithm.transpose:
+        raise ValueError(
+            "the emission is collected where each slice transmits the waves, so "
+            "a conjugated or transposed multislice step is not supported"
+        )
+
+    return algorithm
+
+
+def _direction_tilts(directions: np.ndarray) -> np.ndarray:
+    """The beam tilt [mrad] of each direction, as abTEM's tilted waves take it.
+
+    A tilt ``(theta_x, theta_y)`` travels along ``(tan theta_x, tan theta_y, 1)``.
     """
-    wavelength = energy2wavelength(energy)
-    qx, qy = spatial_frequencies(gpts, sampling, xp=xp)
-    aperture = antialias_aperture(gpts, sampling, xp)
-
-    kernel = xp.empty((len(wave_vectors),) + tuple(gpts), dtype=get_dtype(complex=True))
-    # a few waves at a time, to keep the temporaries small
-    for start in range(0, len(wave_vectors), 64):
-        k = wave_vectors[start : start + 64]
-        kx = k[:, 0, None, None] + qx[None, :, None]
-        ky = k[:, 1, None, None] + qy[None, None, :]
-        x = wavelength**2 * (kx**2 + ky**2)
-        x_carrier = wavelength**2 * (k[:, 0] ** 2 + k[:, 1] ** 2)[:, None, None]
-
-        # evanescent components are dropped; the aperture removes them anyway
-        propagating = x < 1.0
-        root = xp.sqrt(xp.where(propagating, 1.0 - x, 0.0))
-        # sqrt(1 - x) - sqrt(1 - x_carrier), without the cancellation between them
-        phase = (2.0 * np.pi * thickness / wavelength) * (
-            (x_carrier - x) / (root + xp.sqrt(1.0 - x_carrier))
-        )
-        kernel[start : start + 64] = complex_exponential(phase) * (
-            propagating * aperture[None]
-        )
-
-    return kernel
+    directions = np.asarray(directions, dtype=float)
+    return np.arctan(directions[:, :2] / directions[:, 2:]) * 1e3
 
 
-class _EnvelopePropagator(FreeSpacePropagator):
-    """abTEM's free-space propagator with the kernel for periodic envelopes."""
+def _reciprocity_waves(
+    tilts: np.ndarray, gpts, extent, energy: float, device: str
+) -> Waves:
+    """Plane waves at the given tilts [mrad], as periodic envelopes.
 
-    def __init__(self, wave_vectors):
-        super().__init__()
-        self._wave_vectors = wave_vectors
-        self._thickness: Optional[float] = None
-        self._kernel = None
-
-    def get_array(self, waves: Waves, thickness: float, order="exact"):
-        # One kernel at a time, as _direction_blocks budgets: a thinner last
-        # slice replaces it rather than adding a second.
-        if self._kernel is None or thickness != self._thickness:
-            self._kernel = None
-            self._kernel = _envelope_propagator_array(
-                self._wave_vectors,
-                waves._valid_gpts,
-                waves._valid_sampling,
-                waves._valid_energy,
-                thickness,
-                get_array_module(waves.device),
-            )
-            self._thickness = thickness
-        return self._kernel
+    The envelope of a plane wave is one (see the module docstring).
+    """
+    xp = get_array_module(device)
+    return Waves(
+        xp.ones((len(tilts),) + tuple(gpts), dtype=get_dtype(complex=True)),
+        energy=energy,
+        extent=extent,
+        ensemble_axes_metadata=[
+            TiltAxis(values=tuple(tuple(float(t) for t in tilt) for tilt in tilts))
+        ],
+    )
 
 
 class EBSD(CopyMixin, EqualityMixin):
@@ -505,6 +500,10 @@ class EBSD(CopyMixin, EqualityMixin):
         Slices outside the edges are left out.
     device : str, optional
         'cpu', 'gpu' or 'mps'. Defaults to the user configuration.
+    algorithm : FourierMultislice, optional
+        The propagator, of order 1, 2 or 'exact' (default). Orders 1 and 2 are
+        expansions about the slab's axis, which misplace the features of steep
+        directions, less so at order 2.
     """
 
     def __init__(
@@ -520,6 +519,7 @@ class EBSD(CopyMixin, EqualityMixin):
         depth_tolerance: float = 1e-4,
         depth_bins: Optional[int | Sequence[float] | np.ndarray] = None,
         device: Optional[str] = None,
+        algorithm: FourierMultislice = FourierMultislice(),
     ):
         potential = validate_potential(potential)
         frozen_phonons = getattr(potential, "frozen_phonons", None)
@@ -557,11 +557,17 @@ class EBSD(CopyMixin, EqualityMixin):
         self._depth_tolerance = float(depth_tolerance)
         self._depth_bins = depth_bins
         self._device = validate_device(device)
+        self._algorithm = _validate_algorithm(algorithm)
 
     @property
     def potential(self) -> BasePotential:
         """The specimen potential."""
         return self._potential
+
+    @property
+    def algorithm(self) -> FourierMultislice:
+        """The multislice algorithm, which sets the propagator."""
+        return self._algorithm
 
     @property
     def energy(self) -> float:
@@ -696,19 +702,12 @@ class EBSD(CopyMixin, EqualityMixin):
 
         blocks = self._direction_blocks(max_batch_directions, lazy=lazy)
 
-        # on the host, once per energy; each block moves its own slice to the
-        # device, so that a lazy graph holds only NumPy arrays
-        wave_vectors = [
-            np.asarray(
-                self._detector.transverse_wave_vectors(backscatter_energy),
-                dtype=get_dtype(complex=False),
-            )
-            for backscatter_energy in backscatter_energies
-        ]
+        # the same at every energy, since a tilt is a direction
+        tilts = _direction_tilts(self._detector.directions)
 
         def block_arguments(i, start, stop):
             return dict(
-                wave_vectors=wave_vectors[i][start:stop],
+                tilts=tilts[start:stop],
                 weights=weights[i],
                 slice_bins=slice_bins,
                 depth_shape=depth_shape,
@@ -882,7 +881,7 @@ class EBSD(CopyMixin, EqualityMixin):
     def _propagate_block(
         self,
         prepared: tuple,
-        wave_vectors,
+        tilts: np.ndarray,
         weights: np.ndarray,
         slice_bins: np.ndarray,
         depth_shape: tuple[int, ...],
@@ -899,16 +898,9 @@ class EBSD(CopyMixin, EqualityMixin):
         """
         potential, emission = prepared
         xp = get_array_module(self._device)
-        wave_vectors = xp.asarray(wave_vectors, dtype=get_dtype(complex=False))
 
-        # the periodic envelope of a plane wave is one (see the module docstring)
-        reciprocity = Waves(
-            xp.ones(
-                (n_directions,) + tuple(potential.gpts), dtype=get_dtype(complex=True)
-            ),
-            energy=backscatter_energy,
-            extent=potential.extent,
-            ensemble_axes_metadata=[OrdinalAxis(values=tuple(range(n_directions)))],
+        reciprocity = _reciprocity_waves(
+            tilts, potential.gpts, potential.extent, backscatter_energy, self._device
         )
 
         n_sources = int(np.prod(output_shape)) if output_shape else 1
@@ -922,7 +914,8 @@ class EBSD(CopyMixin, EqualityMixin):
         remaining = np.cumsum(collected[::-1])[::-1]
         tolerance = self._depth_tolerance * collected.sum()
 
-        propagator = _EnvelopePropagator(wave_vectors)
+        # paraxial orders expand each wave as a whole, whose error falls with order
+        propagator = FreeSpacePropagator(paraxial_tilt="expansion")
         antialias_aperture = AntialiasAperture()
 
         for index, potential_slice in enumerate(potential.generate_slices()):
@@ -952,6 +945,7 @@ class EBSD(CopyMixin, EqualityMixin):
                 transmission,
                 propagator=propagator,
                 antialias_aperture=antialias_aperture,
+                order=self._algorithm.order,
             )
 
             if progress is not None:

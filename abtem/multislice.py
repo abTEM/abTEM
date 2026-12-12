@@ -55,6 +55,26 @@ if TYPE_CHECKING:
     from abtem.waves import Waves
 
 
+def _paraxial_phase(dk2, k2_sum, thickness: float, wavelength: float, order: int):
+    """Phase of the paraxial propagator from transverse wave number k to p.
+
+    Order 1 expands sqrt(1 - x) as 1 - x / 2, order 2 as 1 - x / 2 - x^2 / 8, with
+    x = (wavelength * k)^2. The phase is given by dk2 = |p|^2 - |k|^2 and k2_sum =
+    |p|^2 + |k|^2, so that it has no cancellation; k = 0 gives the plain propagator.
+    """
+    if order not in (1, 2):
+        raise ValueError(
+            """
+            Only order 1, 2, and 'exact' are supported in Fourier space.
+            For higher orders, use the realspace multislice instead.
+            """
+        )
+    phase = -np.pi * thickness * wavelength * dk2
+    if order == 2:
+        phase = phase * (1.0 + wavelength**2 * k2_sum / 4.0)
+    return phase
+
+
 def _free_space_propagator_array(
     thickness: float,
     gpts: tuple[int, int],
@@ -96,22 +116,11 @@ def _free_space_propagator_array(
     else:
         exact = xp.sqrt(1.0 - x[propagating])
 
-        f = complex_exponential(-k2 * np.pi * thickness * wavelength)
+        f = complex_exponential(_paraxial_phase(k2, k2, thickness, wavelength, order))
 
-        if order == 1:
-            approx = 1.0 - x[propagating] / 2.0
-        elif order == 2:
-            f = f * complex_exponential(
-                (-np.pi * thickness * wavelength**3) / 4.0 * k2**2
-            )
-            approx = 1.0 - x[propagating] / 2.0 - x[propagating] ** 2 / 8.0
-        else:
-            raise ValueError(
-                """
-                Only order 1, 2, and 'exact' are supported in Fourier space.
-                For higher orders, use the realspace multislice instead.
-                """
-            )
+        approx = 1.0 - x[propagating] / 2.0
+        if order == 2:
+            approx = approx - x[propagating] ** 2 / 8.0
 
         phase_error = (2.0 * np.pi * thickness / wavelength) * xp.abs(exact - approx)
 
@@ -133,27 +142,34 @@ def _free_space_propagator_array(
     return f
 
 
-def _tilted_exact_free_space_propagator_array(
+def _tilted_free_space_propagator_array(
     thickness: float,
     gpts: tuple[int, int],
     sampling: tuple[float, float],
     energy: float,
     tilt: np.ndarray,
     device: str,
+    order: Literal[1, 2, "exact"] = "exact",
 ) -> np.ndarray:
-    """Exact (non-paraxial) propagator in the frame co-moving with tilted beams.
+    """Propagator in the frame co-moving with tilted beams.
 
     A beam tilted by (theta_x, theta_y) travels along (tan theta_x, tan theta_y, 1),
     so its transverse and longitudinal wave numbers are k_t = K (tan theta_x,
     tan theta_y) / N and k_zt = K / N, with N = sqrt(1 + tan^2 theta_x +
     tan^2 theta_y) and K = 1 / lambda. Its wave is stored without the carrier
     exp(2 pi i (k_t . r + k_zt z)), so the stored component k is the plane wave
-    k + k_t, which advances by
+    k + k_t, which advances exactly by
 
         exp(2 pi i dz [sqrt(K^2 - |k + k_t|^2) - k_zt])
 
     and is evanescent where |k + k_t| > K. To first order in k this is the
     translation exp(-2 pi i dz k . tan(theta)) of the paraxial tilt model.
+
+    Orders 1 and 2 instead take the paraxial propagator of the plane wave k + k_t,
+    relative to the carrier's: the expansion about the optical axis applied to the
+    beam as a whole, as to a beam whose tilt is in the wave function. Such a beam
+    moves by sin(theta), not tan(theta), per unit depth, and the error falls with
+    the order.
 
     Parameters
     ----------
@@ -169,15 +185,21 @@ def _tilted_exact_free_space_propagator_array(
         Tilts [mrad] of shape (n, 2).
     device : str
         Device of the returned array.
+    order : {1, 2, 'exact'}
+        Order of the propagator.
 
     Returns
     -------
     np.ndarray
         Propagators of shape (n, *gpts).
     """
+    if order not in (1, 2, "exact"):
+        raise ValueError(f"order must be 1, 2 or 'exact', got {order!r}")
+
     xp = get_array_module(device)
     complex_dtype = get_dtype(complex=True)
-    K = 1 / energy2wavelength(energy)
+    wavelength = energy2wavelength(energy)
+    K = 1 / wavelength
 
     real_dtype = get_dtype(complex=False)
     tan = np.tan(np.asarray(tilt).reshape(-1, 2) / 1e3)
@@ -189,14 +211,28 @@ def _tilted_exact_free_space_propagator_array(
     kx, ky = spatial_frequencies(gpts, sampling, xp=xp)
     kx, ky = kx[None, :, None], ky[None, None]
 
-    # sqrt(a) - sqrt(b) = (a - b) / (sqrt(a) + sqrt(b)), with a - b = -(|k + k_t|^2
-    # - |k_t|^2), is stable for small k; the principal branch of the complex root
-    # makes the evanescent components decay
-    dk2 = kx * (kx + 2 * ktx) + ky * (ky + 2 * kty)
-    kz = xp.sqrt((K**2 - (kx + ktx) ** 2 - (ky + kty) ** 2).astype(complex_dtype))
-    phase = -(2.0 * np.pi * thickness) * dk2 / (kz + kzt)
+    array = xp.empty((len(tan),) + tuple(gpts), dtype=complex_dtype)
+    # a few tilts at a time, so that the temporaries stay small for many tilts
+    for start in range(0, len(tan), 64):
+        tx, ty, tz = (k[start : start + 64] for k in (ktx, kty, kzt))
+        # |k + k_t|^2 - |k_t|^2, without the cancellation between them
+        dk2 = kx * (kx + 2 * tx) + ky * (ky + 2 * ty)
+        if order == "exact":
+            # sqrt(a) - sqrt(b) = (a - b) / (sqrt(a) + sqrt(b)) is stable for small
+            # k; the principal branch of the complex root makes the evanescent
+            # components decay
+            kz = xp.sqrt(
+                (K**2 - (kx + tx) ** 2 - (ky + ty) ** 2).astype(complex_dtype)
+            )
+            phase = (-(2.0 * np.pi * thickness) * dk2 / (kz + tz)).astype(
+                complex_dtype
+            )
+        else:
+            k2_sum = (kx + tx) ** 2 + (ky + ty) ** 2 + tx**2 + ty**2
+            phase = _paraxial_phase(dk2, k2_sum, thickness, wavelength, order)
+        array[start : start + 64] = complex_exponential(phase)
 
-    return complex_exponential(phase.astype(complex_dtype))
+    return array
 
 
 def _apply_tilt_to_free_space_propagator_array(
@@ -287,13 +323,29 @@ class FreeSpacePropagator:
     With ``order="exact"`` (the angular spectrum method) every plane-wave component
     advances with its exact longitudinal wave number, also for tilted beams, whose
     components are the plane waves k + k_t. ``order=1`` is the Fresnel (paraxial)
-    approximation and ``order=2`` adds the next term of its expansion; both apply
-    tilt as a translation.
+    approximation and ``order=2`` adds the next term of its expansion.
 
     Formerly ``FresnelPropagator``, a name that is deprecated.
+
+    Parameters
+    ----------
+    paraxial_tilt : {'translation', 'expansion'}
+        How orders 1 and 2 propagate tilted beams. 'translation' (default) applies
+        the tilt as a translation by tan(theta) per unit depth, which places the
+        beam exactly. 'expansion' applies the paraxial expansion to each tilted
+        beam as a whole, as to a beam whose tilt is in the wave function; the beam
+        then moves by sin(theta), and the error falls with the order.
     """
 
-    def __init__(self):
+    def __init__(
+        self, paraxial_tilt: Literal["translation", "expansion"] = "translation"
+    ):
+        if paraxial_tilt not in ("translation", "expansion"):
+            raise ValueError(
+                f"paraxial_tilt must be 'translation' or 'expansion', got "
+                f"{paraxial_tilt!r}"
+            )
+        self._paraxial_tilt = paraxial_tilt
         self._array = None
         self._key = None
         self._cached_fftw_convolution = CachedFFTWConvolution()
@@ -324,6 +376,7 @@ class FreeSpacePropagator:
             waves._valid_gpts,
             waves._valid_sampling,
             thickness,
+            order,
             waves.base_tilt,
             waves._valid_energy,
             waves.device,
@@ -336,7 +389,11 @@ class FreeSpacePropagator:
         if key == self._key:
             return self._array
 
-        self._array = self._calculate_array(waves, thickness, order=order)
+        # free the stale kernel first, so that two are never held at once
+        self._array, self._key = None, None
+        self._array = self._calculate_array(
+            waves, thickness, order=order, paraxial_tilt=self._paraxial_tilt
+        )
         self._key = key
 
         return self._array
@@ -346,10 +403,11 @@ class FreeSpacePropagator:
         waves: Waves,
         thickness: float,
         order: Literal[1, 2, "exact"] = "exact",
+        paraxial_tilt: Literal["translation", "expansion"] = "translation",
     ) -> np.ndarray:
         tilted = waves.base_tilt != (0.0, 0.0) or bool(_get_tilt_axes(waves))
-        if order == "exact" and tilted:
-            return FreeSpacePropagator._calculate_tilted_exact_array(waves, thickness)
+        if tilted and (order == "exact" or paraxial_tilt == "expansion"):
+            return FreeSpacePropagator._calculate_tilted_array(waves, thickness, order)
 
         array = _free_space_propagator_array(
             thickness=thickness,
@@ -369,8 +427,10 @@ class FreeSpacePropagator:
         return _apply_tilt_of_waves(array, waves, thickness)
 
     @staticmethod
-    def _calculate_tilted_exact_array(waves: Waves, thickness: float) -> np.ndarray:
-        # The exact kernel is not a product of per-axis factors, so it is built from
+    def _calculate_tilted_array(
+        waves: Waves, thickness: float, order: Literal[1, 2, "exact"] = "exact"
+    ) -> np.ndarray:
+        # The co-moving kernel is not a product of per-axis factors, so it is built from
         # the total tilt of every ensemble member: the base tilt plus the values of
         # each tilt axis [mrad], broadcast over the ensemble axes in their order
         # (other ensemble axes get length 1, as in the paraxial branch).
@@ -387,13 +447,14 @@ class FreeSpacePropagator:
                     shape[i] = len(values)
                     tilt = tilt + values.reshape(shape)
 
-        array = _tilted_exact_free_space_propagator_array(
+        array = _tilted_free_space_propagator_array(
             thickness=thickness,
             gpts=waves._valid_gpts,
             sampling=waves._valid_sampling,
             energy=waves._valid_energy,
             tilt=tilt.reshape(-1, 2),
             device=waves.device,
+            order=order,
         )
         array *= antialias_aperture(
             waves._valid_gpts,
@@ -443,15 +504,16 @@ class FreeSpacePropagator:
         return waves
 
 
-#: Names renamed since the exact order is not a Fresnel propagator, and their new
-#: names; the old ones resolve, with a warning, for one release. They are left
-#: out of dir(), so that introspecting the module does not warn.
+#: Old names of the propagator and its kernels, and their new names: the exact order
+#: is not a Fresnel propagator, and the tilted kernel takes every order. The old
+#: names resolve, with a warning, for one release. They are left out of dir(), so
+#: that introspecting the module does not warn.
 _RENAMED = {
     "FresnelPropagator": "FreeSpacePropagator",
     "_fresnel_propagator_array": "_free_space_propagator_array",
-    "_tilted_exact_fresnel_propagator_array": (
-        "_tilted_exact_free_space_propagator_array"
-    ),
+    "_tilted_exact_fresnel_propagator_array": "_tilted_free_space_propagator_array",
+    # the name in 1.1, before the tilted kernel took the paraxial orders
+    "_tilted_exact_free_space_propagator_array": "_tilted_free_space_propagator_array",
     "_apply_tilt_to_fresnel_propagator_array": (
         "_apply_tilt_to_free_space_propagator_array"
     ),

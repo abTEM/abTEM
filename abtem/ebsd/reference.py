@@ -37,6 +37,7 @@ from abtem.ebsd.reciprocity import (
     DepthWeight,
     _averaged,
     _energy_metadata,
+    _validate_algorithm,
     _validate_backscatter_energy,
 )
 from abtem.ebsd.sampling import (
@@ -45,6 +46,7 @@ from abtem.ebsd.sampling import (
     potential_sampling,
 )
 from abtem.inelastic.phonons import FrozenPhonons
+from abtem.multislice import FourierMultislice
 from abtem.potentials.iam import Potential
 
 __all__ = [
@@ -145,6 +147,7 @@ def _patch_intensities(
             depth_weight=builder._depth_weight,
             backscatter_energy=builder._backscatter_energy,
             device=builder._device,
+            algorithm=builder._algorithm,
         ).build(max_batch_directions=max_batch_directions, lazy=False)
 
     return np.asarray(result.array)
@@ -220,7 +223,7 @@ class EBSDReferencePattern(CopyMixin, EqualityMixin):
         :class:`~abtem.core.axes.BackscatterEnergyAxis`, or are averaged over
         when a distribution asks for it. See
         :class:`~abtem.ebsd.reciprocity.EBSD`.
-    depth_weight, device :
+    depth_weight, device, algorithm :
         Passed to :class:`~abtem.ebsd.reciprocity.EBSD`.
 
     Notes
@@ -258,6 +261,7 @@ class EBSDReferencePattern(CopyMixin, EqualityMixin):
         backscatter_energy=None,
         depth_weight: Optional[DepthWeight] = None,
         device: Optional[str] = None,
+        algorithm: FourierMultislice = FourierMultislice(),
     ):
         if hemisphere not in ("north", "south", "both"):
             raise ValueError(
@@ -292,6 +296,7 @@ class EBSDReferencePattern(CopyMixin, EqualityMixin):
         )
         self._depth_weight = depth_weight
         self._device = device
+        self._algorithm = _validate_algorithm(algorithm)
 
         self._max_angle = (
             patch_half_angle(self._n_patches) if max_angle is None else float(max_angle)
