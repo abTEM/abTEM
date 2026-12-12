@@ -1232,7 +1232,7 @@ Bugfixes:
   packed blocks against a bound of 6 on a macOS CI runner). With the extract priority, the peak grows with the load;
   without it, it grows with the number of blocks. The test now scans 64 blocks instead of 32, and the bound is 6 blocks
   per worker instead of 3. With 3 times as many test processes as cores, the peak was 4-8 with the priority and 16-60
-  without it.
+  without it ([PR #730](https://github.com/abTEM/abTEM/pull/730))
 
 Documentation:
 
