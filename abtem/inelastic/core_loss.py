@@ -2710,6 +2710,44 @@ def _check_beam_basis_options(
         )
 
 
+def _check_single_channel_detectors(detectors, double_channel):
+    """Refuse detectors that read the phase or the real-space frame of the field of a
+    single-channel beam-basis reduction.
+
+    That reduction Fourier-transforms the field of each site in the window around the
+    site, without moving it back to the cell frame the real-space driver detects in.
+    Intensities in reciprocal space do not depend on the frame; a `WavesDetector`
+    would sum fields shifted by the offsets of the sites, a real-space
+    `PixelatedDetector` would place the intensities wrongly, and the `margin` and
+    `window_func` of a `PixelatedDetector` would crop or taper the wrong pixels.
+    """
+    if double_channel:
+        return
+
+    from abtem.detectors import PixelatedDetector, WavesDetector
+
+    for detector in detectors:
+        if isinstance(detector, WavesDetector) or (
+            isinstance(detector, PixelatedDetector) and not detector.reciprocal_space
+        ):
+            reason = "reads the phase or the real-space frame of the scattered field"
+        elif isinstance(detector, PixelatedDetector) and (
+            detector.window_func is not None or np.any(np.asarray(detector.margin))
+        ):
+            reason = (
+                "crops (`margin`) or tapers (`window_func`) the real-space scattered "
+                "field before detecting"
+            )
+        else:
+            continue
+        raise NotImplementedError(
+            f"{type(detector).__name__} {reason}, which the single-channel "
+            "beam-basis reduction does not return to the cell frame. Use "
+            "`double_channel=True` or `reduction='real_space'`, or a detector of "
+            "reciprocal-space intensities without `margin` or `window_func`."
+        )
+
+
 def _check_collection_angle(s_matrix, detectors, collection_angle):
     """Refuse a ``collection_angle`` that drops beams a detector collects.
 
@@ -2897,7 +2935,11 @@ def prism_transition_potential_scan_beam_basis(
         a reverse-multislice ``S2`` before reducing. If ``False``, detect
         immediately at the scatter slice (single-channel): ``S2`` is then
         trivial — the contraction reduces to an FFT of the windowed
-        scattered field directly, no reverse multislice needed.
+        scattered field directly, no reverse multislice needed. That field stays
+        in the window around each site, not in the cell frame, so ``False``
+        raises a ``NotImplementedError`` for a ``WavesDetector``, a real-space
+        ``PixelatedDetector`` and a ``PixelatedDetector`` with ``margin`` or
+        ``window_func``.
     inelastic_crop : float or tuple of float, optional
         Real-space side length [Å] of the window on which ``H_n0`` and the
         scattered wave are evaluated. Clamped to the PRISM cell
@@ -2991,6 +3033,7 @@ def prism_transition_potential_scan_beam_basis(
         s_matrix, transition_potentials, scan, detectors, sites,
         s1_wave_vectors=k_par1,
     )
+    _check_single_channel_detectors(ctx.detectors, double_channel)
     _check_collection_angle(s_matrix, ctx.detectors, collection_angle)
     transition_potential = ctx.transition_potential
     Z = ctx.Z

@@ -421,6 +421,9 @@ class Grid(CopyMixin, EqualityMixin):
         explicit = (
             self.gpts is not None or self.sampling is not None
         ) and not self._gpts_adopted
+        # A sampling without gpts: the gpts derived from it below are not
+        # something this grid asked for, so a grid that yields may round them.
+        sampling_only = explicit and self.gpts is None
 
         if check_match or self._lock_gpts:
             # the gpts of a locked grid are those of its data: a grid that differs
@@ -447,7 +450,16 @@ class Grid(CopyMixin, EqualityMixin):
             other.gpts = self.gpts
         elif self._yields_gpts_to(other, explicit=explicit):
             if np.any(self.gpts != other.gpts):
-                other.gpts = self.gpts
+                # An object whose gpts are constrained (`CrystalPotential` takes
+                # whole units) adopts the grid itself; this grid then follows the
+                # gpts it settled on, which differ only for a sampling.
+                adopt = getattr(other, "_adopt_explicit_grid", None)
+                if adopt is None:
+                    other.gpts = self.gpts
+                else:
+                    adopt(self.gpts, self.sampling if sampling_only else None)
+                    if np.any(self.gpts != other.gpts):
+                        self.gpts = other.gpts
         elif np.any(self.gpts != other.gpts):
             self.gpts = other.gpts
 

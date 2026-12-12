@@ -4188,6 +4188,26 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
         Interpolation factor in the `x` and `y` directions (default is 1, ie. no
         interpolation). If a single value is provided, assumed to be the same for both
         directions.
+    downsample : {'cutoff', 'valid'} or float or bool
+        Controls whether to downsample the scattering matrix after running the
+        multislice algorithm.
+
+            ``cutoff`` :
+                Downsample to the antialias cutoff scattering angle (default).
+
+            ``valid`` :
+                Downsample to the largest rectangle that fits inside the circle with a
+                radius defined by the antialias cutoff scattering angle.
+
+            float :
+                Downsample to a specified maximum scattering angle [mrad].
+    device : str, optional
+        The calculations will be carried out on this device ('cpu' or 'gpu').
+        Default is 'cpu'. The default is determined by the user configuration.
+    store_on_host : bool, optional
+        If True, store the scattering matrix in host (cpu) memory so that the necessary
+        memory is transferred as chunks to the device to run calculations
+        (default is False).
     upsample : bool, optional
         If True, interpolate the plane-wave expansion built at the given
         interpolation factor back to the full plane-wave expansion of the aperture
@@ -4210,21 +4230,6 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
         branch of the reduction the PRISM algorithm exactly, so the rank is at
         least the number of built beams however large the tolerance. Use
         ``max_rank`` to go below that.
-    max_rank : int, optional
-        Maximum number of modes retained by the compression when
-        ``upsample=True``, keeping those carrying the largest amplitude. If
-        None (default) every mode described above is retained.
-
-        This is the parameter that trades accuracy for the memory and the
-        reduction time, both of which are proportional to the rank: the modes
-        are the bulk of the stored scattering matrix, and the reduction
-        contracts them. It is worth setting when the beams outnumber the
-        intrinsic dimensionality of the specimen, which is the case at small
-        interpolation factors — halving the rank of a factor-2 expansion costs
-        a few percent of the error on the cells measured, while at factor 4
-        there is little to no slack and truncating is expensive. Inspect
-        :attr:`CompressedSMatrixArray.singular_values` to see where the
-        spectrum of a given specimen falls off.
     blend_angle : float or str, optional
         Scattering angle [mrad] above which the reduction of the compressed
         scattering matrix follows the plane-wave (PRISM) reduction of the built
@@ -4240,6 +4245,21 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
         from the aliasing limit of the interpolation,
         ``extent / (2 * interpolation * thickness)``; a number fixes it;
         0 disables blending. Only used when ``upsample=True``.
+    max_rank : int, optional
+        Maximum number of modes retained by the compression when
+        ``upsample=True``, keeping those carrying the largest amplitude. If
+        None (default) every mode described above is retained.
+
+        This is the parameter that trades accuracy for the memory and the
+        reduction time, both of which are proportional to the rank: the modes
+        are the bulk of the stored scattering matrix, and the reduction
+        contracts them. It is worth setting when the beams outnumber the
+        intrinsic dimensionality of the specimen, which is the case at small
+        interpolation factors — halving the rank of a factor-2 expansion costs
+        a few percent of the error on the cells measured, while at factor 4
+        there is little to no slack and truncating is expensive. Inspect
+        :attr:`CompressedSMatrixArray.singular_values` to see where the
+        spectrum of a given specimen falls off.
     window_gpts : one or two int or 'full', optional
         The number of grid points describing the cropping window of the wave
         functions reduced from the compressed scattering matrix. Only used when
@@ -4268,26 +4288,6 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
         ``upsample=True``. It is ignored when the reduced wave functions are
         cropped by the automatic window, and cannot be combined with a cropping
         `window_gpts`.
-    downsample : {'cutoff', 'valid'} or float or bool
-        Controls whether to downsample the scattering matrix after running the
-        multislice algorithm.
-
-            ``cutoff`` :
-                Downsample to the antialias cutoff scattering angle (default).
-
-            ``valid`` :
-                Downsample to the largest rectangle that fits inside the circle with a
-                radius defined by the antialias cutoff scattering angle.
-
-            float :
-                Downsample to a specified maximum scattering angle [mrad].
-    device : str, optional
-        The calculations will be carried out on this device ('cpu' or 'gpu').
-        Default is 'cpu'. The default is determined by the user configuration.
-    store_on_host : bool, optional
-        If True, store the scattering matrix in host (cpu) memory so that the necessary
-        memory is transferred as chunks to the device to run calculations
-        (default is False).
     """
 
     def __init__(
@@ -4299,6 +4299,10 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
         sampling: float | tuple[float, float] = None,
         extent: float | tuple[float, float] = None,
         interpolation: int | tuple[int, int] = 1,
+        downsample: bool | str = "cutoff",
+        # tilt: Tuple[float, float] = (0.0, 0.0),
+        device: str = None,
+        store_on_host: bool = False,
         upsample: bool = False,
         tolerance: float = 1e-3,
         blend_angle: float | str = None,
@@ -4306,10 +4310,6 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
         window_gpts: int | tuple[int, int] = None,
         position_quantization: int = None,
         max_batch_expansion: int | str = "auto",
-        downsample: bool | str = "cutoff",
-        # tilt: Tuple[float, float] = (0.0, 0.0),
-        device: str = None,
-        store_on_host: bool = False,
     ):
         _validate_prism_semiangle_cutoff(semiangle_cutoff)
 
@@ -6081,6 +6081,12 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
             detect on the coarser PRISM-cell grid. At ``interpolation > 1`` the
             two grids quantize detector edges differently. Results can then
             differ by a few percent when an edge lies on the bright-field disk edge.
+            The single-channel beam-basis reduction (``double_channel=False``) raises
+            a ``NotImplementedError`` for a ``WavesDetector``, a ``PixelatedDetector``
+            in real space and a ``PixelatedDetector`` with ``margin`` or
+            ``window_func``, which read or crop the field in a frame it does not
+            return to the cell; use ``double_channel=True`` or ``"real_space"`` for
+            them.
         partitions_s1, partitions_s2 : int or None, optional
             BiP-PRISM (paper Alg. 5) beam partitioning: build ``S1`` (aperture) and
             ``S2`` (detector) on sparse hex-ring parent beams with this many radial
@@ -6202,8 +6208,12 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
         lazy = validate_lazy(lazy)
 
         if reduction != "real_space":
-            from abtem.inelastic.core_loss import _check_collection_angle
+            from abtem.inelastic.core_loss import (
+                _check_collection_angle,
+                _check_single_channel_detectors,
+            )
 
+            _check_single_channel_detectors(detectors, double_channel)
             _check_collection_angle(self, detectors, collection_angle)
 
         if not lazy:

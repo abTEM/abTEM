@@ -49,6 +49,7 @@ from abtem.core.axes import (
 )
 from abtem.core.backend import (
     asnumpy,
+    canonical_device_name,
     check_cupy_is_installed,
     copy_to_device,
     cp,
@@ -729,7 +730,7 @@ class ComputableList(list):
         is_gpu = config.get("device") == "gpu" or any(
             _is_gpu_array_object(obj) for obj in self
         )
-        is_mps = config.get("device") == "mps" or any(
+        is_mps = canonical_device_name(config.get("device")) == "mps" or any(
             _is_mps_array_object(obj) for obj in self
         )
         _push_config_to_active_client()
@@ -1111,7 +1112,7 @@ def _compute(
     is_gpu = config.get("device") == "gpu" or any(
         _is_gpu_array_object(obj) for obj in array_objects
     )
-    is_mps = config.get("device") == "mps" or any(
+    is_mps = canonical_device_name(config.get("device")) == "mps" or any(
         _is_mps_array_object(obj) for obj in array_objects
     )
 

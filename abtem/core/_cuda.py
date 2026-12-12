@@ -270,6 +270,10 @@ def _init_interpolate_radial_kernels():
         _interpolate_radial_f64 = mod.get_function("interpolate_radial_f64")
 
 
+#: CUDA limits gridDim.y to 65535 blocks, and the atoms are on that axis.
+_MAX_ATOMS_PER_LAUNCH = 65535
+
+
 def interpolate_radial_functions(
     array,
     positions,
@@ -293,6 +297,27 @@ def interpolate_radial_functions(
     if len(positions) == 0:
         return array
 
+    if len(positions) > _MAX_ATOMS_PER_LAUNCH:
+        # The atoms are on the y axis of the grid, whose size CUDA limits to 65535
+        # blocks. The kernel adds into the array atomically, so the chunks of atoms
+        # of successive launches add up to the result of one. The kernel indexes the
+        # radial functions and their derivatives by the atom's place in the launch,
+        # so these are sliced with the atoms.
+        for start in range(0, len(positions), _MAX_ATOMS_PER_LAUNCH):
+            stop = start + _MAX_ATOMS_PER_LAUNCH
+            interpolate_radial_functions(
+                array,
+                positions[start:stop],
+                disk_indices,
+                disk_counts[start:stop],
+                sampling,
+                radial_gpts,
+                radial_functions[start:stop],
+                radial_derivative[start:stop],
+                chunk_offset=chunk_offset,
+            )
+        return array
+
     _init_interpolate_radial_kernels()
 
     n_disk = disk_indices.shape[0]
@@ -314,8 +339,9 @@ def interpolate_radial_functions(
         kernel = _interpolate_radial_f32
 
     # x-axis carries disk_indices (can be hundreds of millions → needs
-    # gridDim.x limit of 2^31-1); y-axis carries positions (atoms per slice,
-    # typically O(100) → well within gridDim.y limit of 65535).
+    # gridDim.x limit of 2^31-1); y-axis carries positions (atoms of a slab within
+    # the cutoff of a slice: more than the gridDim.y limit of 65535 for a large
+    # slab, which the caller above splits into launches).
     block = (256, 1, 1)
     grid = (math.ceil(n_disk / 256), n_atoms, 1)
 

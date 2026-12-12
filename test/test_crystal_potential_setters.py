@@ -350,3 +350,89 @@ def test_waves_on_another_grid_leave_the_crystal_of_a_built_unit_working():
     after = probe.multislice(crystal, scan=(1.0, 1.0)).compute()
     reference = probe.multislice(fresh, scan=(1.0, 1.0)).compute()
     np.testing.assert_array_equal(after.array, reference.array)
+
+
+def _default_grid_crystal():
+    from ase.build import bulk
+
+    unit = abtem.Potential(bulk("Si", cubic=True), slice_thickness=1.0)
+    return abtem.CrystalPotential(unit, (2, 2, 2))
+
+
+def test_the_grid_of_a_crystal_of_a_default_grid_yields_to_the_waves_gpts():
+    # `Potential` documents that waves with a `gpts` or `sampling` of their own take
+    # precedence over the default grid; the crystal of such a unit overrode them.
+    assert _default_grid_crystal().grid.gpts_is_default
+
+    waves = abtem.PlaneWave(energy=100e3, gpts=(100, 100)).multislice(
+        _default_grid_crystal(), lazy=False
+    )
+
+    assert waves.gpts == (100, 100)
+
+
+def test_the_grid_of_a_crystal_of_a_unit_with_a_grid_of_its_own_is_not_a_default():
+    from ase.build import bulk
+
+    unit = abtem.Potential(bulk("Si", cubic=True), gpts=(48, 48), slice_thickness=1.0)
+
+    assert not abtem.CrystalPotential(unit, (2, 2, 2)).grid.gpts_is_default
+
+
+def _default_grid_crystal_of(repetitions):
+    from ase.build import bulk
+
+    unit = abtem.Potential(bulk("Si", cubic=True), slice_thickness=1.0)
+    return abtem.CrystalPotential(unit, repetitions)
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_a_crystal_of_a_default_grid_takes_the_waves_sampling_in_whole_units(lazy):
+    # The waves' sampling gives 326 points over the 3 x 3 crystal, which three
+    # units cannot share: the unit rounds up to 109, as the `sampling` setter does,
+    # and the waves follow the crystal.
+    crystal = _default_grid_crystal_of((3, 3, 1))
+
+    waves = abtem.PlaneWave(energy=100e3, sampling=0.05).multislice(crystal, lazy=lazy)
+
+    assert crystal.gpts == (327, 327)
+    assert crystal.potential_unit.gpts == (109, 109)
+    assert waves.gpts == (327, 327)
+    np.testing.assert_allclose(waves.sampling, crystal.sampling)
+
+
+def test_a_probe_scan_over_a_crystal_of_a_default_grid_takes_the_probe_sampling():
+    crystal = _default_grid_crystal_of((3, 3, 1))
+    probe = abtem.Probe(energy=100e3, semiangle_cutoff=20, sampling=0.05)
+
+    probe.scan(
+        crystal,
+        scan=abtem.GridScan((0, 0), (1, 1), gpts=(2, 2)),
+        detectors=abtem.AnnularDetector(50, 150),
+        lazy=False,
+    )
+
+    assert crystal.gpts == (327, 327)
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_waves_gpts_the_repetitions_do_not_divide_raise_on_a_default_grid(lazy):
+    crystal = _default_grid_crystal_of((3, 3, 1))
+    gpts = crystal.gpts
+
+    with pytest.raises(ValueError, match=r"\(100, 100\).*\(3, 3\).*do not divide"):
+        abtem.PlaneWave(energy=100e3, gpts=(100, 100)).multislice(crystal, lazy=lazy)
+
+    assert crystal.gpts == gpts
+    assert crystal.grid.gpts_is_default
+
+
+def test_built_waves_and_match_grid_name_the_gpts_the_repetitions_do_not_divide():
+    crystal = _default_grid_crystal_of((3, 3, 1))
+    waves = abtem.PlaneWave(energy=100e3, extent=crystal.extent, gpts=(100, 100))
+
+    with pytest.raises(ValueError, match=r"\(100, 100\).*\(3, 3\)"):
+        waves.build(lazy=False).multislice(crystal)
+
+    with pytest.raises(ValueError, match=r"\(100, 100\).*\(3, 3\)"):
+        crystal.match_grid(waves)
