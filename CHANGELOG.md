@@ -1228,6 +1228,11 @@ Bugfixes:
   list, tuple or dict of Metal arrays compares them item by item instead of raising
 - Real-space multislice on the CPU aborted the whole process on macOS (`Numba workqueue threading layer is terminating: Concurrent access has been detected`) as soon as dask ran its Laplacian stencil from several threads, with every numba installation that has neither TBB nor OpenMP; the launches of the stencil now take turns under that layer and stay concurrent under the others ([#713](https://github.com/abTEM/abTEM/pull/713)).
 - The GPU Laplacian stencil of `RealSpaceMultislice` returns an empty result for a batch of 0 instead of launching a kernel with a grid of depth 0, which CUDA rejects: lazy waves sliced to no positions with `expansion_scope="full"` and `return_backscattered=True` ([#713](https://github.com/abTEM/abTEM/pull/713)).
+- `test_packed_blocks_are_released_as_they_are_extracted` failed now and then on slow or loaded machines (a peak of 7
+  packed blocks against a bound of 6 on a macOS CI runner). With the extract priority, the peak grows with the load;
+  without it, it grows with the number of blocks. The test now scans 64 blocks instead of 32, and the bound is 6 blocks
+  per worker instead of 3. With 3 times as many test processes as cores, the peak was 4-8 with the priority and 16-60
+  without it ([PR #730](https://github.com/abTEM/abTEM/pull/730))
 
 Documentation:
 
