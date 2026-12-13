@@ -10,8 +10,10 @@ from abtem.noise import (
     NoiseTransform,
     ScanNoiseTransform,
     _apply_displacement_field,
+    _chunked_sinusoid_sum,
     _make_displacement_field,
     _pixel_times,
+    _separable_sinusoid_sum,
     _single_axis_distortion,
 )
 from abtem.potentials.iam import Potential
@@ -70,6 +72,90 @@ def test_single_axis_distortion_shape_and_seed():
 def test_single_axis_distortion_zero_components():
     time = _pixel_times(1e-6, 1e-4, (8, 8))
     assert np.allclose(_single_axis_distortion(time, 500, 0, seed=0), 0.0)
+
+
+def _direct_single_axis_distortion(time, max_frequency, num_components, seed):
+    """Reference direct evaluation of the sinusoidal sum."""
+    rng = np.random.RandomState(seed=seed)
+    shape_prefix = (num_components,) + (1,) * time.ndim
+    frequencies = rng.rand(*shape_prefix) * max_frequency
+    amplitudes = rng.rand(*shape_prefix) / np.sqrt(frequencies)
+    displacements = rng.rand(*shape_prefix) / frequencies
+    return (amplitudes * np.sin(2 * np.pi * (time + displacements) * frequencies)).sum(
+        axis=0
+    )
+
+
+@pytest.mark.parametrize("shape", [(1, 1), (4, 32), (32, 4), (24, 24)])
+@pytest.mark.parametrize("num_components", [1, 200, 1000])
+def test_single_axis_distortion_matches_direct_sum(shape, num_components):
+    # The separable angle-addition GEMM must agree with the direct sinusoidal
+    # sum to machine precision for the same seed and component count.
+    time = _pixel_times(1e-6, 5e-4, shape)
+    actual = _single_axis_distortion(time, 500.0, num_components, seed=42)
+    expected = _direct_single_axis_distortion(time, 500.0, num_components, seed=42)
+    np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
+
+
+def test_single_axis_distortion_non_separable_time_matches_direct_sum():
+    # Non-separable timestamps (e.g. non-raster scans) fall back to the
+    # chunked evaluator and still match the direct sum exactly.
+    rng = np.random.default_rng(7)
+    time = rng.uniform(0.0, 0.5, size=(16, 20))
+    actual = _single_axis_distortion(time, 500.0, 150, seed=11)
+    expected = _direct_single_axis_distortion(time, 500.0, 150, seed=11)
+    np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
+
+    # Exercise multi-chunk accumulation explicitly with a tiny buffer cap.
+    rs = np.random.RandomState(seed=11)
+    f = rs.rand(150) * 500.0
+    a = rs.rand(150) / np.sqrt(f)
+    d = rs.rand(150) / f
+    chunked = _chunked_sinusoid_sum(time, f, a, d, max_work_elements=2000)
+    np.testing.assert_allclose(chunked, expected, rtol=1e-12, atol=1e-12)
+
+
+def test_single_axis_distortion_blocked_gemm_matches_single_block():
+    time = _pixel_times(1e-6, 5e-4, (24, 32))
+    rs = np.random.RandomState(seed=5)
+    f = rs.rand(250) * 500.0
+    a = rs.rand(250) / np.sqrt(f)
+    d = rs.rand(250) / f
+    t_x = time[:, 0] - time[0, 0]
+    t_y = time[0, :]
+    single = _separable_sinusoid_sum(t_x, t_y, f, a, d, max_work_elements=8_000_000)
+    blocked = _separable_sinusoid_sum(t_x, t_y, f, a, d, max_work_elements=4_000)
+    np.testing.assert_allclose(blocked, single, rtol=1e-12, atol=1e-12)
+
+
+def test_single_axis_distortion_empty_and_1d_time():
+    empty = np.empty((0, 8), dtype=np.float64)
+    out_empty = _single_axis_distortion(empty, 500.0, 50, seed=0)
+    assert out_empty.shape == (0, 8) and out_empty.dtype == np.float64
+
+    time_1d = np.linspace(0.0, 0.1, 64)
+    actual = _single_axis_distortion(time_1d, 500.0, 50, seed=3)
+    expected = _direct_single_axis_distortion(time_1d, 500.0, 50, seed=3)
+    np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
+
+
+def test_single_axis_distortion_large_frame_bounded_memory():
+    # A 512x512 frame with 1000 components previously allocated a (1000, 512, 512)
+    # float64 array (~2.1 GB per intermediate, ~4 GB peak). The separable GEMM
+    # keeps peak allocations well under 100 MiB.
+    import tracemalloc
+
+    time = _pixel_times(1e-6, 5e-4, (512, 512))
+    tracemalloc.start()
+    try:
+        out = _single_axis_distortion(time, 500.0, 1000, seed=0)
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert out.shape == (512, 512)
+    assert np.all(np.isfinite(out))
+    assert peak_bytes < 100 * 1024 * 1024
 
 
 # ---------------------------------------------------------------------------

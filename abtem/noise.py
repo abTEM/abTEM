@@ -269,15 +269,80 @@ def _pixel_times(
     """
 
     line_time = (dwell_time * shape[0]) + flyback_time
-    slow_time = np.tile(
-        np.linspace(line_time, shape[1] * line_time, shape[1]), (shape[0], 1)
-    )
+    slow_time = np.linspace(line_time, shape[1] * line_time, shape[1])
+    fast_time = np.linspace(dwell_time, line_time - flyback_time, shape[0])
+    return fast_time[:, None] + slow_time[None, :]
 
-    fast_time = np.tile(
-        np.linspace(dwell_time, line_time - flyback_time, shape[0])[:, None],
-        (1, shape[1]),
-    )
-    return slow_time + fast_time
+
+def _separable_sinusoid_sum(
+    t_x: np.ndarray,
+    t_y: np.ndarray,
+    frequencies: np.ndarray,
+    amplitudes: np.ndarray,
+    displacements: np.ndarray,
+    max_work_elements: int = 8_000_000,
+) -> np.ndarray:
+    """Evaluate ``sum_k a_k * sin(2*pi * (t_x[i] + t_y[j] + d_k) * f_k)`` via GEMM."""
+    n_x = t_x.shape[0]
+    n_y = t_y.shape[0]
+    num_components = frequencies.shape[0]
+
+    # Bound temporary trig buffers (left + right = 2 * block * (n_x + n_y) float64s)
+    # so large frames or large `num_components` stay within a modest memory budget.
+    block_size = max(1, min(num_components, max_work_elements // (2 * (n_x + n_y))))
+
+    out: Optional[np.ndarray] = None
+    two_pi = 2.0 * np.pi
+    for start in range(0, num_components, block_size):
+        stop = min(start + block_size, num_components)
+        m = stop - start
+        f = frequencies[start:stop]
+        a = amplitudes[start:stop]
+        d = displacements[start:stop]
+
+        omega = two_pi * f
+        phase_x = np.outer(t_x, omega)
+        phase_y = two_pi * (t_y[None, :] + d[:, None]) * f[:, None]
+
+        left = np.empty((n_x, 2 * m), dtype=np.float64)
+        np.sin(phase_x, out=left[:, :m])
+        np.cos(phase_x, out=left[:, m:])
+
+        right = np.empty((2 * m, n_y), dtype=np.float64)
+        np.cos(phase_y, out=right[:m, :])
+        right[:m, :] *= a[:, None]
+        np.sin(phase_y, out=right[m:, :])
+        right[m:, :] *= a[:, None]
+
+        block = left @ right
+        if out is None:
+            out = block
+        else:
+            out += block
+
+    assert out is not None
+    return out
+
+
+def _chunked_sinusoid_sum(
+    time: np.ndarray,
+    frequencies: np.ndarray,
+    amplitudes: np.ndarray,
+    displacements: np.ndarray,
+    max_work_elements: int = 2_000_000,
+) -> np.ndarray:
+    """Evaluate ``sum_k a_k * sin(2*pi * (time + d_k) * f_k)`` with bounded memory."""
+    num_components = frequencies.shape[0]
+    block_size = max(1, min(num_components, max_work_elements // time.size))
+    out = np.zeros(time.shape, dtype=np.float64)
+    shape_prefix = (-1,) + (1,) * time.ndim
+    for start in range(0, num_components, block_size):
+        stop = min(start + block_size, num_components)
+        f = frequencies[start:stop].reshape(shape_prefix)
+        a = amplitudes[start:stop].reshape(shape_prefix)
+        d = displacements[start:stop].reshape(shape_prefix)
+        out += (a * np.sin(2.0 * np.pi * (time + d) * f)).sum(axis=0)
+    return out
 
 
 def _single_axis_distortion(
@@ -285,7 +350,7 @@ def _single_axis_distortion(
     max_frequency: float,
     num_components: int,
     seed: Optional[int] = None,
-):
+) -> np.ndarray:
     """
     Single axis distortion internal function
 
@@ -294,20 +359,50 @@ def _single_axis_distortion(
     Parameters
     ----------
     time : numpy.ndarray
-        Time constant for the distortion in s.
+        Time at each scan pixel in s.
     max_frequency : float
         Maximum noise frequency in 1 / s.
-    num_components: int
+    num_components : int
         Number of frequency components.
+    seed : int, optional
+        Seed for the random number generator.
+
+    Returns
+    -------
+    distortion : numpy.ndarray
+        Distortion profile with the same shape as ``time``.
     """
 
+    time = np.asarray(time, dtype=np.float64)
+    if num_components == 0 or time.size == 0:
+        return np.zeros(time.shape, dtype=np.float64)
+
     rng = np.random.RandomState(seed=seed)
-    frequencies = rng.rand(num_components, 1, 1) * max_frequency
-    amplitudes = rng.rand(num_components, 1, 1) / np.sqrt(frequencies)
-    displacements = rng.rand(num_components, 1, 1) / frequencies
-    return (amplitudes * np.sin(2 * np.pi * (time + displacements) * frequencies)).sum(
-        axis=0
-    )
+    frequencies = rng.rand(num_components) * max_frequency
+    amplitudes = rng.rand(num_components) / np.sqrt(frequencies)
+    displacements = rng.rand(num_components) / frequencies
+
+    # For a separable raster-scan time grid ``time[i, j] = t_x[i] + t_y[j]``
+    # (as produced by `_pixel_times`), the angle-addition identity
+    # ``sin(a + b) = sin(a) cos(b) + cos(a) sin(b)`` reduces the evaluation
+    # from O(num_components * n_x * n_y) trig calls and memory to
+    # O(num_components * (n_x + n_y)) trig calls plus a BLAS matrix product.
+    if time.ndim == 2:
+        t_x = time[:, 0] - time[0, 0]
+        t_y = time[0, :]
+        diff = time - t_x[:, None]
+        diff -= t_y[None, :]
+        np.abs(diff, out=diff)
+        residual = float(diff.max())
+        if residual == 0.0 or (
+            residual <= 1e-12 * max(1.0, float(np.max(np.abs(time))))
+            and residual * abs(max_frequency) <= 1e-11
+        ):
+            return _separable_sinusoid_sum(
+                t_x, t_y, frequencies, amplitudes, displacements
+            )
+
+    return _chunked_sinusoid_sum(time, frequencies, amplitudes, displacements)
 
 
 def _make_displacement_field(
