@@ -116,9 +116,11 @@ def _warn_if_single_precision() -> None:
 
     message = (
         "Bloch waves are computed in single precision because the 'precision' "
-        "setting is 'float32'. Beams "
+        "setting is 'float32'. On the CPU, beams "
         "down to 1e-3 of the strongest typically agree with double precision to "
-        "within about 2e-4 relative, but weaker diffraction intensities may be "
+        "within about 2e-4 relative; on a GPU, where the eigenproblem is also "
+        "solved in single precision, the error grows with thickness, to a few "
+        "1e-3 at several thousand Å. Weaker diffraction intensities may be "
         "inaccurate, increasingly so for thick samples and many beams "
         "(scattering matrices are exponentiated in double precision "
         "regardless). Check the result against precision 'float64', e.g. with "
@@ -760,15 +762,15 @@ class StructureFactorArray(ArrayObject, BaseStructureFactor):
         Maximum scattering vector length [1/Å].
     centering : str
         The lattice centering.
+    ensemble_axes_metadata : list of AxisMetadata
+        Metadata for the ensemble axes.
+    metadata : dict
+        Metadata for the ArrayObject.
     inversion_center : sequence of float, optional
         A center of inversion symmetry of the crystal in scaled coordinates, about
         which the structure factors are real up to the phase exp(2 pi i g.t). If
         given, the Bloch-wave eigenproblem is solved as a real symmetric one; it must
         be a true center of these structure factors.
-    ensemble_axes_metadata : list of AxisMetadata
-        Metadata for the ensemble axes.
-    metadata : dict
-        Metadata for the ArrayObject.
     """
 
     _base_dims = 1
@@ -780,9 +782,9 @@ class StructureFactorArray(ArrayObject, BaseStructureFactor):
         cell: np.ndarray | Cell,
         g_max: float,
         centering: str = "P",
-        inversion_center: Optional[Sequence[float] | np.ndarray] = None,
         ensemble_axes_metadata: Optional[list[AxisMetadata]] = None,
         metadata: Optional[dict] = None,
+        inversion_center: Optional[Sequence[float] | np.ndarray] = None,
     ):
         if not array.shape[-1] == len(hkl):
             raise ValueError(
@@ -1364,8 +1366,8 @@ _SOLVERS = ("auto", "eigh", "band")
 # On a Mac, from this many beams 'auto' takes the band solver over the host
 # eigendecomposition (Accelerate's LAPACK; the band reduction runs on its BLAS3). Measured
 # on an Apple M2 for quartz at 1000 Å (see benchmarks/benchmark_metal_float64.py):
-# 319 beams take 28 ms against 22 ms, 759 beams 122 against 176 ms, 1299 beams 0.31
-# against 0.69 s and 3233 beams 2.9 against 13 s. Other platforms are not measured and
+# 319 beams take 28 ms against 22 ms, 759 beams 0.097 against 0.20 s, 1299 beams 0.23
+# against 0.69 s and 3233 beams 2.1 against 11 s. Other platforms are not measured and
 # keep the eigendecomposition.
 _HOST_BAND_MIN_BEAMS = 500
 

@@ -1646,3 +1646,24 @@ def test_apply_transform_of_reversed_waves_passes_max_batch_on(transform, monkey
     _scanned_waves("cpu", lazy=False)[::-1].apply_transform(transform, max_batch=3)
 
     assert calls[-1] == 3
+
+
+def test_new_detector_parameters_follow_the_positional_ones_of_the_last_release():
+    # `sensitivity` was inserted before `to_cpu`, so a positional `to_cpu` named a
+    # parameter the caller never passed (or went to `sensitivity` silently).
+    annular = abtem.AnnularDetector(50, 150, (0.0, 0.0), False, "file")
+    assert (annular.to_cpu, annular.url, annular.sensitivity) == (False, "file", None)
+
+    flexible = abtem.FlexibleAnnularDetector(2.0, 50, 150, False, "file")
+    assert (flexible.to_cpu, flexible.url, flexible.sensitivity) == (
+        False,
+        "file",
+        None,
+    )
+
+    segmented = abtem.SegmentedDetector(2, 3, 50, 150, 0.0, (0.0, 0.0), False, "file")
+    assert (segmented.to_cpu, segmented.url, segmented.sensitivity) == (
+        False,
+        "file",
+        None,
+    )

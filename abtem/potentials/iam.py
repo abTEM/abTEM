@@ -2947,10 +2947,12 @@ class CrystalPotential(_PotentialBuilder):
 
         ``"phase_scramble"`` combines all configurations of the unit in every
         slice, as the sum of their transmission functions with independent
-        random phases, divided by their number (the phase scrambling algorithm of
-        B.G. Mendis, Microsc. Microanal. 29 (2023) 1111). A single pass then
-        samples all frozen-phonon pathways at once, so a small pool gives a
-        smooth thermal diffuse background. The pool is the unit's own, and a
+        random phases, divided by their number, following the phase scrambling
+        algorithm of B.G. Mendis, Microsc. Microanal. 29 (2023) 1111. Its diffuse
+        intensity is not equal to that of frozen phonons: it depends on the pool
+        size and on the slicing, and it varies strongly from one pass to the
+        next. Use it only if you know the method and its limits; ``"random"``
+        is the choice for quantitative results. The pool is the unit's own, and a
         unit without frozen phonons is not mixed. One set of phases mixes the
         whole slice, so tiles of a mixed unit would be identical and put all
         the scattering on the unit's reciprocal lattice: the unit must span the
@@ -3078,6 +3080,13 @@ class CrystalPotential(_PotentialBuilder):
             origin=(0.0, 0.0, 0.0),
             box=box,
             periodic=True,
+        )
+
+        # A unit without a `gpts` or `sampling` of its own has a default grid, which
+        # waves with a `gpts` or `sampling` of their own override (see `Grid.match`):
+        # so does the grid of the crystal made of it.
+        self.grid._gpts_is_default = bool(
+            getattr(potential_unit.grid, "gpts_is_default", False)
         )
 
         if mixing not in ("random", "phase_scramble"):
@@ -3248,8 +3257,10 @@ class CrystalPotential(_PotentialBuilder):
             and (gpts[1] % self.repetitions[1] == 0)
         ):
             raise ValueError(
-                "Number of grid points must be divisible by the number of potential"
-                " repetitions."
+                f"The gpts {tuple(gpts)} are not divisible by the lateral repetitions "
+                f"{tuple(self.repetitions[:2])} of the CrystalPotential: the number "
+                "of grid points must be divisible by the number of potential "
+                "repetitions."
             )
         unit_gpts = (
             gpts[0] // self._repetitions[0],
@@ -3261,6 +3272,24 @@ class CrystalPotential(_PotentialBuilder):
         # The unit first: a unit that rejects its gpts leaves the crystal unchanged.
         self._potential_unit.gpts = unit_gpts
         self.grid.gpts = gpts
+
+    def _adopt_explicit_grid(self, gpts, sampling=None):
+        """
+        Take the grid of waves that override the default grid of this crystal (see
+        `Grid.match`). A `sampling` is rounded up to whole units, as the `sampling`
+        setter does; `gpts` must be divisible by the lateral repetitions.
+        """
+        if sampling is not None:
+            self.sampling = sampling
+            return
+        if any(g % r for g, r in zip(gpts, self.repetitions[:2])):
+            raise ValueError(
+                f"The waves have gpts {tuple(gpts)}, which the lateral repetitions "
+                f"{tuple(self.repetitions[:2])} of the CrystalPotential do not divide. "
+                "Give the waves gpts divisible by the repetitions or a sampling, or "
+                "give the unit gpts or a sampling of its own."
+            )
+        self.gpts = gpts
 
     def match_grid(self, other, check_match: bool = False):
         """Match the grid to another object with a Grid, keeping the unit in step."""
