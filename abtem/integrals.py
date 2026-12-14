@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import os
 from abc import ABCMeta, abstractmethod
 from collections import OrderedDict
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Callable, Optional
 
+import numba  # type: ignore
 import numpy as np
 from ase import Atoms
 from ase.data import chemical_symbols
@@ -16,21 +17,22 @@ from scipy import integrate  # type: ignore
 from scipy.optimize import brentq  # type: ignore
 from scipy.special import erf  # type: ignore
 
+from abtem.core import _numba_threads, backend
 from abtem.core.backend import (
+    asnumpy,
     cp,
-    cupyx,
     device_name_from_array_module,
     get_array_module,
     get_ndimage_module,
 )
-from abtem.core.fft import fft2, ifft2
+from abtem.core.fft import fft2, ifft2, irfft2, real_fft2_available, rfft2
 from abtem.core.grid import (
     disk_meshgrid,
     polar_spatial_frequencies,
     spatial_frequencies,
 )
 from abtem.core.utils import CopyMixin, EqualityMixin, get_dtype
-from abtem.parametrizations import validate_parametrization
+from abtem.parametrizations import PengParametrization, validate_parametrization
 
 if cp is not None:
     from abtem.core._cuda import (
@@ -41,6 +43,187 @@ else:
 
 if TYPE_CHECKING:
     from abtem.parametrizations import Parametrization
+
+
+_MAX_CACHE_ENTRIES = 32
+
+# Kept as the name the scattering-factor tests import.
+_MAX_SCATTERING_FACTOR_ENTRIES = _MAX_CACHE_ENTRIES
+
+
+class _CacheStateMixin:
+    """Normalise cache attributes restored from an older pickle.
+
+    ``__setstate__`` gets ``__dict__`` verbatim, so an integrator pickled
+    before these caches existed -- ``_sinc_cache`` only arrived in PR #269 --
+    comes back missing them, and one pickled while they were plain dicts comes
+    back with objects that have ``.get`` but not ``.put``. The miss path, not
+    the hit path, would then raise. Restore both to the current container.
+    """
+
+    _cache_attributes: tuple[str, ...] = ()
+
+    def __getstate__(self):
+        """Drop the caches on the way out.
+
+        abTEM pickles integrators into every task graph, so a populated cache
+        rides along to every worker. Measured on a warm four-configuration
+        frozen-phonon graph at 512^2, the caches this file keeps inflate it
+        126x (scattering factor), 532x (quadrature) and 39x (gaussian); a
+        sampling sweep takes a pickled quadrature integrator to 69 MB. That is
+        the same mechanism this commit cites when deleting the two caches that
+        never stored -- keeping the others un-dropped while deleting those for
+        graph inflation would be incoherent.
+
+        They are pure derived state that any worker can rebuild, and
+        __setstate__ below recreates them empty. Same discipline as
+        _local_potential_on_device.__getstate__ in core_loss.py (PR #375).
+
+        This also settles the __eq__/tokenize disagreement: two integrators
+        that compare equal now tokenize equal, because tokenize pickles.
+        """
+        state = self.__dict__.copy()
+        for name in self._cache_attributes:
+            state.pop(name, None)
+        return state
+
+    def __setstate__(self, state):
+        """Restore, with every cache empty.
+
+        Contents are deliberately not carried over, even when the state dict
+        has them. Only a pickle written before __getstate__ existed can, and
+        its entries are keyed in the *old* shape -- _sorted_disks without a
+        precision component, _tables without sampling -- so reusing them would
+        serve a value found under an incomplete key, which is the whole defect
+        this commit exists to fix. They are derived state; recomputing costs a
+        miss and gives the same answer.
+
+        The attribute still has to be replaced rather than trusted: an
+        integrator pickled before these caches existed (_sinc_cache post-dates
+        PR #269) comes back missing them entirely, and one pickled while they
+        were plain dicts comes back with an object that has .get but not .put,
+        so the miss path -- not the hit path -- raised AttributeError.
+        """
+        self.__dict__.update(state)
+        for name in self._cache_attributes:
+            self.__dict__[name] = _DeviceArrayCache()
+
+
+class _DeviceArrayCache(Mapping):
+    """A bounded, least-recently-used cache of computed arrays.
+
+    Deliberately a plain ``OrderedDict`` rather than ``functools.lru_cache``: a
+    per-instance ``lru_cache`` wrapping a bound method is not picklable -- it
+    resolves by ``__qualname__`` and no longer matches the class attribute of
+    that name -- which breaks dask's processes scheduler and ``distributed``,
+    i.e. the multi-GPU layout these device keys exist to serve. It also breaks
+    ``EqualityMixin`` comparison and ``deepcopy``. See PR #388.
+
+    Eviction cannot race: ``popitem`` and ``move_to_end`` are single C-level
+    dict operations, and the ``KeyError`` a losing thread sees is caught rather
+    than escaping to the caller.
+    """
+
+    def __init__(self, maxsize: int = _MAX_CACHE_ENTRIES):
+        self._maxsize = maxsize
+        self._entries: OrderedDict = OrderedDict()
+
+    def get(self, key, default=None):
+        """The cached value for ``key``, or ``default``, refreshing its recency.
+
+        The two-argument form matters: ``tables`` and ``scattering_factors``
+        are public properties that returned a plain dict before this container
+        existed, and keeping them dict-like is the whole reason this is a
+        Mapping. A one-argument override shadows ``Mapping.get`` and makes
+        ``scattering_factors.get(key, "not cached")`` -- ordinary dict usage --
+        raise TypeError instead of returning the default.
+        """
+        try:
+            value = self._entries[key]
+        except KeyError:
+            return default
+        try:
+            self._entries.move_to_end(key)
+        except KeyError:  # evicted by another thread; the value is still ours
+            pass
+        return value
+
+    def put(self, key, value):
+        """Store ``value`` under ``key`` and return it."""
+        while len(self._entries) >= self._maxsize:
+            try:
+                self._entries.popitem(last=False)
+            except KeyError:  # another thread emptied it
+                break
+        self._entries[key] = value
+        return value
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def __iter__(self):
+        return iter(self._entries)
+
+    # ``QuadratureProjectionIntegrals.tables`` and
+    # ``ScatteringFactorProjectionIntegrals.scattering_factors`` are public
+    # properties that returned a plain dict before this container existed, so
+    # it has to keep behaving like one -- Mapping supplies keys/values/items/
+    # __contains__/get on top of __getitem__/__iter__/__len__. Note Mapping
+    # also supplies __eq__, which is why ours is defined *after* this in the
+    # class body and wins.
+    def __getitem__(self, key):
+        return self._entries[key]
+
+    def __eq__(self, other) -> bool:
+        # A cache is incidental state, never identity: two integrators with the
+        # same parametrization are the same integrator whether or not either
+        # has been used. Comparing contents would make a used integrator differ
+        # from an identical fresh one.
+        #
+        # This fixes the comparison at the *integrator* level only. A built
+        # Potential still compares unequal to an identical unbuilt one, because
+        # Potential.build() populates _sliced_atoms lazily -- the same defect
+        # shape one level up, and out of scope here.
+        return isinstance(other, _DeviceArrayCache)
+
+    __hash__ = None
+
+
+def _precision_key() -> str:
+    """The current precision, as a cache-key component.
+
+    Every cached value here is built through ``get_dtype``, directly or via
+    ``spatial_frequencies``, so a key without it serves a float32 entry to a
+    float64 request. Silent, and small enough that ``np.allclose`` with default
+    tolerances calls the wrong answer correct.
+    """
+    return str(np.dtype(get_dtype(complex=False)))
+
+
+def _device_cache_key(device, like=None) -> str | tuple[str, int]:
+    """Name the concrete device a cached array belongs to.
+
+    The ``device`` threaded through the integrators is the plain "cpu"/"gpu"
+    string, which does not distinguish one GPU from another. Read the device
+    off ``like`` -- an array the cached value will be combined with -- the way
+    ``_local_potential_on_device`` (core_loss.py) and
+    ``_radial_binning_device_arrays`` (measurements.py) read it off theirs.
+    That is what makes the key right when one process drives several GPUs: the
+    ambient CUDA context can differ from the device an array actually lives on.
+
+    Without ``like`` there is nothing to anchor to and the current device is
+    the best available answer. Callers that have an array should pass it.
+    """
+    xp = get_array_module(device)
+    if xp is np:
+        return "cpu"
+    if backend.tp is not None and xp is backend.tp:
+        # Metal exposes a single device, so its identity needs no index -- and
+        # a torch device carries no `id` to read one from.
+        return "mps"
+    if like is not None and get_array_module(like) is not np:
+        return ("gpu", int(like.device.id))
+    return ("gpu", int(xp.cuda.Device().id))
 
 
 class FieldIntegrator(EqualityMixin, CopyMixin, metaclass=ABCMeta):
@@ -58,17 +241,6 @@ class FieldIntegrator(EqualityMixin, CopyMixin, metaclass=ABCMeta):
     retain_data : bool, optional
         If True, intermediate calculations are kept.
     """
-
-    # lazily filled caches, a function of what is compared already: an integrator
-    # that has been used must still equal an identical one that has not
-    _eq_exclude = (
-        "_gaussians",
-        "_corrections",
-        "_scattering_factors",
-        "_tables",
-        "_sorted_disks",
-        "_device_arrays",
-    )
 
     def __init__(self, periodic: bool, finite: bool, retain_data: bool = False):
         self._periodic = periodic
@@ -138,7 +310,12 @@ def correction_projected_scattering_factors(
     long_range = long_range.projected_scattering_factor(symbol)
 
     correction = short_range(k**2) - long_range(k**2)
-    # correction /= sinc()
+    # A commented-out `correction /= sinc()` sat here and read like an
+    # unfinished step. It is not: integrate_on_grid divides the *summed*
+    # gaussian-plus-correction array by sinc once, so dividing here as well
+    # double-divides. Restoring it makes the result diverge rather than
+    # converge as the sampling is refined -- total ratio against the quadrature
+    # integrator goes 2.70 / 7.78 / 28.12 at gpts 128 / 256 / 512.
     return correction
 
 
@@ -173,7 +350,62 @@ def gaussian_projection_weights(symbol, a, b, parametrization="peng"):
     return weights
 
 
-class GaussianProjectionIntegrals(FieldIntegrator):
+def _sinc_on_device(gpts, sampling, device, device_key):
+    """``sinc`` built inside the context of the device its key names."""
+    if device_key == "cpu":
+        return sinc(gpts, sampling, "cpu")
+
+    if device_key == "mps":
+        # one Metal device, and no context to enter
+        return sinc(gpts, sampling, "mps")
+
+    import cupy as cp  # noqa: PLC0415 -- optional dependency
+
+    with cp.cuda.Device(device_key[1]):
+        return sinc(gpts, sampling, "gpu")
+
+
+# Largest scale-relative deviation between a Gaussian-form parametrization and
+# the Gaussian sum rebuilt from its own parameters. Peng reaches 1.8e-07 at
+# float32; Kirkland and Lobato are 0.275 and 2.3-3.8.
+_GAUSSIAN_FORM_TOLERANCE = 1e-4
+
+
+def _check_gaussian_form(parametrization, symbol: str, gpts, sampling):
+    """Raise if the parametrization's own projected scattering factor is not the
+    Gaussian sum of its ``scaled_parameters`` on the grid about to be used.
+
+    The class check in ``GaussianProjectionIntegrals`` admits any Peng subclass,
+    including one whose function is not Gaussian-form or whose table has a
+    different number of terms from the function. Both sides are evaluated at the
+    configured precision, so the verdict does not depend on it.
+    """
+    fp_dtype = get_dtype(complex=False)
+    parameters = np.asarray(
+        parametrization.scaled_parameters(symbol, "projected_scattering_factor"),
+        dtype=fp_dtype,
+    )
+    k, _ = polar_spatial_frequencies(gpts, sampling)
+    k2 = np.asarray(k, dtype=fp_dtype) ** 2.0
+    own = np.asarray(
+        parametrization.projected_scattering_factor(symbol)(k2), dtype=fp_dtype
+    )
+    gaussians = parameters[0][:, None, None] * np.exp(
+        -parameters[1][:, None, None] * k2
+    )
+    # Scale-relative: at large k^2 both sides are ~0 and a per-element relative
+    # tolerance compares noise with noise.
+    deviation = float(np.abs(gaussians.sum(0) - own).max() / np.abs(own).max())
+    if not deviation <= _GAUSSIAN_FORM_TOLERANCE:
+        raise ValueError(
+            f"{type(parametrization).__name__} is not a superposition of Gaussians "
+            f"for {symbol!r}: its projected scattering factor differs from the "
+            f"Gaussian sum of its parameters by {deviation:.3g} of the peak "
+            f"(tolerance {_GAUSSIAN_FORM_TOLERANCE:g})"
+        )
+
+
+class GaussianProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
     """
     Parameters
     ----------
@@ -182,13 +414,55 @@ class GaussianProjectionIntegrals(FieldIntegrator):
         correcting the dependence of the potential close to the nuclear core.
         Default is the Lobato parametrization.
     gaussian_parametrization : str or Parametrization, optional
-        The Gaussian radial potential parametrization to integrate. Must be
-        parametrization described by a superposition of Gaussians. Default is the Peng
-        parametrization.
+        The Gaussian radial potential parametrization to integrate. Must be a
+        :class:`~abtem.parametrizations.PengParametrization` (or a subclass of it)
+        whose projected scattering factor is a superposition of Gaussians, as
+        built from its ``scaled_parameters``; other parametrizations raise a
+        ValueError. Default is the Peng parametrization.
     cutoff_tolerance : float, optional
         The error tolerance used for deciding the radial cutoff distance of the
         potential [eV / e]. Default is 1e-3.
+
+    Notes
+    -----
+    The short-range correction is **not** resolved along z. The Gaussian term is:
+    each atom contributes to every slice, weighted by the analytic z-integral of
+    each Gaussian between that slice's limits. The correction term is not: the
+    whole infinitely-projected difference between the two parametrizations is
+    added to the one slice the atom's centre falls in.
+
+    Summed over slices the two terms recover the full projection of
+    ``parametrization``. The identity holds where the Gaussian sum built from
+    ``scaled_parameters`` equals the parametrization's own
+    ``projected_scattering_factor``; for Peng they differ by ~1.8e-07 of the
+    peak, and the total is exact to that.
+
+    Distribution between slices is a separate matter, and a worse one: it is a
+    good approximation only if the difference between the two parametrizations
+    is confined to a region thinner than a slice. It is not. Measured for silicon, the fraction
+    of the correction that actually belongs in the atom's own slice is 11 % at
+    dz = 0.5 A, 20 % at 1 A and 31 % at 2 A, against 44 / 67 / 90 % for the
+    atom's own potential: the correction is *less* localised in z than the atom
+    it corrects, because a five-Gaussian fit crosses a different functional form
+    repeatedly rather than agreeing with it outside the core.
+
+    The cost is a redistribution of potential between neighbouring slices, not a
+    change in the total. Building a single silicon atom against
+    ``QuadratureProjectionIntegrals`` at matched cutoff, the largest per-slice
+    deviation grows as 1/dz -- 0.16 % for one slice holding the whole atom,
+    0.62 % at dz = 1 A, 3.5 % at dz = 0.125 A -- while the total stays within
+    1563-1643 ppm throughout. **Refining the slicing makes it worse**, which is
+    the signature of a model choice rather than a discretisation error.
+
+    Whether that is acceptable, and whether the correction should carry a real
+    z-profile, is an open question: giving it one means a numerical z-quadrature
+    for that term, since the difference of the two parametrizations has no
+    closed-form z-integral. Until it is settled, prefer
+    ``QuadratureProjectionIntegrals`` where the distribution of potential within
+    a slice matters, and this class where periodicity does.
     """
+
+    _cache_attributes = ("_gaussians", "_corrections", "_sinc_cache")
 
     def __init__(
         self,
@@ -199,6 +473,15 @@ class GaussianProjectionIntegrals(FieldIntegrator):
         self._gaussian_parametrization = validate_parametrization(
             gaussian_parametrization
         )
+        # The Gaussians are built from the (2, n) amplitude/width table of
+        # scaled_parameters, which other parametrizations (Lobato) also have
+        # but which they do not evaluate as a Gaussian sum.
+        if not isinstance(self._gaussian_parametrization, PengParametrization):
+            raise ValueError(
+                "gaussian_parametrization must be a superposition of Gaussians, "
+                "such as Peng, got "
+                f"{type(self._gaussian_parametrization).__name__}"
+            )
 
         self._correction_parametrization = validate_parametrization(parametrization)
 
@@ -206,8 +489,16 @@ class GaussianProjectionIntegrals(FieldIntegrator):
 
         super().__init__(periodic=True, finite=True)
 
-        self._gaussians = {}
-        self._corrections = {}
+        # integrate_on_grid runs once per slice per species and recomputes
+        # both parametrization arrays each time -- 46x redundant for a 46-slice
+        # cell, and 65-70 % of CPU build time (89 % on GPU at 1024^2, which is
+        # why the device could not help). The previous commit deleted these two
+        # caches because as written they were unusable: they never stored, their
+        # key omitted precision, and they rode into every task graph. Restored
+        # here with the key they always needed and excluded from __getstate__.
+        self._gaussians = _DeviceArrayCache()
+        self._corrections = _DeviceArrayCache()
+        self._sinc_cache = _DeviceArrayCache()
 
     @property
     def cutoff_tolerance(self):
@@ -217,12 +508,17 @@ class GaussianProjectionIntegrals(FieldIntegrator):
 
     @property
     def gaussian_parametrization(self):
-        """The error tolerance used for deciding the radial cutoff distance of the
-        potential [eV / e]."""
+        """The Gaussian radial potential parametrization that is superposed to build
+        the projected field: a :class:`~abtem.parametrizations.PengParametrization`
+        whose projected scattering factor is a superposition of Gaussians."""
         return self._gaussian_parametrization
 
     @property
     def correction_parametrization(self):
+        """The radial potential parametrization the short-range correction is taken
+        from. Set by the `parametrization` argument, which is named for consistency
+        with the other integrators; the correction is the difference between this
+        parametrization and `gaussian_parametrization`."""
         return self._correction_parametrization
 
     def cutoff(self, symbol: str) -> float:
@@ -234,16 +530,41 @@ class GaussianProjectionIntegrals(FieldIntegrator):
         )  # noqa
 
     def get_gaussians(self, symbol, gpts, sampling):
-        if symbol in self._gaussians:
-            return self._gaussian[(symbol, gpts, sampling)]
+        # Host-side: the helper takes no device, so the key needs none -- but
+        # it does need the precision, which reaches the value through
+        # spatial_frequencies.
+        key = (symbol, tuple(gpts), tuple(sampling), _precision_key())
+        cached = self._gaussians.get(key)
+        if cached is not None:
+            return cached
 
-        return gaussian_projected_scattering_factors(symbol, gpts, sampling)
+        _check_gaussian_form(self._gaussian_parametrization, symbol, gpts, sampling)
+
+        return self._gaussians.put(
+            key,
+            gaussian_projected_scattering_factors(
+                symbol, gpts, sampling, parametrization=self._gaussian_parametrization
+            ),
+        )
 
     def get_corrections(self, symbol, gpts, sampling):
-        if symbol in self._corrections:
-            return self._corrections[(symbol, gpts, sampling)]
+        key = (symbol, tuple(gpts), tuple(sampling), _precision_key())
+        cached = self._corrections.get(key)
+        if cached is not None:
+            return cached
 
-        return correction_projected_scattering_factors(symbol, gpts, sampling)
+        _check_gaussian_form(self._gaussian_parametrization, symbol, gpts, sampling)
+
+        return self._corrections.put(
+            key,
+            correction_projected_scattering_factors(
+                symbol,
+                gpts,
+                sampling,
+                short_range=self._correction_parametrization,
+                long_range=self._gaussian_parametrization,
+            ),
+        )
 
     def _integrate_gaussians(self, positions, symbol, a, b, gpts, sampling, device):
         gaussians = self.get_gaussians(symbol, gpts, sampling)
@@ -251,16 +572,38 @@ class GaussianProjectionIntegrals(FieldIntegrator):
         shifted_a = a - positions[:, 2]
         shifted_b = b - positions[:, 2]
 
-        weights = gaussian_projection_weights(symbol, shifted_a, shifted_b)
+        weights = gaussian_projection_weights(
+            symbol,
+            shifted_a,
+            shifted_b,
+            parametrization=self._gaussian_parametrization,
+        )
 
         xp = get_array_module(device)
-        positions = (positions[:, :2] / sampling).astype(xp.float32)
+        fp_dtype = get_dtype(complex=False)
+        cx_dtype = get_dtype(complex=True)
+        positions = (positions[:, :2] / sampling).astype(fp_dtype)
+        # The parametrization helpers are host-only, so move their results
+        # across before they meet a device array. Cast on the way: the
+        # parameters are float64 regardless of the configured precision, so
+        # transferring them raw moves twice the bytes a float32 run needs.
+        # Only on device -- casting on the host path would change CPU results.
+        if xp is not np:
+            gaussians = xp.asarray(gaussians, dtype=fp_dtype)
+            weights = xp.asarray(weights, dtype=fp_dtype)
 
-        array = xp.zeros(gpts, dtype=xp.complex64)
-        for i in range(5):
-            temp = xp.zeros_like(array, dtype=xp.complex64)
+        array = xp.zeros(gpts, dtype=cx_dtype)
+        # Was hardcoded to 5 while the parametrization became configurable, so
+        # a six-term parametrization silently dropped its last Gaussian and a
+        # three-term one raised IndexError.
+        for i in range(len(gaussians)):
+            # Superpose into a real array and cast afterwards, as the infinite
+            # projection does: cupy's scatter-add has no complex overload.
+            temp = xp.zeros(gpts, dtype=fp_dtype)
             superpose_deltas(positions, temp, weights=weights[i])
-            array += fft2(temp, overwrite_x=False) * gaussians[i].astype(xp.complex64)
+            array += fft2(temp.astype(cx_dtype), overwrite_x=True) * gaussians[
+                i
+            ].astype(cx_dtype)
 
         return array
 
@@ -268,15 +611,22 @@ class GaussianProjectionIntegrals(FieldIntegrator):
         corrections = self.get_corrections(symbol, gpts, sampling)
 
         xp = get_array_module(device)
+        fp_dtype = get_dtype(complex=False)
+        cx_dtype = get_dtype(complex=True)
+        if xp is not np:
+            # Real, not complex: the imaginary part is identically zero, so a
+            # complex cast saved nothing at float32 and doubled the transfer at
+            # float64 -- and left cpu and gpu disagreeing on dtype.
+            corrections = xp.asarray(corrections, dtype=fp_dtype)
 
         positions = positions[(positions[:, 2] >= a) * (positions[:, 2] < b)]
-        positions = (positions[:, :2] / sampling).astype(xp.float32)
+        positions = (positions[:, :2] / sampling).astype(fp_dtype)
 
-        array = xp.zeros(gpts, dtype=xp.complex64)
+        array = xp.zeros(gpts, dtype=fp_dtype)
 
         superpose_deltas(positions, array)
 
-        corrections = fft2(array, overwrite_x=False) * corrections
+        corrections = fft2(array.astype(cx_dtype), overwrite_x=False) * corrections
 
         return corrections
 
@@ -288,7 +638,6 @@ class GaussianProjectionIntegrals(FieldIntegrator):
         gpts: tuple[int, int],
         sampling: tuple[float, float],
         device: str = "cpu",
-        fourier_space: bool = False,
     ) -> np.ndarray:
         xp = get_array_module(device)
 
@@ -304,7 +653,39 @@ class GaussianProjectionIntegrals(FieldIntegrator):
                 positions, symbol, a, b, gpts, sampling, device
             )
 
-        return ifft2(array / sinc(gpts, sampling, device)).real
+        # `array` is already on the device this result must live on, so use it
+        # as the anchor rather than the ambient CUDA context, and build the
+        # sinc there too -- keying on one device while allocating on another is
+        # the half-fix PR #388 had to correct.
+        device_key = _device_cache_key(device, like=array)
+        sinc_key = (tuple(gpts), tuple(sampling), device_key, _precision_key())
+        sinc_array = self._sinc_cache.get(sinc_key)
+        if sinc_array is None:
+            sinc_array = self._sinc_cache.put(
+                sinc_key, _sinc_on_device(gpts, sampling, device, device_key)
+            )
+
+        return ifft2(array / sinc_array).real
+
+
+def _emulates_float64_on_metal(xp, gpts, device=None) -> bool:
+    """Whether float64 work on the host is to run on the Metal GPU, in emulated
+    double precision (the device 'mps' with precision float64): on a grid the
+    GPU's FFT can do, and the host does the others."""
+    if not (
+        xp is np
+        and backend.emulates_float64(device if isinstance(device, str) else None)
+        and get_dtype(complex=False) == np.float64
+    ):
+        return False
+
+    from abtem.core import _double_float
+
+    try:
+        _double_float.check_transform(tuple(gpts))
+    except ValueError:
+        return False
+    return True
 
 
 def sinc(
@@ -327,7 +708,7 @@ def sinc(
 
     Returns
     -------
-    sinc : np.ndarray
+    sinc : numpy.ndarray
         2D sinc function.
     """
     xp = get_array_module(device)
@@ -351,12 +732,12 @@ def superpose_deltas(
 
     Parameters
     ----------
-    positions : np.ndarray
+    positions : numpy.ndarray
         Array of 2D positions as an nx2 array. The positions are given in units of
         pixels.
-    array : np.ndarray
+    array : numpy.ndarray
         The delta functions are added to this 2D array.
-    weights : np.ndarray, optional
+    weights : numpy.ndarray, optional
         If given each delta function is weighted by the given factor. Must match the
         length of `positions`.
     round_positions : bool, optional
@@ -365,7 +746,7 @@ def superpose_deltas(
 
     Returns
     -------
-    array : np.ndarray
+    array : numpy.ndarray
         The array with the delta functions added.
     """
 
@@ -392,35 +773,13 @@ def superpose_deltas(
 
     if weights is not None:
         v = v * weights[None]
-    
-    try:
-        xp.add.at(array, (i, j), v)
-    except AttributeError:
-        
-        if device_name_from_array_module(xp) == "gpu":
-            cupyx.scatter_add(array, (i, j), v)
-        else:
-            raise RuntimeError()
+
+    xp.add.at(array, (i, j), v)
 
     return array
 
 
-_MAX_SCATTERING_FACTOR_ENTRIES = 32
-
-
-def _device_cache_key(device) -> str | tuple[str, int]:
-    """Name the concrete device a cached array belongs to.
-
-    ``device`` may be the string "cpu"/"gpu", an array module or an array, which
-    is not always hashable and does not distinguish one GPU from another.
-    """
-    xp = get_array_module(device)
-    if xp is np:
-        return "cpu"
-    return ("gpu", int(xp.cuda.Device().id))
-
-
-class ScatteringFactorProjectionIntegrals(FieldIntegrator):
+class ScatteringFactorProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
     """
     A FieldIntegrator calculating infinite projections of radial potential
     parametrizations. The hybrid real and reciprocal space method by
@@ -438,12 +797,16 @@ class ScatteringFactorProjectionIntegrals(FieldIntegrator):
     doi:10.1016/j.ultramic.2015.07.005.
     """
 
+    _cache_attributes = ("_scattering_factors", "_emulated_kernels", "_sinc_cache")
+
     def __init__(self, parametrization: str | Parametrization = "lobato"):
         self._parametrization = validate_parametrization(parametrization)
-        # Bounded and least-recently-used. A plain OrderedDict rather than a
-        # functools.lru_cache around a bound method, which could not be pickled
-        # (breaking dask's processes scheduler) or compared and copied.
-        self._scattering_factors: OrderedDict = OrderedDict()
+        # See _DeviceArrayCache for why this is not a functools.lru_cache.
+        self._scattering_factors = _DeviceArrayCache()
+        self._emulated_kernels = _DeviceArrayCache()
+        # One array per grid, not per element: rebuilding it for every slice and
+        # element cost about as much as an FFT of the slice.
+        self._sinc_cache = _DeviceArrayCache()
         super().__init__(periodic=True, finite=False)
 
     @property
@@ -476,45 +839,122 @@ class ScatteringFactorProjectionIntegrals(FieldIntegrator):
 
         return f
 
-    def get_scattering_factor(self, symbol, gpts, sampling, device):
+    def get_scattering_factor(self, symbol, gpts, sampling, device, like=None):
         # The cached array depends on the grid and on the device it was
         # allocated on, not on the element alone: keying on ``symbol`` served
-        # the first grid's array to every later grid (a broadcast error in
-        # integrate_on_grid) and the first device's array to every later device.
-        key = (symbol, tuple(gpts), tuple(sampling), _device_cache_key(device))
-
-        cache = self._scattering_factors
-        try:
-            scattering_factor = cache[key]
-        except KeyError:
-            pass
-        else:
-            try:
-                cache.move_to_end(key)
-            except KeyError:  # evicted by another thread; the value is still ours
-                pass
-            return scattering_factor
-
-        scattering_factor = self._calculate_scattering_factor(
-            symbol, gpts, sampling, device
+        # the first grid's array to every later grid (a broadcast error one
+        # frame away, in integrate_on_grid) and the first device's array to
+        # every later device (a numpy array handed to a cupy kernel).
+        #
+        # ``device`` itself is deliberately not part of the key: it may be an
+        # array or a module (get_array_module accepts both), which is not
+        # always hashable, and "gpu" and the cupy module would otherwise take
+        # two entries for one physical device. ``device_key`` is canonical.
+        device_key = _device_cache_key(device, like)
+        key = (
+            symbol,
+            tuple(gpts),
+            tuple(sampling),
+            device_key,
+            _precision_key(),
         )
 
-        # The full key admits one entry per (element, grid, device) rather than
-        # per element, so an integrator shared across grids needs a bound. The
-        # eviction tolerates another thread emptying the cache underneath it.
-        while len(cache) >= _MAX_SCATTERING_FACTOR_ENTRIES:
-            try:
-                cache.popitem(last=False)
-            except KeyError:
-                break
-        cache[key] = scattering_factor
+        scattering_factor = self._scattering_factors.get(key)
+        if scattering_factor is None:
+            scattering_factor = self._scattering_factors.put(
+                key,
+                self._calculate_scattering_factor_on_device(
+                    symbol, gpts, sampling, device_key
+                ),
+            )
+
         return scattering_factor
 
+    def _calculate_scattering_factor_on_device(
+        self, symbol, gpts, sampling, device_key
+    ):
+        """Build the scattering factor *on the device named by the key*.
+
+        Anchoring only the key on ``like`` would have been half a fix: the key
+        would say one device while the allocation followed the ambient CUDA
+        context, so under multi-GPU use the array could be cached under a
+        device it does not live on. Allocate inside that device's context, as
+        ``_local_potential_on_device`` (core_loss.py) does with
+        ``with like.device:``.
+        """
+        if device_key == "cpu":
+            return self._calculate_scattering_factor(symbol, gpts, sampling, "cpu")
+
+        if device_key == "mps":
+            # Metal has one device and no context to enter, so the allocation
+            # needs no steering -- the concern this method exists for does not
+            # arise there.
+            return self._calculate_scattering_factor(symbol, gpts, sampling, "mps")
+
+        import cupy as cp  # noqa: PLC0415 -- optional dependency
+
+        with cp.cuda.Device(device_key[1]):
+            return self._calculate_scattering_factor(symbol, gpts, sampling, "gpu")
+
+    def _get_sinc(self, gpts, sampling, device, like):
+        """The `sinc` of the grid, built once on the device of `like` (the key names
+        the device as `get_scattering_factor`'s does)."""
+        device_key = _device_cache_key(device, like)
+        key = (tuple(gpts), tuple(sampling), device_key, _precision_key())
+        sinc_array = self._sinc_cache.get(key)
+        if sinc_array is None:
+            sinc_array = self._sinc_cache.put(
+                key, _sinc_on_device(gpts, sampling, device, device_key)
+            )
+        return sinc_array
+
     @property
-    def scattering_factors(self) -> dict[tuple, np.ndarray]:
+    def scattering_factors(self) -> Mapping[tuple, np.ndarray]:
         """Cached projected scattering factors, keyed by element, grid and
         device."""
         return self._scattering_factors
+
+    def _emulated_kernel(self, symbol: str, gpts, sampling):
+        """The Fourier-space factor ``scattering_factor / sinc`` of an element,
+        in float64 on the host, as a double-float array on the device."""
+        from abtem.core import _double_float as double_float
+
+        key = (symbol, tuple(gpts), tuple(sampling))
+        kernel = self._emulated_kernels.get(key)
+        if kernel is None:
+            factor = self.get_scattering_factor(
+                symbol, gpts, sampling, "cpu", like=np.zeros(gpts)
+            )
+            kernel = self._emulated_kernels.put(
+                key,
+                double_float.from_numpy(
+                    np.asarray(factor, dtype=np.float64)
+                    / np.asarray(sinc(gpts, sampling, "cpu"), dtype=np.float64)
+                ),
+            )
+        return kernel
+
+    def _integrate_on_grid_emulated(self, atoms: Atoms, gpts, sampling) -> np.ndarray:
+        """The same projection as :meth:`integrate_on_grid` on the host, with the
+        two transforms of each element run in emulated double precision on the
+        Metal GPU. The atoms are placed on the host, where float64 is native."""
+        from abtem.core import _double_float as double_float
+
+        array = np.zeros(gpts, dtype=np.float64)
+        for number in np.unique(atoms.numbers):
+            positions = atoms.positions[atoms.numbers == number]
+            positions = (positions[:, :2] / sampling).astype(np.float64)
+            deltas = superpose_deltas(positions, np.zeros(gpts, dtype=np.float64))
+
+            # The factor rides on the stores of the forward transform.
+            spectrum = double_float.fft2(
+                double_float.from_numpy(deltas),
+                post=self._emulated_kernel(chemical_symbols[number], gpts, sampling),
+            )
+            array += double_float.to_numpy(
+                double_float.fft2(spectrum, inverse=True)
+            ).real
+        return array
 
     def integrate_on_grid(
         self,
@@ -529,30 +969,58 @@ class ScatteringFactorProjectionIntegrals(FieldIntegrator):
         if len(atoms) == 0:
             return xp.zeros(gpts, dtype=get_dtype(complex=False))
 
-        array = xp.zeros(gpts, dtype=get_dtype(complex=False))
-        for number in np.unique(atoms.numbers):
-            scattering_factor = self.get_scattering_factor(
-                chemical_symbols[number], gpts, sampling, device
-            )
+        if _emulates_float64_on_metal(xp, gpts, device):
+            return self._integrate_on_grid_emulated(atoms, gpts, sampling)
 
+        fp_dtype = get_dtype(complex=False)
+        # The real transforms sum the elements as half spectra and transform the sum
+        # once; the complex ones transform each element and add the real slices.
+        real = real_fft2_available(xp.zeros(1, dtype=fp_dtype))
+        array = None if real else xp.zeros(gpts, dtype=fp_dtype)
+        spectrum = None
+        for number in np.unique(atoms.numbers):
             positions = atoms.positions[atoms.numbers == number]
 
-            positions = (positions[:, :2] / sampling).astype(get_dtype(complex=False))
+            positions = (positions[:, :2] / sampling).astype(fp_dtype)
 
-            temp_array = xp.zeros(gpts, dtype=get_dtype(complex=False))
+            temp_array = xp.zeros(gpts, dtype=fp_dtype)
 
-            temp_array = superpose_deltas(positions, temp_array).astype(
-                get_dtype(complex=True)
+            temp_array = superpose_deltas(positions, temp_array)
+
+            # Anchor the cache's device key on an array the scattering factor
+            # will actually be combined with, rather than on the ambient CUDA
+            # context, which can name a different device under multi-GPU use.
+            scattering_factor = self.get_scattering_factor(
+                chemical_symbols[number], gpts, sampling, device, like=temp_array
             )
+            sinc_array = self._get_sinc(gpts, sampling, device, like=temp_array)
+
+            if real:
+                # The deltas are real and the factor is real and even, so the
+                # spectrum is Hermitian and its half holds all of it: the same
+                # transform for half the work and memory.
+                temp_array = rfft2(temp_array)
+                half = temp_array.shape[-1]
+                temp_array *= scattering_factor[:, :half] / sinc_array[:, :half]
+                if spectrum is None:
+                    spectrum = temp_array
+                else:
+                    spectrum += temp_array
+                continue
+
+            temp_array = temp_array.astype(get_dtype(complex=True))
 
             temp_array = fft2(temp_array, overwrite_x=True)
 
-            temp_array *= scattering_factor / sinc(gpts, sampling, device)
+            temp_array *= scattering_factor / sinc_array
 
             # if not fourier_space:
             temp_array = ifft2(temp_array, overwrite_x=True).real
 
             array += temp_array
+
+        if real:
+            return irfft2(spectrum, s=tuple(gpts))
 
         return array
 
@@ -615,10 +1083,26 @@ _interpolation_pool: Optional[ThreadPoolExecutor] = None
 _INTERPOLATION_BUFFER_BUDGET = 256 * 1024**2
 
 
+def _interpolation_threads() -> int:
+    """The thread count of the interpolation pool.
+
+    The cap abTEM derives from ``OMP_NUM_THREADS`` (see
+    abtem.core._numba_threads) when there is one, so a job limited to a few
+    cores, e.g. by an HPC scheduler or one pytest-xdist worker among many, is
+    not oversubscribed by this pool, and the potential does not depend on
+    the order in which Numba and abTEM were imported. Otherwise
+    ``numba.config.NUMBA_NUM_THREADS``, rather than ``os.cpu_count()``.
+    """
+    cap = _numba_threads.thread_cap
+    if cap is not None:
+        return cap
+    return max(int(numba.config.NUMBA_NUM_THREADS), 1)
+
+
 def _get_interpolation_pool() -> ThreadPoolExecutor:
     global _interpolation_pool
     if _interpolation_pool is None:
-        _interpolation_pool = ThreadPoolExecutor(max_workers=os.cpu_count())
+        _interpolation_pool = ThreadPoolExecutor(max_workers=_interpolation_threads())
     return _interpolation_pool
 
 
@@ -641,7 +1125,7 @@ def _threaded_interpolate_radial_functions(
     (whose workqueue backend aborts on concurrent launches, e.g. from dask).
     """
     num_chunks = min(
-        os.cpu_count() or 1,
+        _interpolation_threads(),
         len(positions),
         max(int(_INTERPOLATION_BUFFER_BUDGET // max(array.nbytes, 1)), 1),
     )
@@ -777,7 +1261,7 @@ def cutoff_taper(radial_gpts, cutoff, taper):
     return taper_values
 
 
-class QuadratureProjectionIntegrals(FieldIntegrator):
+class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
     """
     Projection integration plan for calculating finite projection integrals based on
     Gaussian quadrature rule.
@@ -802,6 +1286,8 @@ class QuadratureProjectionIntegrals(FieldIntegrator):
         Default is 8.
     """
 
+    _cache_attributes = ("_tables", "_sorted_disks", "_device_arrays")
+
     def __init__(
         self,
         parametrization: str | Parametrization = "lobato",
@@ -817,18 +1303,25 @@ class QuadratureProjectionIntegrals(FieldIntegrator):
         self._cutoff_tolerance = cutoff_tolerance
         self._inner_cutoff_factor = inner_cutoff_factor
         self._integration_step = integration_step
-        self._tables: dict[tuple[str, float], ProjectionIntegralTable] = {}
-        self._sorted_disks: dict[
-            tuple[str, tuple[float, float]], tuple[np.ndarray, np.ndarray]
-        ] = {}
-        # Device-resident copies of disk_indices/radial_gpts, keyed by
-        # (symbol, sampling, device). Both are invariant per (symbol,
+        # Keyed on the element ALONE until 2026-09: _calculate_integral_table
+        # sets inner_limit from min(sampling), which sets the radial grid, so
+        # reusing one integrator across a sampling sweep served the first
+        # sampling's table and built a potential ~54 % wrong.
+        self._tables = _DeviceArrayCache()
+        # Host-side sorted disk, keyed by (symbol, sampling) -- correct, but
+        # previously unbounded, so a sampling sweep accumulated it without
+        # limit while its device-resident twin below was capped.
+        self._sorted_disks = _DeviceArrayCache()
+        # Device-resident copy of the sorted disk, keyed by
+        # (symbol, sampling, device). The disk is invariant per (symbol,
         # sampling) across all slices, but integrate_on_grid is called once
         # per slice per species; without this cache each call re-uploads
-        # them to the GPU from scratch, which measurably dominated GPU
-        # build time (see PR #309 discussion) despite the arrays never
-        # changing between calls.
-        self._device_arrays: dict[tuple[str, tuple[float, float], str], tuple] = {}
+        # it to the GPU from scratch, which measurably dominated GPU
+        # build time (see PR #309 discussion) despite the array never
+        # changing between calls. Only disks small enough to fit within
+        # the chunked-transfer bound are cached; larger disks are streamed
+        # in memory-bounded chunks instead (see integrate_on_grid).
+        self._device_arrays = _DeviceArrayCache()
 
         super().__init__(periodic=False, finite=True)
 
@@ -952,16 +1445,14 @@ class QuadratureProjectionIntegrals(FieldIntegrator):
         projection_integral_table :
             ProjectionIntegralTable
         """
-        # the radial grid of the table follows the smallest sampling, so a table
-        # is only valid for the sampling it was made for
-        key = (symbol, float(min(sampling)))
-        try:
-            scattering_factor = self.tables[key]
-        except KeyError:
-            scattering_factor = self._calculate_integral_table(symbol, sampling)
-            self._tables[key] = scattering_factor
+        key = (symbol, tuple(sampling), _precision_key())
+        table = self._tables.get(key)
+        if table is None:
+            table = self._tables.put(
+                key, self._calculate_integral_table(symbol, sampling)
+            )
 
-        return scattering_factor
+        return table
 
     def integrate_on_grid(
         self,
@@ -983,10 +1474,42 @@ class QuadratureProjectionIntegrals(FieldIntegrator):
             shifted_a = a - positions[:, 2]
             shifted_b = b - positions[:, 2]
 
+            fp_dtype = get_dtype(complex=False)
+
             cutoff = table.radial_gpts[-1]
-            disk_key = (chemical_symbols[number], tuple(sampling))
-            if disk_key in self._sorted_disks:
-                disk, disk_radii = self._sorted_disks[disk_key]
+            # Precision is the one key component this needed; the symbol was
+            # already here. It belongs for the same reason as everywhere else
+            # in this file, though it takes two steps to get there: the disk is
+            # sized int(ceil(cutoff / min(sampling))), and `cutoff` is
+            # precision-dependent (optimize_cutoff evaluates the parametrization
+            # at the configured dtype) -- 5.066261105906332 against
+            # 5.066261205200659 for Si, ~2e-8 relative.
+            #
+            # That is enough to move the integer. Solving cutoff32/m <= s <
+            # cutoff64/m gives a counterexample for every element tried; at
+            # sampling 0.281458955844481 Si wants radius 18 at float32 and 19
+            # at float64. Serving the float32 disk to a float64 build is then
+            # measurably wrong -- 4.6e-05 absolute on a peak of 312, i.e. 1.5e-7
+            # relative -- because the missing ring lands just inside the last
+            # radial gridpoint, where interpolate_radial_functions still
+            # contributes (idx == n - 2) rather than clamping to zero.
+            #
+            # An earlier version of this key omitted precision, on the argument
+            # that a 400-sampling scan found no case where the integer moves.
+            # It found none because a linear scan cannot: the cases have to be
+            # solved for, not stumbled on.
+            #
+            # The symbol component is older than this commit and was never
+            # missing -- see test_the_sorted_disk_is_not_served_across_elements,
+            # which covers it for the first time rather than fixing it.
+            disk_key = (
+                chemical_symbols[number],
+                tuple(sampling),
+                _precision_key(),
+            )
+            cached_disk = self._sorted_disks.get(disk_key)
+            if cached_disk is not None:
+                disk, disk_radii = cached_disk
             else:
                 disk = disk_meshgrid(int(np.ceil(cutoff / np.min(sampling))))
                 # Sort the disk pixels by physical radial distance so that the
@@ -997,7 +1520,7 @@ class QuadratureProjectionIntegrals(FieldIntegrator):
                 order = np.argsort(disk_radii)
                 disk = np.ascontiguousarray(disk[order])
                 disk_radii = disk_radii[order]
-                self._sorted_disks[disk_key] = (disk, disk_radii)
+                self._sorted_disks.put(disk_key, (disk, disk_radii))
 
             # A pixel at lateral distance r only receives contributions from
             # the part of the radial potential at 3D distance
@@ -1012,31 +1535,30 @@ class QuadratureProjectionIntegrals(FieldIntegrator):
             disk_counts = np.searchsorted(
                 disk_radii, lateral_cutoff + margin, side="right"
             )
-            # Cheap host-side reduction so the GPU kernel launcher doesn't
-            # need a device sync just to size its grid; unused on CPU.
+            # Cheap host-side reduction: the largest per-atom truncation index
+            # bounds how much of the sorted disk the kernels need at all.
             max_disk_count = int(disk_counts.max()) if len(disk_counts) else 0
 
-            if xp is cp:
-                device_key = disk_key + (device,)
-                cached_device_arrays = self._device_arrays.get(device_key)
-                if cached_device_arrays is None:
-                    cached_device_arrays = (
-                        xp.asarray(disk),
-                        xp.asarray(table.radial_gpts),
-                    )
-                    self._device_arrays[device_key] = cached_device_arrays
-                disk_indices, radial_gpts_xp = cached_device_arrays
-            else:
-                disk_indices = xp.asarray(disk)
-                radial_gpts_xp = table.radial_gpts
+            # Transfer the integral table and radial grid to the compute dtype
+            # (float32 or float64 according to the precision config) so that all
+            # subsequent GPU operations stay in the configured precision.
+            # Without the explicit dtype, table.integrate() returns numpy float64
+            # and xp.asarray() would preserve that, creating a full float64 GPU
+            # allocation even when precision='float32'.
+            radial_potential = xp.asarray(
+                table.integrate(shifted_a, shifted_b), dtype=fp_dtype
+            )
+            radial_gpts_device = xp.asarray(table.radial_gpts, dtype=fp_dtype)
 
-            radial_potential = xp.asarray(table.integrate(shifted_a, shifted_b))
+            positions = xp.asarray(positions, dtype=fp_dtype)
 
-            positions = xp.asarray(positions, dtype=get_dtype(complex=False))
-
+            # Compute derivative entirely in the compute dtype.  Using
+            # table.radial_gpts (float64 numpy) as the denominator would upcast
+            # the division to float64 and then silently downcast back when
+            # assigned into the float32 derivative array.
             radial_potential_derivative = xp.zeros_like(radial_potential)
             radial_potential_derivative[:, :-1] = (
-                xp.diff(radial_potential, axis=1) / xp.diff(radial_gpts_xp)[None]
+                xp.diff(radial_potential, axis=1) / xp.diff(radial_gpts_device)[None]
             )
 
             # An element with a smoothing width is accumulated into its own
@@ -1045,30 +1567,93 @@ class QuadratureProjectionIntegrals(FieldIntegrator):
             symbol = chemical_symbols[number]
             smoothed = symbol in self._parametrization.sigmas
             if smoothed:
-                temp = xp.zeros(gpts, dtype=get_dtype(complex=False))
+                temp = xp.zeros(gpts, dtype=fp_dtype)
             else:
                 temp = array
 
             if xp is cp:
-                interpolate_radial_functions_cuda(
-                    array=temp,
-                    positions=positions,
-                    disk_indices=disk_indices,
-                    disk_counts=xp.asarray(disk_counts),
+                # radial_gpts_device already has the correct dtype (computed
+                # above); reuse it directly instead of re-converting.
+                # The kernel truncates per atom at disk_counts (with the
+                # chunk's global offset), so at most the max_disk_count prefix
+                # of the radius-sorted disk is ever scanned.
+                disk_counts_device = cp.asarray(disk_counts)
+                chunk_size = 2_000_000
+                if len(disk) <= chunk_size:
+                    # Common case: the disk fits comfortably on device, so keep
+                    # a cached copy -- re-uploading it every slice measurably
+                    # dominated GPU build time (see PR #309 discussion).
+                    # disk_counts_device was just allocated for this work, so
+                    # it names the device this copy has to live on. Keying on
+                    # the plain "gpu" string instead served an array cached for
+                    # one GPU to a kernel running on another, whenever a single
+                    # process drives several.
+                    cache_key = disk_key + (
+                        _device_cache_key(device, like=disk_counts_device),
+                    )
+                    disk_device = self._device_arrays.get(cache_key)
+                    if disk_device is None:
+                        with disk_counts_device.device:
+                            disk_device = self._device_arrays.put(
+                                cache_key, cp.asarray(disk)
+                            )
+                    interpolate_radial_functions_cuda(
+                        array=temp,
+                        positions=positions,
+                        disk_indices=disk_device[:max_disk_count],
+                        disk_counts=disk_counts_device,
+                        sampling=sampling,
+                        radial_gpts=radial_gpts_device,
+                        radial_functions=radial_potential,
+                        radial_derivative=radial_potential_derivative,
+                    )
+                else:
+                    # For very fine sampling the disk can contain hundreds of
+                    # millions of pixels (>5 GB) which would exceed device
+                    # memory: stream the needed prefix in bounded chunks so the
+                    # full disk never resides on the GPU.  The CUDA kernel
+                    # accumulates via atomic adds, so multiple calls produce
+                    # the same result.
+                    for start in range(0, max_disk_count, chunk_size):
+                        disk_chunk = cp.asarray(disk[start : start + chunk_size])
+                        interpolate_radial_functions_cuda(
+                            array=temp,
+                            positions=positions,
+                            disk_indices=disk_chunk,
+                            disk_counts=disk_counts_device,
+                            sampling=sampling,
+                            radial_gpts=radial_gpts_device,
+                            radial_functions=radial_potential,
+                            radial_derivative=radial_potential_derivative,
+                            chunk_offset=start,
+                        )
+                        del disk_chunk
+            elif device_name_from_array_module(xp) == "mps":
+                # The threaded interpolation is a numba routine over host
+                # memory and Metal has no kernel of its own, so it runs on the
+                # host and the result is added back. Finite projections are
+                # thereby available on Metal rather than unsupported; the
+                # multislice they feed still runs on the device.
+                host_temp = np.zeros(temp.shape, dtype=fp_dtype)
+                _threaded_interpolate_radial_functions(
+                    array=host_temp,
+                    positions=asnumpy(positions),
+                    disk_indices=disk,
+                    disk_counts=disk_counts,
                     sampling=sampling,
-                    radial_gpts=radial_gpts_xp,
-                    radial_functions=radial_potential,
-                    radial_derivative=radial_potential_derivative,
-                    max_disk_count=max_disk_count,
+                    radial_gpts=np.asarray(table.radial_gpts, dtype=fp_dtype),
+                    radial_functions=asnumpy(radial_potential),
+                    radial_derivative=asnumpy(radial_potential_derivative),
                 )
+                temp += xp.asarray(host_temp)
             else:
                 _threaded_interpolate_radial_functions(
                     array=temp,
                     positions=positions,
-                    disk_indices=disk_indices,
+                    disk_indices=disk,
                     disk_counts=disk_counts,
                     sampling=sampling,
-                    radial_gpts=radial_gpts_xp,
+                    radial_gpts=np.asarray(table.radial_gpts, dtype=fp_dtype),
                     radial_functions=radial_potential,
                     radial_derivative=radial_potential_derivative,
                 )

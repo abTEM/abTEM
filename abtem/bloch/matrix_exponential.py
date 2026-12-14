@@ -38,7 +38,7 @@ def expm(a: np.ndarray) -> np.ndarray:
 
     Notes
     -----
-    Uses (a simplified) version of Algorithm 2.3 of [1]_:
+    Uses (a simplified) version of Algorithm 2.3 of Higham (2005):
     a [13 / 13] Pade approximant with scaling and squaring.
 
     Simplifications:
@@ -48,8 +48,8 @@ def expm(a: np.ndarray) -> np.ndarray:
 
     References
     ----------
-    .. [1] N. Higham, SIAM J. MATRIX ANAL. APPL. Vol. 26(4), p. 1179 (2005)
-       https://doi.org/10.1137/04061101X
+    Higham, N. SIAM J. MATRIX ANAL. APPL. Vol. 26(4), p. 1179 (2005).
+        https://doi.org/10.1137/04061101X
 
     """
     if a.size == 0:
@@ -57,9 +57,14 @@ def expm(a: np.ndarray) -> np.ndarray:
 
     n = a.shape[0]
 
+    # The identity and the Pade coefficients take the input's precision: a
+    # float64 cp.eye or coefficient array would widen a complex64 matrix to
+    # complex128, and the result would no longer follow the 'precision' setting.
+    real_dtype = a.real.dtype
+
     # try reducing the norm
     mu = cp.diag(a).sum() / n
-    A = a - cp.eye(n) * mu
+    A = a - cp.eye(n, dtype=real_dtype) * mu
 
     # scale factor
     nrmA = cp.linalg.norm(A, ord=1).item()
@@ -77,9 +82,9 @@ def expm(a: np.ndarray) -> np.ndarray:
     A4 = A2 @ A2
     A6 = A2 @ A4
 
-    E = cp.eye(A.shape[0])
+    E = cp.eye(A.shape[0], dtype=real_dtype)
 
-    u1, u2, v1, v2 = _expm_inner(E, A, A2, A4, A6, cp.asarray(b))
+    u1, u2, v1, v2 = _expm_inner(E, A, A2, A4, A6, cp.asarray(b, dtype=real_dtype))
     u = A @ (A6 @ u1 + u2)
     v = A6 @ v1 + v2
 

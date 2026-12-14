@@ -20,7 +20,7 @@ Tests that set float64 use correspondingly tighter bounds (stated in place).
 import ase
 import numpy as np
 import pytest
-from utils import gpu
+from utils import gpu, skip_float64_on_single_precision_arrays
 
 import abtem
 from abtem import distributions
@@ -109,13 +109,13 @@ def test_stem_probe_defocus_ensemble_matches_brute_force(case, lazy, device):
     _assert_close_to(reduced.array, reference)
 
 
-@pytest.mark.parametrize("case", ["gaussian", "asymmetric"])
+# The gaussian factory's weights are checked by the probe test above and in (b);
+# the scan and HRTEM paths below treat every distribution alike, so they run the
+# asymmetric one, which a reversal or misalignment of the weights would change.
 @pytest.mark.parametrize("lazy", [True, False])
 @pytest.mark.parametrize("device", ["cpu", gpu])
-def test_stem_scan_defocus_ensemble_matches_brute_force(
-    case, lazy, device, tiny_potential
-):
-    dist, values, weights = _distribution_cases()[case]
+def test_stem_scan_defocus_ensemble_matches_brute_force(lazy, device, tiny_potential):
+    dist, values, weights = _distribution_cases()["asymmetric"]
     scan = abtem.GridScan((0, 0), (4, 4), gpts=(3, 3))
     detectors = [abtem.AnnularDetector(10, 60), abtem.PixelatedDetector()]
 
@@ -239,6 +239,26 @@ def test_gaussian_default_truncation_variance():
     np.testing.assert_allclose((p * x**2).sum() / p.sum(), truncated_var, rtol=3e-3)
 
 
+@pytest.mark.parametrize("kind", ["plane_wave_ctf", "probe"])
+@pytest.mark.parametrize("device", ["cpu", gpu])
+def test_lorentzian_effective_weights(kind, device):
+    gamma = 10.0
+    dist = distributions.lorentzian(gamma, num_samples=21)
+    values = np.array(dist.values)
+
+    p = _effective_weights(_images_for(kind, dist, device))
+
+    # Oracle: p_i ∝ 1/(1+(x_i/γ)²) -- a Lorentzian, not Lorentzian² (old HRTEM
+    # convention: x⁻⁴ tails, HWHM 0.64γ) and not a top-hat (old STEM).
+    expected = 1.0 / (1.0 + (values / gamma) ** 2)
+    np.testing.assert_allclose(p, expected / expected.sum(), rtol=0, atol=1e-6)
+
+
+# ---------------------------------------------------------------------------------
+# (c) Physics cross-check: incoherent defocus average == Kirkland temporal envelope
+# ---------------------------------------------------------------------------------
+
+
 @pytest.mark.parametrize("precision, atol", [("float32", 2e-5), ("float64", 1e-9)])
 def test_defocus_average_reproduces_kirkland_temporal_envelope(precision, atol):
     # For a Gaussian defocus distribution with standard deviation σ about d0, the
@@ -303,11 +323,10 @@ def exit_wave():
     return PlaneWave(energy=100e3, gpts=48).multislice(atoms).compute()
 
 
-@pytest.mark.parametrize("case", ["gaussian", "asymmetric"])
 @pytest.mark.parametrize("lazy", [True, False])
 @pytest.mark.parametrize("device", ["cpu", gpu])
-def test_hrtem_ctf_defocus_ensemble_matches_brute_force(case, lazy, device, exit_wave):
-    dist, values, weights = _distribution_cases()[case]
+def test_hrtem_ctf_defocus_ensemble_matches_brute_force(lazy, device, exit_wave):
+    dist, values, weights = _distribution_cases()["asymmetric"]
     waves = exit_wave.copy_to_device(device)
     if lazy:
         waves = waves.ensure_lazy()
@@ -516,12 +535,42 @@ def test_weighted_tilt_axis(device):
     _assert_close_to(reduced.array, reference)
 
 
-@pytest.mark.parametrize("dtype", ["float32", "float64", "int32"])
-@pytest.mark.parametrize("lazy", [True, False])
+@pytest.mark.parametrize("device", ["cpu", gpu])
+def test_weighted_energy_axis(device, tiny_potential):
+    # Energy distributions carry their weights on the EnergyAxis (previously a
+    # plain mean over the sampled energies; here 1.1% of the maximum off).
+    energies, weights = [80e3, 100e3, 200e3], [0.2, 0.7, 0.1]
+    energy = distributions.from_values(energies, weights=weights, ensemble_mean=True)
+
+    images = PlaneWave(energy=energy, device=device).multislice(tiny_potential)
+    reduced = images.intensity().reduce_ensemble()
+
+    reference = sum(
+        p
+        * _to_numpy(
+            PlaneWave(energy=e, device=device)
+            .multislice(tiny_potential)
+            .intensity()
+            .array
+        )
+        for e, p in zip(energies, weights)
+    )
+    _assert_close_to(reduced.array, reference)
+
+
+# The dtype handling (an integer cast, then a dtype-preserving reduction) runs
+# before the lazy/eager split, so laziness is crossed with float32 only.
+@pytest.mark.parametrize(
+    "dtype, lazy",
+    [("float32", True), ("float32", False), ("float64", False), ("int32", False)],
+)
 @pytest.mark.parametrize("device", ["cpu", gpu])
 def test_weighted_reduction_dtype_and_direct_oracle(dtype, lazy, device):
     from abtem.core.axes import ParameterAxis
     from abtem.core.backend import get_array_module as xp_for
+
+    if dtype == "float64":
+        skip_float64_on_single_precision_arrays(device)
 
     rng = np.random.default_rng(0)
     host = rng.integers(0, 1000, size=(4, 3, 5, 6)).astype(dtype)
@@ -592,6 +641,29 @@ def test_deprecated_normalize_options_warn_but_do_not_change_reduction():
 # ---------------------------------------------------------------------------------
 
 
+def test_transfer_function_energy_axis_carries_weights():
+    # The transfer-function energy axis used to be built without weights (and
+    # without the ensemble_mean flag), unlike the Probe/PlaneWave energy axis.
+    energy = distributions.from_values(
+        [100e3, 200e3, 300e3], weights=[0.2, 0.7, 0.1], ensemble_mean=True
+    )
+    for transfer_function in (
+        CTF(energy=energy, defocus=50.0, semiangle_cutoff=20.0),
+        abtem.transfer.Aperture(semiangle_cutoff=20.0, energy=energy),
+        abtem.transfer.TemporalEnvelope(focal_spread=10.0, energy=energy),
+    ):
+        (axis,) = [
+            axis
+            for axis in transfer_function.ensemble_axes_metadata
+            if isinstance(axis, abtem.core.axes.EnergyAxis)
+        ]
+        assert axis.weights == (0.2, 0.7, 0.1)
+        assert axis._ensemble_mean
+        # identical to the axis of a wave function with the same energy spread
+        wave_axis = PlaneWave(energy=energy).ensemble_axes_metadata[0]
+        assert axis == wave_axis
+
+
 def test_reduction_over_all_axes_warns_for_weighted_axes():
     dist = distributions.from_values(
         ASYM_VALUES, weights=ASYM_WEIGHTS, ensemble_mean=False
@@ -647,10 +719,18 @@ def test_weighted_and_unweighted_axes_reduced_together(lazy, device):
     reduced = images.reduce_ensemble()
     assert reduced.is_lazy == lazy
 
+    # The oracle sums the data as the device holds it: Metal stores this
+    # float64 host array in float32, and that rounding is not under test.
+    stored = _to_numpy(array)
     reference = np.einsum(
-        "i,j,k,ijklm->lm", w1 / w1.sum(), np.full(2, 0.5), w3 / w3.sum(), host
+        "i,j,k,ijklm->lm",
+        w1 / w1.sum(),
+        np.full(2, 0.5),
+        w3 / w3.sum(),
+        stored.astype(np.float64),
     )
-    _assert_close_to(reduced.array, reference, rtol=1e-12)
+    rtol = 1e-12 if stored.dtype == np.float64 else 1e-6
+    _assert_close_to(reduced.array, reference, rtol=rtol)
 
 
 def test_visualization_range_sum_applies_weights():
@@ -687,9 +767,11 @@ def test_visualization_range_sum_applies_weights():
     )
 
 
-@pytest.mark.parametrize("max_batch", [1, 2, "auto"])
-@pytest.mark.parametrize("lazy", [True, False])
-def test_zero_weight_members(max_batch, lazy):
+# An eager build ignores max_batch, so it runs once.
+@pytest.mark.parametrize(
+    "lazy, max_batch", [(True, 1), (True, 2), (True, "auto"), (False, "auto")]
+)
+def test_zero_weight_members(lazy, max_batch):
     # Zero-weight members are legal (empty bins of a measured spectrum or a
     # histogrammed spread). A lazy build divides the distribution into blocks, and
     # a block holding only zero-weight members must not be rejected as an

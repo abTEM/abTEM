@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from abtem import distributions
 from abtem.transfer import CTF
@@ -19,10 +20,25 @@ def _assert_reduced_probe_normalized(defocus):
     assert np.allclose(reduced.array.sum().compute(), 1.0)
 
 
-def test_gaussian_distribution_normalized():
-    _assert_reduced_probe_normalized(
-        distributions.gaussian(1.0, num_samples=11, center=3)
-    )
+# One factory per profile; each computes its weights in its own code.
+_PROFILES = {
+    "gaussian": lambda **kw: distributions.gaussian(1.0, **kw),
+    "lorentzian": lambda **kw: distributions.lorentzian(1.0, **kw),
+    "voigtian": lambda **kw: distributions.voigtian(1.0, 0.5, **kw),
+    "pseudo_voigtian": lambda **kw: distributions.pseudo_voigtian(
+        1.0, 0.5, eta=0.4, **kw
+    ),
+}
+
+
+def test_distribution_normalized():
+    # The profiles differ only in their weights; the reduction checked here is
+    # one code path, so they are looped over rather than parametrized.
+    for name, factory in _PROFILES.items():
+        try:
+            _assert_reduced_probe_normalized(factory(num_samples=21, center=3))
+        except AssertionError as error:
+            raise AssertionError(name) from error
 
 
 def test_focal_series_with_incoherent_spread():
@@ -90,3 +106,62 @@ def test_focal_series_with_incoherent_spread():
         # the axis is labelled C10 = -defocus
         assert reduced.ensemble_axes_metadata[0].values == tuple(-focal_series_values)
         np.testing.assert_allclose(reduced.array, ref, rtol=0, atol=1e-5 * ref.max())
+
+
+@pytest.mark.parametrize("name", ["lorentzian", "voigtian", "pseudo_voigtian"])
+def test_distribution_shape(name):
+    dist = _PROFILES[name](num_samples=15)
+    assert dist.shape == (15,)
+    assert len(dist.values) == 15
+    assert len(dist.weights) == 15
+    # peak at center (symmetric profiles)
+    center_idx = len(dist.values) // 2
+    assert dist.weights[center_idx] == dist.weights.max()
+
+    dist = _PROFILES[name](num_samples=11, dimension=2)
+    assert dist.dimensions == 2
+    assert dist.shape == (11, 11)
+
+
+def _gaussian(values, sigma=1.5):
+    return np.exp(-0.5 * values**2 / sigma**2)
+
+
+def _lorentzian(values, gamma=1.5):
+    return 1.0 / (1.0 + (values / gamma) ** 2)
+
+
+@pytest.mark.parametrize(
+    "factory, profile",
+    [
+        # voigtian takes its own branch for a zero width
+        (lambda: distributions.voigtian(1.5, 0.0, num_samples=31), _gaussian),
+        (lambda: distributions.voigtian(0.0, 1.5, num_samples=31), _lorentzian),
+        # pseudo_voigtian mixes the two with eta
+        (
+            lambda: distributions.pseudo_voigtian(1.5, 1.0, eta=0.0, num_samples=31),
+            _gaussian,
+        ),
+        (
+            lambda: distributions.pseudo_voigtian(1.0, 1.5, eta=1.0, num_samples=31),
+            _lorentzian,
+        ),
+    ],
+    ids=["voigt_gamma0", "voigt_sigma0", "pseudo_eta0", "pseudo_eta1"],
+)
+def test_pure_limits(factory, profile):
+    # The weights must be proportional to the pure profile at the sampled points
+    # (probability weights sum to one).
+    dist = factory()
+    expected = profile(dist.values)
+    expected /= expected.sum()
+    assert np.allclose(dist.weights, expected, atol=1e-6)
+
+
+
+
+def test_both_widths_zero_raises():
+    with pytest.raises(ValueError, match="non-zero"):
+        distributions.voigtian(0.0, 0.0, num_samples=11)
+    with pytest.raises(ValueError, match="non-zero"):
+        distributions.pseudo_voigtian(0.0, 0.0, eta=0.5, num_samples=11)

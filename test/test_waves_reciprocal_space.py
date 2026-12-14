@@ -3,14 +3,17 @@
 import dask.array as da
 import numpy as np
 import pytest
-from utils import gpu
+from utils import devices
 
 from abtem.core.axes import OrdinalAxis
 from abtem.core.backend import asnumpy
 from abtem.detectors import AnnularDetector
 from abtem.waves import Waves
 
-devices = pytest.mark.parametrize("device", ["cpu", gpu])
+
+def _shared_fft_diffraction_patterns(waves):
+    with waves._share_diffraction_pattern_fft():
+        return waves.diffraction_patterns(max_angle=None)
 
 
 def _downsampled_in_real_space(waves):
@@ -27,6 +30,7 @@ MEASUREMENTS = {
     "complex_unshifted_diffraction_patterns": lambda waves: waves.diffraction_patterns(
         max_angle=None, return_complex=True, fftshift=False
     ),
+    "shared_fft_diffraction_patterns": _shared_fft_diffraction_patterns,
     "unnormalized_complex_diffraction_patterns": lambda waves: waves.diffraction_patterns(
         max_angle=None, return_complex=True, fftshift=False, renormalize=False
     ),
@@ -38,7 +42,7 @@ MEASUREMENTS = {
 def _real_space_waves(lazy):
     # three waves on a 16 x 20 grid, so the batch and both grid axes differ in size;
     # amplitudes in [0.5, 1.5] and phases away from the branch cut keep the phase
-    # comparison well conditioned
+    # comparison well conditioned; single precision, the only one Metal stores
     rng = np.random.default_rng(0)
     shape = (3, 16, 20)
     psi = rng.uniform(0.5, 1.5, shape) * np.exp(1j * rng.uniform(-2.5, 2.5, shape))
@@ -64,9 +68,17 @@ def test_unnormalized_diffraction_patterns_do_not_share_memory_with_the_waves():
     assert np.allclose(patterns.array, expected.array, rtol=0, atol=atol)
 
 
+# the lazy path computes its patterns block by block, without the shared FFT
+CASES = [
+    (measurement, lazy)
+    for measurement in MEASUREMENTS
+    for lazy in (False, True)
+    if not (lazy and measurement == "shared_fft_diffraction_patterns")
+]
+
+
 @devices
-@pytest.mark.parametrize("lazy", [False, True])
-@pytest.mark.parametrize("measurement", list(MEASUREMENTS))
+@pytest.mark.parametrize("measurement, lazy", CASES)
 def test_reciprocal_space_waves_measure_as_real_space_waves(measurement, lazy, device):
     real = _real_space_waves(lazy).copy_to_device(device)
     reciprocal = real.ensure_reciprocal_space()

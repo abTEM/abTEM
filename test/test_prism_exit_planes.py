@@ -11,21 +11,14 @@ place changes the shape or the values.
 import numpy as np
 import pytest
 from ase.build import bulk
-from utils import gpu
+from utils import assert_array_objects_equal, devices
 
 import abtem
 from abtem import distributions
 from abtem.core.axes import ThicknessAxis
-from abtem.core.backend import asnumpy
 from abtem.potentials.iam import PotentialArray
 
-devices = pytest.mark.parametrize("device", ["cpu", gpu])
-
 ATOMS = bulk("Si", cubic=True) * (1, 1, 2)
-
-# float32 round-off of two different reduction orders: the largest difference
-# over these cases is 9.6e-7 of the maximum
-TOLERANCE = 1e-5
 
 
 def _potential(frozen_phonons=None, device="cpu"):
@@ -36,7 +29,7 @@ def _potential(frozen_phonons=None, device="cpu"):
         )
     # 6 slices, exit planes at the entrance and after every second slice
     potential = abtem.Potential(
-        atoms, gpts=64, slice_thickness=2, exit_planes=2, device=device
+        atoms, gpts=64, num_slices=6, exit_planes=2, device=device
     )
     assert len(potential.exit_planes) == 4
     return potential
@@ -58,31 +51,9 @@ def _scan(potential):
     )
 
 
-def _host(measurement):
-    measurement = measurement.to_cpu()
-    if measurement.is_lazy:
-        measurement = measurement.compute()
-    return measurement
-
-
-def _assert_matches(measured, expected):
-    """Type, shape, axes metadata and values (to float32 round-off) agree."""
-    measured = measured if isinstance(measured, list) else [measured]
-    expected = expected if isinstance(expected, list) else [expected]
-    assert len(measured) == len(expected)
-    expected = [_host(e) for e in expected]
-    atol = TOLERANCE * max(float(np.abs(e.array).max()) for e in expected)
-
-    for a, b in zip(measured, expected):
-        a = _host(a)
-        assert type(a) is type(b), f"{type(a).__name__} vs {type(b).__name__}"
-        assert a.shape == b.shape, f"shape {a.shape} vs {b.shape}"
-        assert len(a.ensemble_axes_metadata) == len(b.ensemble_axes_metadata)
-        for axis_a, axis_b in zip(a.ensemble_axes_metadata, b.ensemble_axes_metadata):
-            assert axis_a == axis_b, f"{axis_a!r} != {axis_b!r}"
-        np.testing.assert_allclose(
-            asnumpy(a.array), asnumpy(b.array), rtol=TOLERANCE, atol=atol
-        )
+def _max_abs(measurements):
+    measurements = measurements if isinstance(measurements, list) else [measurements]
+    return max(float(np.abs(m.to_cpu().array).max()) for m in measurements)
 
 
 @pytest.mark.parametrize("lazy", [True, False])
@@ -116,11 +87,12 @@ def test_prism_exit_planes_match_multislice(
         expected = expected.compute()
         measured = measured.compute()
 
-    planes = (2, 4) if frozen_phonons is False else (4,)
-    annular = measured[0] if pixelated else measured
-    assert annular.shape == planes + (3, 5)
-    assert isinstance(annular.ensemble_axes_metadata[len(planes) - 1], ThicknessAxis)
-    _assert_matches(measured, expected)
+    # float32 round-off of two different reduction orders: the largest
+    # difference over these cases is 1.2e-6 of the maximum
+    tolerance = 1e-5
+    assert_array_objects_equal(
+        measured, expected, rtol=tolerance, atol=tolerance * _max_abs(expected)
+    )
 
 
 @pytest.mark.parametrize("lazy", [True, False])
@@ -152,7 +124,10 @@ def test_prism_exit_planes_with_a_ctf_series_match_multislice(
         measured = measured.compute()
 
     assert measured.shape == (2, 4, 6, 3, 5)
-    _assert_matches(measured, expected)
+    tolerance = 1e-5
+    assert_array_objects_equal(
+        measured, expected, rtol=tolerance, atol=tolerance * _max_abs(expected)
+    )
 
 
 @pytest.mark.parametrize("lazy", [True, False])
@@ -180,7 +155,7 @@ def test_prism_exit_planes_match_truncated_potentials(lazy, frozen_phonons):
         if frozen_phonons is not None
         else ATOMS
     )
-    whole = abtem.Potential(configurations, gpts=64, slice_thickness=2).build(
+    whole = abtem.Potential(configurations, gpts=64, num_slices=6).build(
         lazy=False
     )
     slices = np.asarray(whole.array)
@@ -221,10 +196,7 @@ def test_prism_exit_planes_match_truncated_potentials(lazy, frozen_phonons):
     expected = expected[0] if frozen_phonons is None else expected
 
     np.testing.assert_allclose(
-        measured.array,
-        expected,
-        rtol=TOLERANCE,
-        atol=TOLERANCE * np.abs(expected).max(),
+        measured.array, expected, rtol=1e-5, atol=1e-5 * np.abs(expected).max()
     )
 
 
@@ -261,21 +233,92 @@ def test_s_matrix_build_lazy_equals_eager_with_exit_planes():
 
 @pytest.mark.parametrize("lazy", [True, False])
 @pytest.mark.parametrize("frozen_phonons", [None, False])
-def test_s_matrix_array_reduce_with_exit_planes_matches_multislice(
+def test_multi_energy_build_with_exit_planes_stacks_the_single_energy_builds(
     lazy, frozen_phonons
 ):
-    # the reduction of a built S-matrix, without SMatrix.reduce around it
+    # The energies have different plane-wave sets (29 at 80 keV, 37 at
+    # 100 keV); each single-energy build sits at its own wave vectors in the
+    # union, after the potential-ensemble and exit-plane axes.
     potential = _potential(frozen_phonons)
-    s_matrix = _s_matrix(potential)
-    scan = _scan(potential)
-    detector = abtem.AnnularDetector(30, 90)
+    energies = (80e3, 100e3)
+    built = abtem.SMatrix(
+        potential=potential,
+        energy=list(energies),
+        semiangle_cutoff=20,
+        interpolation=1,
+        downsample=False,
+    ).build(lazy=lazy)
 
-    expected = s_matrix.dummy_probes().scan(
-        potential=potential, scan=scan, detectors=detector, lazy=False
+    assert built.array.shape == (2,) + potential.ensemble_shape + (4, 37, 64, 64)
+    array = built.copy().compute().array
+    assert array.shape == built.array.shape
+    union = {tuple(q): i for i, q in enumerate(np.asarray(built.wave_vectors))}
+
+    for i, energy in enumerate(energies):
+        single = _s_matrix(potential, energy=energy).build(lazy=False)
+        indices = [union[tuple(q)] for q in np.asarray(single.wave_vectors)]
+        np.testing.assert_array_equal(array[i][..., indices, :, :], single.array)
+
+
+@pytest.mark.parametrize("lazy", [True, False])
+def test_multi_energy_prism_exit_planes_match_multislice(lazy):
+    potential = _potential()
+    scan = _scan(potential)
+    energies = (80e3, 100e3)
+    s_matrix = abtem.SMatrix(
+        potential=potential,
+        energy=list(energies),
+        semiangle_cutoff=20,
+        interpolation=1,
+        downsample=False,
     )
-    measured = s_matrix.build(lazy=lazy).reduce(scan=scan, detectors=detector)
+    measured = s_matrix.scan(
+        scan=scan, detectors=abtem.AnnularDetector(30, 90), lazy=lazy
+    )
     if lazy:
         measured = measured.compute()
 
-    assert measured.shape == potential.ensemble_shape + (4, 3, 5)
-    _assert_matches(measured, expected)
+    assert measured.shape == (2, 4, 3, 5)
+    for i, energy in enumerate(energies):
+        probe = abtem.SMatrix(
+            potential=potential,
+            energy=energy,
+            semiangle_cutoff=20,
+            interpolation=1,
+            downsample=False,
+        ).dummy_probes()
+        expected = probe.scan(
+            potential=potential,
+            scan=scan,
+            detectors=abtem.AnnularDetector(30, 90),
+            lazy=False,
+        )
+        np.testing.assert_allclose(
+            measured.array[i],
+            expected.array,
+            rtol=1e-5,
+            atol=1e-5 * np.abs(expected.array).max(),
+        )
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda s, scan: s.build(lazy=False),
+        lambda s, scan: s.build(lazy=True),
+        lambda s, scan: s.scan(scan=scan, lazy=False),
+        lambda s, scan: s.scan(scan=scan, lazy=True),
+    ],
+    ids=["build-eager", "build-lazy", "scan-eager", "scan-lazy"],
+)
+def test_upsample_refuses_exit_planes(call):
+    potential = _potential()
+    s_matrix = abtem.SMatrix(
+        potential=potential,
+        energy=100e3,
+        semiangle_cutoff=20,
+        interpolation=2,
+        upsample=True,
+    )
+    with pytest.raises(NotImplementedError, match="exit plane"):
+        call(s_matrix, _scan(potential))

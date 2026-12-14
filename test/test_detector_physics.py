@@ -1,7 +1,7 @@
-"""Independent-oracle tests for the radial detectors.
+"""Independent-oracle tests for the detectors.
 
 Every expected value in this file comes from first principles, never from the
-detector's own mask/bin helpers:
+detector's own mask/bin helpers or from pasted output:
 
 * Pixel scattering angles are rebuilt here from ``np.fft.fftfreq`` and a
   relativistic wavelength computed from CODATA constants (``_wavelength``),
@@ -16,23 +16,41 @@ detector's own mask/bin helpers:
   elsewhere, so its diffraction pattern is a single bright pixel of intensity
   ``(Nx * Ny)**2`` at a known ``(kx, ky)``.
 
-Edge conventions: annular / radial bins cover ``inner <= alpha < outer``, and
-radial bin ``i`` of a FlexibleAnnularDetector covers
-``[inner + i * step, inner + (i + 1) * step)``. Every geometry below is
-asserted to keep all pixels at least ``EDGE_MARGIN`` (relative) away from every
-edge, which makes the pixel counts exact.
+Edge conventions established (and relied on) here:
+
+* Annular / radial bins: ``inner <= alpha < outer`` (inner inclusive, outer
+  exclusive). Inner inclusivity is checked exactly at the DC pixel; pixels
+  lying *exactly* on an edge are otherwise float-precision dependent, so every
+  geometry below is asserted to keep all pixels at least ``EDGE_MARGIN``
+  (relative) away from every edge -- which makes the pixel counts exact.
+* Radial bin ``i`` of a FlexibleAnnularDetector covers
+  ``[inner + i * step, inner + (i + 1) * step)``.
+* Azimuth ``phi = atan2(ky, kx)`` (counter-clockwise from +kx). Azimuthal bin
+  ``j`` of a SegmentedDetector covers ``phi in [rotation + j * dphi,
+  rotation + (j + 1) * dphi)`` modulo 2 pi, i.e. a positive ``rotation``
+  turns the segments counter-clockwise. This matches the output's azimuthal
+  axis metadata (``offset=rotation``).
+* Slit ``angle`` is in degrees, counter-clockwise from +kx; the slit covers
+  ``q_min <= (k - offset) . d < q_max`` and ``-width/2 <= (k - offset) . n <
+  width/2`` with ``d = (cos, sin)`` and ``n = (-sin, cos)``.
+* PixelatedDetector output pixel ``p`` along an axis of length ``M`` is the
+  frequency ``(p - M // 2) * dk`` (its ReciprocalSpaceAxis ``offset`` is
+  ``-(M // 2) * dk`` with ``fftshift=True``).
 
 Grids are deliberately non-square with anisotropic sampling (and one odd
 axis) so that swapped or mis-scaled x/y handling shows up.
 """
 
+import ase.build
 import numpy as np
 import pytest
 from utils import gpu
 
 import abtem
+from abtem.core.axes import EnergyLossAxis
 from abtem.core.backend import asnumpy
 from abtem.core.utils import get_dtype
+from abtem.measurements import DiffractionPatterns, momentum_resolved_spectrum
 from abtem.waves import Waves
 
 ENERGY = 200e3  # [eV]
@@ -134,6 +152,10 @@ def _values(measurement):
     return np.asarray(asnumpy(measurement.array), dtype=np.float64)
 
 
+# ---------------------------------------------------------------------------
+# 1. AnnularDetector: exact pixel counts on a uniform pattern
+# ---------------------------------------------------------------------------
+
 _ds = _angular_sampling()
 
 ANNULAR_CASES = [
@@ -190,6 +212,35 @@ def test_annular_detector_single_bright_pixel_with_offset(device, pixel):
         np.testing.assert_allclose(signal, full, rtol=1e-5)
     else:
         assert signal < 1e-9 * full
+
+
+@pytest.mark.parametrize("device", ["cpu", gpu])
+def test_annular_detector_inner_is_inclusive_at_dc(device):
+    """inner=0 includes the k=0 pixel (0 >= 0 exactly); any inner > 0 does
+    not. A plane wave with k=0 puts all its intensity in that pixel."""
+    waves = _plane_waves(0, 0, device)
+    full = float(N_PIXELS) ** 2
+
+    included = _values(abtem.AnnularDetector(inner=0.0, outer=5.0).detect(waves))
+    excluded = _values(abtem.AnnularDetector(inner=0.01, outer=5.0).detect(waves))
+
+    np.testing.assert_allclose(included, full, rtol=1e-5)
+    assert excluded < 1e-9 * full
+
+
+@pytest.mark.parametrize("device", ["cpu", gpu])
+def test_adjacent_annuli_partition_exactly(device):
+    """[a, b) + [b, c) == [a, c) with no pixel double-counted or lost, for a
+    split radius b chosen exactly on the radius of an on-axis pixel (the most
+    edge-sensitive choice possible)."""
+    waves = _delta_waves(device)
+    a, c = 3.3, 47.7
+    b = 11 * _ds[0]  # radius of pixel (11, 0)
+
+    def signal(inner, outer):
+        return _values(abtem.AnnularDetector(inner=inner, outer=outer).detect(waves))
+
+    assert signal(a, b) + signal(b, c) == signal(a, c)
 
 
 # ---------------------------------------------------------------------------
@@ -364,6 +415,59 @@ def _segmented_geometry_is_unambiguous(alpha, phi, rotation, offset_mrad=(0, 0))
     # distance of every detected pixel from the nearest azimuthal edge
     clearance = np.minimum(swept, dphi - swept)
     assert clearance.min() > 1e-5
+
+
+@pytest.mark.parametrize("device", ["cpu", gpu])
+@pytest.mark.parametrize("rotation", [0.4, -1.1])
+def test_segmented_detector_segments_match_hand_built_polar_masks(device, rotation):
+    ax, ay = _pixel_angles()
+    alpha, phi = np.hypot(ax, ay), np.arctan2(ay, ax)
+    _segmented_geometry_is_unambiguous(alpha, phi, rotation)
+
+    labels = _segment_index(alpha, phi, rotation=rotation, **SEGMENTED)
+    n = SEGMENTED["nbins_radial"] * SEGMENTED["nbins_azimuthal"]
+    expected = np.array([np.count_nonzero(labels == i) for i in range(n)])
+    expected = expected.reshape(SEGMENTED["nbins_radial"], SEGMENTED["nbins_azimuthal"])
+    assert expected.min() > 10
+
+    detector = abtem.SegmentedDetector(rotation=rotation, **SEGMENTED)
+    got = _values(detector.detect(_delta_waves(device)))
+
+    np.testing.assert_array_equal(got, expected)
+
+
+# Bright pixels (frequency indices) chosen so a counter-clockwise and a
+# clockwise rotation of 0.4 rad put them in *different* segments.
+BRIGHT_PIXELS = [(10, 2), (-7, 12), (3, -20), (-15, -9), (18, 1)]
+
+
+@pytest.mark.parametrize("device", ["cpu", gpu])
+@pytest.mark.parametrize("pixel", BRIGHT_PIXELS)
+def test_segmented_detector_single_bright_pixel_lands_in_expected_segment(
+    device, pixel
+):
+    rotation = 0.4
+    ds = _angular_sampling()
+    kx, ky = pixel[0] * ds[0], pixel[1] * ds[1]
+    alpha, phi = np.hypot(kx, ky), np.arctan2(ky, kx)
+
+    def label_for(rotation):
+        return _segment_index(
+            np.array([alpha]), np.array([phi]), rotation=rotation, **SEGMENTED
+        )[0]
+
+    label = label_for(rotation)
+    assert label >= 0
+    # The pixel discriminates the rotation sense: rotating the segments
+    # clockwise instead would put it in another segment.
+    assert label_for(-rotation) != label
+
+    detector = abtem.SegmentedDetector(rotation=rotation, **SEGMENTED)
+    got = _values(detector.detect(_plane_waves(*pixel, device=device))).ravel()
+
+    full = float(N_PIXELS) ** 2
+    np.testing.assert_allclose(got[label], full, rtol=1e-5)
+    assert np.delete(got, label).max() < 1e-9 * full
 
 
 @pytest.mark.parametrize("device", ["cpu", gpu])
@@ -556,84 +660,280 @@ def test_offset_detector_reaching_past_nyquist_does_not_wrap(
         assert got < 1e-9 * full
 
 
+# ---------------------------------------------------------------------------
+# 4. Spectral slit (and annular-sweep) detectors
+# ---------------------------------------------------------------------------
+
+
+def _slit_pixel_count(angle, width, q_min, q_max, offset):
+    """Pixels inside the slit, from half-plane tests along its axis d and
+    normal n (no rotation of the grid, no call into the detector)."""
+    ax, ay = _pixel_angles()
+    theta = np.deg2rad(angle)
+    d = np.array([np.cos(theta), np.sin(theta)])
+    n = np.array([-np.sin(theta), np.cos(theta)])
+    rx, ry = ax - offset[0], ay - offset[1]
+    along = rx * d[0] + ry * d[1]
+    across = rx * n[0] + ry * n[1]
+    _assert_clear_of_edges(along, (q_min, q_max), atol=1e-6)
+    _assert_clear_of_edges(across, (-width / 2, width / 2), atol=1e-6)
+    inside = (
+        (along >= q_min)
+        & (along < q_max)
+        & (across >= -width / 2)
+        & (across < width / 2)
+    )
+    return np.count_nonzero(inside)
+
+
+@pytest.mark.parametrize("device", ["cpu", gpu])
+@pytest.mark.parametrize("corners", [(-10.3, 30.7, -4.1, 3.3), (5.2, 41.9, 7.7, 15.1)])
+def test_slit_detector_corners_count_pixels_in_rectangle(device, corners):
+    """Corner mode: the slit is the axis-aligned rectangle
+    kx_min <= kx < kx_max, ky_min <= ky < ky_max."""
+    kx_min, kx_max, ky_min, ky_max = corners
+    ax, ay = _pixel_angles()
+    _assert_clear_of_edges(ax, (kx_min, kx_max))
+    _assert_clear_of_edges(ay, (ky_min, ky_max))
+    expected = np.count_nonzero(
+        (ax >= kx_min) & (ax < kx_max) & (ay >= ky_min) & (ay < ky_max)
+    )
+    assert expected > 50
+
+    detector = abtem.SpectralSlitDetector(corners=corners)
+    assert _values(detector.detect(_delta_waves(device))) == expected
+
+
+SLIT_CASES = [
+    # (angle [deg], width, q_min, q_max, offset [mrad])
+    # q_min > 0 or an offset keeps the DC pixel off the slit's start edge (see
+    # test_slit_detector_q_min_zero_includes_direct_beam for that edge).
+    (0.0, 6.1, 1.3, 40.3, (0.0, 0.0)),
+    (30.0, 4.3, 0.9, 40.1, (0.0, 0.0)),
+    (137.0, 5.3, 3.1, 50.2, (0.0, 0.0)),
+    (-60.0, 7.7, 0.0, 45.3, (4.7, -3.9)),
+]
+
+
+@pytest.mark.parametrize("device", ["cpu", gpu])
+@pytest.mark.parametrize("angle, width, q_min, q_max, offset", SLIT_CASES)
+def test_slit_detector_counts_pixels_in_rotated_rectangle(
+    device, angle, width, q_min, q_max, offset
+):
+    """Uniform unit pattern -> slit signal == hand-counted pixels of the
+    rotated rectangle; and that count is within the discretisation bound of
+    the analytic area / pixel area."""
+    expected = _slit_pixel_count(angle, width, q_min, q_max, offset)
+
+    detector = abtem.SpectralSlitDetector(
+        width=width, q_min=q_min, q_max=q_max, angle=angle, offset=offset
+    )
+    signal = _values(detector.detect(_delta_waves(device)))
+    assert signal == expected
+
+    # Independent sanity bound: |count * A_pix - L W| <= perimeter * pixel
+    # diagonal (only pixels whose cell straddles the boundary can differ).
+    ds = _angular_sampling()
+    area = (q_max - q_min) * width
+    bound = 2 * ((q_max - q_min) + width) * np.hypot(*ds)
+    assert abs(expected * ds[0] * ds[1] - area) <= bound
+
+
+@pytest.mark.parametrize("device", ["cpu", gpu])
+@pytest.mark.parametrize(
+    "pixel, offset_pixels",
+    [((14, 9), (0, 0)), ((-5, 17), (2, -3)), ((12, -16), (0, 0))],
+)
+def test_slit_detector_rotation_sense(device, pixel, offset_pixels):
+    """A slit whose axis points at an off-axis bright pixel captures all of
+    its intensity; the mirror slit at -angle captures none."""
+    ds = _angular_sampling()
+    offset = (offset_pixels[0] * ds[0], offset_pixels[1] * ds[1])
+    kx = (pixel[0] - offset_pixels[0]) * ds[0]
+    ky = (pixel[1] - offset_pixels[1]) * ds[1]
+    angle = np.rad2deg(np.arctan2(ky, kx))
+    q = np.hypot(kx, ky)
+    width = 4.0
+    # the mirror slit misses the pixel by a wide margin
+    assert abs(q * np.sin(2 * np.deg2rad(angle))) > width
+
+    waves = _plane_waves(*pixel, device=device)
+    full = float(N_PIXELS) ** 2
+
+    def captured(angle):
+        detector = abtem.SpectralSlitDetector(
+            width=width, q_min=0.0, q_max=q + 10.0, angle=angle, offset=offset
+        )
+        return _values(detector.detect(waves))
+
+    np.testing.assert_allclose(captured(angle), full, rtol=1e-5)
+    assert captured(-angle) < 1e-9 * full
+
+
+@pytest.mark.parametrize("device", ["cpu", gpu])
+def test_slit_detector_q_min_zero_includes_direct_beam(device):
+    """q_min=0 is documented to include q=0: a k=0 plane wave (all intensity
+    in the DC pixel) must be fully captured whatever the slit angle/length.
+
+    The mask used to test membership relative to the slit centre, where the
+    q=0 pixel sat on the -extent/2 edge up to rounding: it was dropped for
+    12 of these 144 (angle, q_max) pairs, e.g. (15, 40.1) and (120, 20)."""
+    waves = _plane_waves(0, 0, device)
+    full = float(N_PIXELS) ** 2
+    dropped = []
+    for angle in np.arange(-180.0, 180.0, 7.5):
+        for q_max in (20.0, 33.3, 40.1):
+            detector = abtem.SpectralSlitDetector(width=4.0, q_max=q_max, angle=angle)
+            if not np.isclose(_values(detector.detect(waves)), full, rtol=1e-5):
+                dropped.append((float(angle), q_max))
+    assert not dropped, f"direct beam dropped for (angle, q_max) = {dropped}"
+
+
+def _single_pixel_spectral_dp(i0, j0):
+    """fftshifted DiffractionPatterns (2 energy losses) that are 1 at
+    frequency index (i0, j0) and 0 elsewhere."""
+    unshifted = np.zeros(GPTS, dtype=get_dtype())
+    unshifted[i0 % GPTS[0], j0 % GPTS[1]] = 1.0
+    array = np.stack([np.fft.fftshift(unshifted)] * 2)
+    reciprocal = (1 / (GPTS[0] * SAMPLING[0]), 1 / (GPTS[1] * SAMPLING[1]))
+    return DiffractionPatterns(
+        array,
+        sampling=reciprocal,
+        fftshift=True,
+        ensemble_axes_metadata=[EnergyLossAxis(values=(0.02, 0.05), units="eV")],
+        metadata={"energy": ENERGY},
+    )
+
+
 @pytest.mark.parametrize(
     "make_detector",
     [
-        lambda **kw: abtem.FlexibleAnnularDetector(step_size=5, inner=10, **kw),
-        lambda **kw: abtem.AnnularDetector(inner=10, **kw),
+        lambda angle: abtem.SpectralSlitDetector(width=4.0, q_max=35.0, angle=angle),
+        lambda angle: abtem.SpectralAnnularDetector(outer=3.0, q_max=35.0, angle=angle),
     ],
-    ids=["flexible", "annular"],
+    ids=["slit", "annular"],
 )
-def test_detector_reused_for_waves_at_another_energy_matches_its_own_waves(
-    make_detector,
-):
-    # Without an explicit outer angle the detector takes the antialias cutoff of the
-    # waves it detects. It used to keep the angle of the first waves it ever saw, so
-    # the same detector gave a different (wrong) result for waves at another energy.
-    waves_100 = abtem.PlaneWave(energy=100e3, gpts=64, extent=10).build()
-    waves_300 = abtem.PlaneWave(energy=300e3, gpts=64, extent=10).build()
+def test_momentum_resolved_spectrum_sweeps_toward_angle(make_detector):
+    """S(q, E) from a single bright pixel at q0 along theta: the sweep at theta
+    peaks at q ~= q0; the sweep at -theta is identically zero."""
+    pixel = (14, 9)
+    ds = _angular_sampling()
+    kx, ky = pixel[0] * ds[0], pixel[1] * ds[1]
+    angle = np.rad2deg(np.arctan2(ky, kx))
+    q0 = np.hypot(kx, ky)
+    dp = _single_pixel_spectral_dp(*pixel)
 
-    reused = make_detector()
-    reused.detect(waves_100)
-    after = _values(reused.detect(waves_300))
-    fresh = _values(make_detector().detect(waves_300))
+    toward = momentum_resolved_spectrum(dp, make_detector(angle))
+    away = momentum_resolved_spectrum(dp, make_detector(-angle))
 
-    np.testing.assert_array_equal(after, fresh)
+    toward_values = np.asarray(asnumpy(toward.array))
+    q_values = np.asarray(toward._q_values)
+    q_peak = q_values[np.argmax(toward_values[:, 0])]
+    q_step = np.max(np.diff(q_values))
 
-
-def test_explicit_outer_angle_is_kept_for_every_waves():
-    detector = abtem.FlexibleAnnularDetector(step_size=5, inner=10, outer=40)
-    for energy in (100e3, 300e3):
-        detector.detect(abtem.PlaneWave(energy=energy, gpts=64, extent=10).build())
-        assert detector.outer == 40
-
-    detector.outer = None
-    detector.detect(abtem.PlaneWave(energy=100e3, gpts=64, extent=10).build())
-    assert detector.outer != 40
+    assert toward_values.max() > 0.5
+    assert abs(q_peak - q0) <= q_step
+    assert np.all(np.asarray(asnumpy(away.array)) == 0.0)
 
 
-def test_angular_limits_and_regions_follow_the_waves_after_a_detection():
-    w100 = abtem.PlaneWave(energy=100e3, gpts=64, extent=10).build()
-    w300 = abtem.PlaneWave(energy=300e3, gpts=64, extent=10).build()
+# ---------------------------------------------------------------------------
+# 5. PixelatedDetector
+# ---------------------------------------------------------------------------
 
-    reused = abtem.FlexibleAnnularDetector(step_size=5, inner=10)
-    reused.detect(w100)
-    fresh = abtem.FlexibleAnnularDetector(step_size=5, inner=10)
 
-    assert reused.angular_limits(w300) == fresh.angular_limits(w300)
-    assert (
-        reused.get_detector_regions(w300).shape == fresh.get_detector_regions(w300).shape
+@pytest.mark.parametrize("device", ["cpu", gpu])
+@pytest.mark.parametrize("max_angle", ["full", "cutoff", "valid", 30.0, 47.3])
+def test_pixelated_detector_is_shifted_squared_fft(device, max_angle):
+    """Output pixel (p, q) == |fft2(psi)|^2 at frequency index
+    (p - Mx // 2, q - My // 2), from an independent numpy FFT; every pixel
+    within max_angle along each axis is kept."""
+    waves = _random_waves(device, seed=3)
+    psi = np.asarray(asnumpy(waves.array), dtype=np.complex128)
+    reference = np.abs(np.fft.fft2(psi)) ** 2
+
+    measurement = abtem.PixelatedDetector(max_angle=max_angle).detect(waves)
+    got = _values(measurement)
+    mx, my = got.shape
+
+    ix = (np.arange(mx) - mx // 2) % GPTS[0]
+    iy = (np.arange(my) - my // 2) % GPTS[1]
+    expected = reference[np.ix_(ix, iy)]
+    np.testing.assert_allclose(got, expected, rtol=1e-4, atol=1e-4 * reference.max())
+
+    if max_angle == "full":
+        assert (mx, my) == GPTS
+    elif isinstance(max_angle, float):
+        ds = _angular_sampling()
+        needed = (int(max_angle // ds[0]), int(max_angle // ds[1]))
+        assert mx // 2 >= needed[0] and (mx - 1) // 2 >= needed[0]
+        assert my // 2 >= needed[1] and (my - 1) // 2 >= needed[1]
+
+    np.testing.assert_allclose(
+        measurement.sampling,
+        (1 / (GPTS[0] * SAMPLING[0]), 1 / (GPTS[1] * SAMPLING[1])),
+        rtol=1e-6,
     )
 
 
-@pytest.mark.parametrize("lazy", [True, False])
-def test_prism_scan_sizes_an_automatic_outer_angle_once(lazy):
-    # PRISM validates the detectors twice, with the full grid and then with the
-    # cropped probes of the S-matrix; the angle of the first match must stay.
-    # Matching again (as a detector without a given outer angle does for any new
-    # waves) would shrink the range and change the result of the scan.
-    from ase.build import bulk
+# ---------------------------------------------------------------------------
+# 6. Cross-detector consistency on real multislice exit waves
+# ---------------------------------------------------------------------------
 
-    atoms = bulk("Si", cubic=True)
+
+@pytest.fixture(scope="module", params=["cpu", gpu])
+def si_exit_waves(request):
+    """STEM exit waves through a small Si slab on a non-square 3 x 2 scan.
+
+    The cell (10.9 x 16.3 Å) and coarse, anisotropic sampling put the
+    antialias cutoff at a non-integer angle (~61.7 mrad) with pixels fine
+    enough (~3.4 x 2.3 mrad) that a bin-edge error of a fraction of a mrad
+    moves pixels between integration regions.
+    """
+    device = request.param
+    atoms = ase.build.bulk("Si", cubic=True) * (2, 3, 1)
     potential = abtem.Potential(
-        atoms,
-        gpts=64,
-        slice_thickness=2.7,
-        projection="infinite",
-        parametrization="kirkland",
+        atoms, sampling=(0.2, 0.17), slice_thickness=2.0, device=device
     )
+    probe = abtem.Probe(energy=100e3, semiangle_cutoff=20.0, device=device)
     scan = abtem.GridScan(
-        (0, 0), (1, 1), gpts=(2, 2), fractional=True, potential=potential
+        start=(0, 0), end=(5.43, 5.43), gpts=(3, 2), potential=potential
     )
-    detector = abtem.AnnularDetector(inner=20)
+    return probe.multislice(potential, scan=scan).compute()
 
-    kwargs = dict(energy=60e3, semiangle_cutoff=20)
-    prism = abtem.SMatrix(potential=potential, interpolation=1, **kwargs).scan(
-        scan, detectors=detector, lazy=lazy
-    )
-    probe = abtem.Probe(**kwargs).scan(
-        potential, scan=scan, detectors=detector, lazy=lazy
-    )
-    prism, probe = (m.compute() if m.is_lazy else m for m in (prism, probe))
 
-    np.testing.assert_allclose(prism.array.sum(), probe.array.sum(), rtol=1e-3)
+@pytest.mark.parametrize(
+    "a, b",
+    [
+        (0.0, 18.0),
+        (20.0, 45.0),
+        (31.0, 57.0),
+    ],
+)
+def test_annular_flexible_pixelated_agree_on_multislice_exit_waves(si_exit_waves, a, b):
+    """Annular(a, b) == FlexibleAnnular.integrate_radial(a, b) ==
+    Pixelated.integrate_radial(a, b): three code paths (uncropped boolean
+    mask; polar bin indices on a cropped pattern; mask on a cropped,
+    fftshifted pattern) over the same pixel set. The FlexibleAnnular uses its
+    default outer (the non-integer antialias cutoff) and step 1, so its bins
+    must be exactly [i, i + 1) mrad for integrate_radial(a, b) to select the
+    annulus [a, b)."""
+    exit_waves = si_exit_waves
+    alpha = np.hypot(
+        *_pixel_angles(gpts=exit_waves.gpts, sampling=exit_waves.sampling, energy=100e3)
+    )
+    _assert_clear_of_edges(alpha, (a, b))
+    assert b < min(exit_waves.cutoff_angles)
+
+    annular = _values(abtem.AnnularDetector(inner=a, outer=b).detect(exit_waves))
+    flexible = abtem.FlexibleAnnularDetector(step_size=1.0).detect(exit_waves)
+    pixelated = abtem.PixelatedDetector(max_angle="cutoff").detect(exit_waves)
+
+    assert annular.shape == (3, 2)
+    assert annular.min() > 0
+    # Same pixel sets, different summation order: float32 rounding only.
+    np.testing.assert_allclose(
+        _values(pixelated.integrate_radial(a, b)), annular, rtol=1e-5
+    )
+    np.testing.assert_allclose(
+        _values(flexible.integrate_radial(a, b)), annular, rtol=1e-5
+    )

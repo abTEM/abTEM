@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import itertools
+import sys
 import warnings
 from abc import ABCMeta, abstractmethod
 from functools import partial
@@ -10,6 +11,7 @@ from typing import (
     Any,
     Callable,
     Iterable,
+    Literal,
     Optional,
     Sequence,
     SupportsFloat,
@@ -21,33 +23,48 @@ import dask.array as da
 import numpy as np
 from ase import Atoms
 from ase.cell import Cell
+import scipy.linalg  # type: ignore
 from scipy.linalg import expm as expm_scipy  # type: ignore
 from scipy.spatial.transform import Rotation  # type: ignore
 
 from abtem.array import ArrayObject
 from abtem.atoms import is_cell_orthogonal
+from abtem.bloch.band_chebyshev import (
+    band_is_faster,
+    chebyshev_degree,
+    gershgorin_bounds,
+    propagate_incident_beam,
+)
 from abtem.bloch.utils import (
     auto_detect_centering,
     calculate_g_vec,
     cell_bounds,
     excitation_errors,
     filter_reciprocal_space_vectors,
+    find_inversion_center,
     get_reflection_condition,
     make_hkl_grid,
     reciprocal_cell,
     reciprocal_space_gpts,
-    retrieve_structure_factor_values,
+    structure_factor_coupling_matrix,
+    validate_use_wave_eq,
 )
 from abtem.core import config
-from abtem.core.axes import AxisMetadata, NonLinearAxis, ThicknessAxis
-from abtem.core.backend import cp, get_array_module, validate_device
+from abtem.core.axes import AxisMetadata, EnergyAxis, NonLinearAxis, ThicknessAxis
+from abtem.core.backend import (
+    asnumpy,
+    cp,
+    emulates_float64,
+    get_array_module,
+    validate_device,
+)
 from abtem.core.chunks import Chunks, equal_sized_chunks, validate_chunks
 from abtem.core.complex import abs2, complex_exponential
 from abtem.core.constants import kappa
 from abtem.core.diagnostics import TqdmWrapper
-from abtem.core.energy import energy2sigma, energy2wavelength
+from abtem.core.energy import Accelerator, energy2sigma, energy2wavelength
 from abtem.core.ensemble import Ensemble, _wrap_with_array, unpack_blockwise_args
-from abtem.core.fft import fft_interpolate
+from abtem.core.fft import fft_interpolate, warn_if_slow_gpu_fft
 from abtem.core.grid import Grid
 from abtem.core.utils import CopyMixin, get_dtype
 from abtem.distributions import BaseDistribution, validate_distribution
@@ -56,7 +73,7 @@ from abtem.atoms import (
     validate_per_atom_property,
     validate_sigmas,
 )
-from abtem.measurements import IndexedDiffractionPatterns
+from abtem.measurements import DiffractionPatterns, IndexedDiffractionPatterns
 from abtem.parametrizations import Parametrization, validate_parametrization
 from abtem.potentials.iam import PotentialArray
 from abtem.slicing import _integrate_planes
@@ -64,10 +81,56 @@ from abtem.slicing import _integrate_planes
 if cp is not None:
     from abtem.bloch.matrix_exponential import expm as expm_cupy
 
-from abtem.waves import Waves, _normalize_with_deprecated_normalization
+from abtem.waves import Probe, Waves, _normalize_with_deprecated_normalization
 
 if TYPE_CHECKING:
-    pass
+    from abtem.scan import BaseScan
+
+
+class BlochWavePrecisionWarning(UserWarning):
+    """Bloch waves are being computed in single precision.
+
+    Filter it with ``warnings.filterwarnings("ignore",
+    category=BlochWavePrecisionWarning)`` once a float32 result has been checked
+    against a float64 one.
+    """
+
+
+# Messages already shown in this process. Python's own once-per-location
+# registry cannot do this job: it is invalidated whenever the warning filters
+# change, which abTEM (catch_warnings in ArrayObject) and dask do on every
+# call, so the warning would repeat for every call, energy, orientation and
+# dask block.
+_issued_precision_warnings: set[str] = set()
+
+
+def _warn_if_single_precision() -> None:
+    # The eigendecomposition and the propagation phases carry an absolute error
+    # of roughly 1e-7 to 3e-5 of the strongest beam in float32, growing with
+    # thickness and beam count (Si and Au, 490-850 beams, 1000-20000 Å). Beams
+    # above 1e-3 of the strongest agree with float64 to within about 2e-4
+    # relative, but a weaker reflection can be off by a large fraction of
+    # itself. The matrix exponential adds nothing: it is always taken in double.
+    if np.dtype(get_dtype()) != np.float32:
+        return
+
+    message = (
+        "Bloch waves are computed in single precision because the 'precision' "
+        "setting is 'float32'. On the CPU, beams "
+        "down to 1e-3 of the strongest typically agree with double precision to "
+        "within about 2e-4 relative; on a GPU, where the eigenproblem is also "
+        "solved in single precision, the error grows with thickness, to a few "
+        "1e-3 at several thousand Å. Weaker diffraction intensities may be "
+        "inaccurate, increasingly so for thick samples and many beams "
+        "(scattering matrices are exponentiated in double precision "
+        "regardless). Check the result against precision 'float64', e.g. with "
+        "abtem.config.set({'precision': 'float64'})."
+    )
+    if message in _issued_precision_warnings:
+        return
+
+    _issued_precision_warnings.add(message)
+    warnings.warn(message, BlochWavePrecisionWarning, stacklevel=3)
 
 
 def calculate_scattering_factors(
@@ -83,7 +146,7 @@ def calculate_scattering_factors(
 
     Parameters
     ----------
-    g_vec : np.ndarray
+    g_vec : numpy.ndarray
         Scattering vectors [1/Å]. Either Cartesian vectors with shape (N_g, 3), or
         plain magnitudes with shape (N_g,). Anisotropic Debye-Waller factors require
         shape (N_g, 3); passing magnitudes with anisotropic sigmas raises an error.
@@ -182,7 +245,7 @@ def calculate_structure_factors(
 
     Parameters
     ----------
-    hkl : np.ndarray
+    hkl : numpy.ndarray
         The reciprocal space vectors as Miller indices. Given as a (N, 3) array.
     atoms : Atoms
         The Atoms object.
@@ -201,7 +264,7 @@ def calculate_structure_factors(
 
     Returns
     -------
-    np.ndarray
+    numpy.ndarray
         The structure factors.
     """
 
@@ -229,7 +292,9 @@ def calculate_structure_factors(
             f_e * xp.exp(2.0j * np.pi * positions @ hkl),
             axis=0,
         )
-        / atoms.cell.volume
+        # A Python float, not ASE's np.float64: under NEP 50 a NumPy scalar
+        # widens a single-precision array to double.
+        / float(atoms.cell.volume)
     )
 
     return struct_factors
@@ -242,9 +307,9 @@ def structure_factor_1d_to_3d(
 
     Parameters
     ----------
-    structure_factor : np.ndarray
+    structure_factor : numpy.ndarray
         The structure factors as a 1D array.
-    hkl : np.ndarray
+    hkl : numpy.ndarray
         The reciprocal space vectors as Miller indices as a (N, 3) array. N must be the
         same as the length of the structure factor.
     gpts : tuple of ints
@@ -252,7 +317,7 @@ def structure_factor_1d_to_3d(
 
     Returns
     -------
-    np.ndarray
+    numpy.ndarray
         The 3D structure factors.
     """
     xp = get_array_module(structure_factor)
@@ -268,9 +333,9 @@ def structure_factor_to_potential(
 
     Parameters
     ----------
-    structure_factor : np.ndarray
+    structure_factor : numpy.ndarray
         The structure factors as a 1D array.
-    hkl : np.ndarray
+    hkl : numpy.ndarray
         The reciprocal space vectors as Miller indices as a (N, 3) array. N must be the
         same as the length of the structure factor.
     gpts : tuple of ints
@@ -278,17 +343,24 @@ def structure_factor_to_potential(
 
     Returns
     -------
-    np.ndarray
+    numpy.ndarray
         The potential.
     """
     xp = get_array_module(structure_factor)
     structure_factor = structure_factor_1d_to_3d(structure_factor, hkl, gpts)
+    # Deliberately xp.fft rather than abtem.core.fft.fftn: the FFTW backend
+    # behind that wrapper only ever transforms the trailing two axes, so it
+    # would silently turn this 3D transform into a 2D one on CPU. The slow-FFT
+    # diagnostic is requested explicitly instead -- this grid follows from
+    # g_max and the cell, so it is essentially never a fast length.
+    #
     # calculate_structure_factors uses the standard crystallographic convention
     # F(g) = sum_j f_j exp(+2pi i g.r_j), i.e. V(r) = sum_g F(g) exp(-2pi i g.r)
     # is the correct Fourier synthesis -- exactly numpy's forward transform
     # (fftn), not the inverse. Unlike ifftn, fftn carries no built-in 1/N
     # normalization, so (unlike the previous ifftn-based version) the result
     # must not be rescaled by the number of grid points.
+    warn_if_slow_gpu_fft(structure_factor, "fftn")
     potential = xp.fft.fftn(structure_factor)
     potential = potential / kappa
     potential -= potential.min()
@@ -378,10 +450,14 @@ class BaseStructureFactor(metaclass=ABCMeta):
         g_max: float,
         centering: str,
         *args: Any,
+        inversion_center: Optional[Sequence[float] | np.ndarray] = None,
         **kwargs: Any,
     ):
         self._centering = centering
-        self._hkl = hkl
+        self._inversion_center = (
+            None if inversion_center is None else np.asarray(inversion_center, float)
+        )
+        self._hkl = np.asarray(hkl, dtype=int)
         self._g_max = g_max
         super().__init__(*args, **kwargs)
 
@@ -428,6 +504,13 @@ class BaseStructureFactor(metaclass=ABCMeta):
         """The lattice centering."""
         return self._centering
 
+    @property
+    def inversion_center(self) -> Optional[np.ndarray]:
+        """A center of inversion symmetry in scaled coordinates, or None. The
+        Bloch-wave eigenproblem of a crystal with one is solved as a real symmetric
+        one (see :func:`abtem.bloch.utils.find_inversion_center`)."""
+        return self._inversion_center
+
     @abstractmethod
     def get_potential_3d(self) -> np.ndarray:
         """Calculate the 3D potential from the structure factors."""
@@ -464,7 +547,14 @@ class StructureFactor(BaseStructureFactor, CopyMixin):
     device : {'cpu', 'gpu'}
         Device to use for calculations. Can be 'cpu' or 'gpu'.
     centering : {'auto', 'P', 'I', 'A', 'B', 'C', 'F'}
-        Lattice centering.
+        Lattice centering, or several combined, such as 'FI' (see
+        `get_reflection_condition`). 'auto' detects it from the atoms.
+    inversion_center : 'auto', None or sequence of float
+        A center of inversion symmetry of the crystal in scaled coordinates. Its
+        Bloch-wave eigenproblem is then real symmetric, which is solved with half
+        the memory and several times faster than the complex one, with the same
+        result to rounding. 'auto' (default) detects it from the atoms (see
+        `find_inversion_center`); None solves the complex problem.
     """
 
     def __init__(
@@ -477,6 +567,7 @@ class StructureFactor(BaseStructureFactor, CopyMixin):
         cutoff: str = "taper",
         device: Optional[str] = None,
         centering: str = "auto",
+        inversion_center: Literal["auto"] | Sequence[float] | None = "auto",
     ):
         self._atoms = atoms
 
@@ -500,7 +591,23 @@ class StructureFactor(BaseStructureFactor, CopyMixin):
         self._parametrization = validate_parametrization(parametrization)
         self._device = validate_device(device)
 
-        super().__init__(hkl=hkl, g_max=g_max, centering=centering)
+        center: Optional[Sequence[float] | np.ndarray]
+        if isinstance(inversion_center, str):
+            if inversion_center != "auto":
+                raise ValueError(
+                    "inversion_center must be 'auto', None or a sequence of three "
+                    f"scaled coordinates, not {inversion_center!r}"
+                )
+            center = find_inversion_center(atoms, thermal_sigma, occupancy)
+        else:
+            center = inversion_center
+
+        super().__init__(
+            hkl=hkl,
+            g_max=g_max,
+            centering=centering,
+            inversion_center=center,
+        )
 
     @property
     def device(self) -> str:
@@ -583,7 +690,14 @@ class StructureFactor(BaseStructureFactor, CopyMixin):
                 device=self._device,
             )
 
-        return StructureFactorArray(array, self.hkl, self.atoms.cell, self.g_max)
+        return StructureFactorArray(
+            array,
+            self.hkl,
+            self.atoms.cell,
+            self.g_max,
+            centering=self._centering,
+            inversion_center=self._inversion_center,
+        )
 
     def get_potential_3d(self, lazy: bool = True) -> np.ndarray:
         """Calculate the 3D potential from the structure factors.
@@ -596,7 +710,7 @@ class StructureFactor(BaseStructureFactor, CopyMixin):
 
         Returns
         -------
-        np.ndarray
+        numpy.ndarray
             The 3D potential.
         """
         return self.build(lazy=lazy).get_potential_3d()
@@ -637,19 +751,26 @@ class StructureFactorArray(ArrayObject, BaseStructureFactor):
 
     Parameters
     ----------
-    array : np.ndarray
+    array : numpy.ndarray
         The structure factors as a 1D array.
-    hkl : np.ndarray
-        The reciprocal space vectors as Miller indices as a (N, 3) array. N must be the
-        same as the length of the structure factor.
-    cell : Cell
-        The unit cell.
+    hkl : array_like of int
+        The reciprocal space vectors as Miller indices as a (N, 3) array, stored as an
+        integer array. N must be the same as the length of the structure factor.
+    cell : Cell or array_like
+        The unit cell, stored as a Cell. A (3, 3) array or nested list is converted.
     g_max : float
         Maximum scattering vector length [1/Å].
+    centering : str
+        The lattice centering.
     ensemble_axes_metadata : list of AxisMetadata
         Metadata for the ensemble axes.
     metadata : dict
         Metadata for the ArrayObject.
+    inversion_center : sequence of float, optional
+        A center of inversion symmetry of the crystal in scaled coordinates, about
+        which the structure factors are real up to the phase exp(2 pi i g.t). If
+        given, the Bloch-wave eigenproblem is solved as a real symmetric one; it must
+        be a true center of these structure factors.
     """
 
     _base_dims = 1
@@ -663,6 +784,7 @@ class StructureFactorArray(ArrayObject, BaseStructureFactor):
         centering: str = "P",
         ensemble_axes_metadata: Optional[list[AxisMetadata]] = None,
         metadata: Optional[dict] = None,
+        inversion_center: Optional[Sequence[float] | np.ndarray] = None,
     ):
         if not array.shape[-1] == len(hkl):
             raise ValueError(
@@ -670,15 +792,13 @@ class StructureFactorArray(ArrayObject, BaseStructureFactor):
                 " of hkl vectors",
             )
 
-        if isinstance(cell, np.ndarray):
-            cell = Cell(cell)
-
-        self._cell = cell
+        self._cell = Cell.ascell(cell)
 
         super().__init__(
             hkl=hkl,
             g_max=g_max,
             centering=centering,
+            inversion_center=inversion_center,
             array=array,
             ensemble_axes_metadata=ensemble_axes_metadata,
             metadata=metadata,
@@ -714,7 +834,7 @@ class StructureFactorArray(ArrayObject, BaseStructureFactor):
 
         Returns
         -------
-        np.ndarray
+        numpy.ndarray
             The 3D structure factors.
         """
         if self.is_lazy:
@@ -736,7 +856,7 @@ class StructureFactorArray(ArrayObject, BaseStructureFactor):
 
         Returns
         -------
-        np.ndarray
+        numpy.ndarray
             The 3D potential.
         """
         if self.is_lazy:
@@ -783,14 +903,7 @@ class StructureFactorArray(ArrayObject, BaseStructureFactor):
             The projected potential.
         """
         if lazy is not None and lazy != self.is_lazy:
-            if lazy:
-                structure_factor = self.ensure_lazy()
-            else:
-                # `compute` works in place, so compute a new object to leave this one
-                # lazy.
-                kwargs = self._copy_kwargs(exclude=("array",))
-                kwargs["array"] = self.array
-                structure_factor = self.__class__(**kwargs).compute()
+            structure_factor = self.ensure_lazy() if lazy else self.ensure_computed()
             return structure_factor.get_projected_potential(
                 slice_thickness, sampling, gpts
             )
@@ -804,7 +917,7 @@ class StructureFactorArray(ArrayObject, BaseStructureFactor):
         extent = tuple(np.diag(self.cell)[:2])
 
         potential_3d = self.get_potential_3d()
-        depth = np.array(self.cell)[2, 2]
+        depth = float(np.array(self.cell)[2, 2])
         num_gpts_z = potential_3d.shape[-1]
         sampling_z = depth / num_gpts_z
 
@@ -882,7 +995,7 @@ def calculate_M_matrix(
 
     Parameters
     ----------
-    hkl : np.ndarray
+    hkl : numpy.ndarray
         The reciprocal space vectors as Miller indices. Given as a (N, 3) array.
     cell : Cell
         The unit cell.
@@ -891,7 +1004,7 @@ def calculate_M_matrix(
 
     Returns
     -------
-    np.ndarray
+    numpy.ndarray
         The M matrix.
     """
     g = hkl @ reciprocal_cell(cell)
@@ -904,23 +1017,50 @@ def _metric(
     hkl: np.ndarray,
     cell: np.ndarray | Cell,
     energy: float,
-    use_wave_eq: bool,
+    use_wave_eq: bool | Literal["exact"],
 ) -> np.ndarray:
     """Diagonal of M, the symmetrizing metric of the Bloch-wave eigenproblem.
 
-    The standard Bloch-wave equation (use_wave_eq=False; the Helmholtz equation with
-    only gamma**2 dropped) is the generalized eigenproblem
+    The standard Bloch-wave equation (use_wave_eq=False; the Helmholtz equation
+    with only gamma**2 dropped) is the generalized eigenproblem
 
         A C = 2 K gamma B C,   B = diag(1 + g_z / K),
 
     solved as the Hermitian problem (M A M) C' = 2 K gamma C' with
-    M = B**(-1/2) (calculate_M_matrix) and C = M C'. The wave-equation form
-    (use_wave_eq=True), the equation multislice solves, has gamma with the
-    constant coefficient 2 K instead: an ordinary Hermitian eigenproblem, M = 1.
+    M = B**(-1/2) (calculate_M_matrix) and C = M C'. The wave-equation forms
+    (use_wave_eq=True or "exact") -- the paraxial and non-paraxial equations
+    multislice solves -- have gamma with the constant coefficient 2 K instead:
+    an ordinary Hermitian eigenproblem, M = 1.
     """
     if use_wave_eq:
         return np.ones(len(hkl))
     return calculate_M_matrix(hkl, cell, energy)
+
+
+def _exclude_evanescent_beams(
+    mask: np.ndarray, hkl: np.ndarray, cell: np.ndarray | Cell, energy: float
+) -> np.ndarray:
+    """Drop the beams of `mask` that cannot propagate in the 'exact' form.
+
+    The non-paraxial excitation error has no real value for lambda |g_perp| >= 1:
+    such a beam is evanescent, as in exact multislice. Beam selection uses the
+    Ewald-sphere excitation error, which can admit these beams at low energies
+    with a large g_max; they are excluded with a warning instead of failing in
+    the structure matrix.
+    """
+    g = hkl @ reciprocal_cell(cell)
+    evanescent = mask & (
+        energy2wavelength(energy) * np.sqrt(g[:, 0] ** 2 + g[:, 1] ** 2) >= 1.0
+    )
+    if evanescent.any():
+        warnings.warn(
+            f"use_wave_eq='exact': {int(evanescent.sum())} of {int(mask.sum())} "
+            f"selected beams at {energy:g} eV have lambda * |g_perp| >= 1 and "
+            "cannot propagate (evanescent); they are excluded. Reduce g_max or "
+            "sg_max to select only propagating beams.",
+            stacklevel=4,
+        )
+    return mask & ~evanescent
 
 
 def calculate_structure_matrix(
@@ -930,18 +1070,19 @@ def calculate_structure_matrix(
     cell: Cell | np.ndarray,
     energy: float,
     gpts: tuple[int, int, int],
-    use_wave_eq: bool = False,
+    use_wave_eq: bool | Literal["exact"] = "exact",
+    inversion_center: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Calculate the structure matrix for a given set of reciprocal space vectors.
 
     Parameters
     ----------
-    structure_factor : np.ndarray
+    structure_factor : numpy.ndarray
         The structure factors as a 1D array.
-    hkl : np.ndarray
+    hkl : numpy.ndarray
         The reciprocal space vectors as Miller indices corresponding to the structure
         factors. Given as a (N, 3) array.
-    hkl_selected : np.ndarray
+    hkl_selected : numpy.ndarray
         The reciprocal space vectors as Miller indices for which the structure matrix is
         calculated. Given as a (N, 3) array.
     cell : Cell
@@ -950,54 +1091,165 @@ def calculate_structure_matrix(
         The energy of the electrons [eV].
     gpts : tuple of ints
         The number of grid points in the 3D structure factor.
-    use_wave_eq : bool
-        If True, the Bloch wave equation derived from the wave equation is used.
-        Otherwise standard Bloch wave is used.
+    use_wave_eq : bool or 'exact', optional
+        The form of the Bloch-wave equation. If 'exact' (default), the non-paraxial
+        wave equation solved by multislice with the default exact propagator,
+        ``FourierMultislice(order="exact")``; the most accurate form (converging to
+        exact multislice needs an `sg_max` large enough to include the beams whose
+        paraxial and exact excitation errors differ). If True, the paraxial wave
+        equation, matching ``FourierMultislice(order=1)``. If False, the standard
+        (textbook) Bloch-wave equation: the Helmholtz equation with the second
+        z-derivative of the Bloch-wave amplitudes dropped, with excitation errors
+        measured from the Ewald sphere. See
+        :func:`abtem.bloch.utils.excitation_errors`.
+    inversion_center : numpy.ndarray, optional
+        A center of inversion symmetry of the crystal in scaled coordinates (see
+        :func:`abtem.bloch.utils.find_inversion_center`). If given, the structure
+        matrix is that of the crystal moved to put the center at the origin, which
+        is real symmetric: D A D^H, with D = diag(exp(2 pi i g.t)). It has the real
+        dtype, half the memory of the complex matrix.
 
     Returns
     -------
-    np.ndarray
-        The structure matrix.
+    numpy.ndarray
+        The structure matrix, Fortran-ordered.
     """
     xp = get_array_module(structure_factor)
 
-    g = xp.asarray(calculate_g_vec(hkl_selected, cell))
+    g = calculate_g_vec(hkl_selected, cell)
     Mii = _metric(hkl_selected, cell, energy, use_wave_eq)
 
-    hkl_selected = np.asarray(hkl_selected)
-
-    gmh = hkl_selected[None] - hkl_selected[:, None]
-    gmh = gmh.reshape(-1, 3)
-
-    A = retrieve_structure_factor_values(structure_factor, hkl, gmh, gpts)
-    A = A.reshape((len(hkl_selected),) * 2)
-
-    # structure_factor_dict = {
-    #     (h, k, l): value for (h, k, l), value in zip(hkl, structure_factor)
-    # }
-    # A = np.array([structure_factor_dict[(h, k, l)] for h, k, l in gmh])
-    # A = A.reshape((len(hkl_selected),) * 2)
+    structure_factor = xp.asarray(structure_factor, dtype=get_dtype(complex=True))
+    A = structure_factor_coupling_matrix(
+        structure_factor, hkl, hkl_selected, gpts, inversion_center=inversion_center
+    )
 
     prefactor = energy2sigma(energy) / (kappa * energy2wavelength(energy) * np.pi)
 
-    Mii = xp.asarray(Mii)
-
-    A = A * (prefactor * Mii[None] * Mii[:, None])
-
-    sg = xp.asarray(excitation_errors(g, energy, use_wave_eq=use_wave_eq))
+    # The geometry is computed in double precision on the host and only then
+    # cast to the working precision: a float64 Mii or diagonal would otherwise
+    # widen a single-precision structure matrix to complex128.
+    sg = excitation_errors(g, energy, use_wave_eq=use_wave_eq)
     # M (2 K diag(s_g) + U) M: the diagonal carries M**2, like the off-diagonal
     # M_i M_j
-    diag = 2 * 1 / energy2wavelength(energy) * sg
-    diag *= Mii**2
+    diag = xp.asarray(
+        2 * 1 / energy2wavelength(energy) * sg * Mii**2, dtype=get_dtype()
+    )
+    Mii = xp.asarray(Mii, dtype=get_dtype())
+
+    # in place: no temporary copies of the matrix, and it stays Fortran-ordered
+    A *= prefactor
+    A *= Mii[None]
+    A *= Mii[:, None]
 
     xp.fill_diagonal(A, diag)
     return A
 
 
 def plane_wave_coefficients(hkl: np.ndarray, xp) -> np.ndarray:
-    array = np.all(hkl == [0, 0, 0], axis=1).astype(complex)
-    array = xp.asarray(array)
+    array = np.all(hkl == [0, 0, 0], axis=1)
+    array = xp.asarray(array, dtype=get_dtype(complex=True))
     return array
+
+
+# Apple's Accelerate returns the size of the real workspace of ZHEEVD, 1 + 5n + 2n^2,
+# as a single-precision number: above 2**24 (n = 2896) an odd size is rounded down,
+# below the minimum, and LAPACK refuses the call ("Illegal value in argument 10 of
+# internal zheevd" from SciPy, "Eigenvalues did not converge" from NumPy). That is
+# every even n from there on, and the real solver, with its double-precision
+# workspace, is not affected. The divide-and-conquer solver of the complex
+# Hermitian matrices of a Bloch-wave calculation of about 3000 beams is replaced
+# there by the one of ZHEEVR, whose workspace is 24n, and which was also 1.5-2
+# times faster than ZHEEVD on an Apple M2 (n = 1300: 0.60 against 0.87 s; n = 3233:
+# 12.5 against 22.7 s).
+_COMPLEX_EIGH_NEEDS_EVR = sys.platform == "darwin"
+
+
+def _eigh_evr(a: np.ndarray, overwrite_a: bool) -> tuple[np.ndarray, np.ndarray]:
+    """`_eigh` of a complex host matrix by ZHEEVR, in double precision whatever the
+    precision of `a`, as `numpy.linalg.eigh` solves it, with the results in the
+    precision of `a`."""
+    double = a.dtype == np.complex128
+    w, v = scipy.linalg.eigh(
+        a if double else a.astype(np.complex128),
+        lower=True,
+        overwrite_a=overwrite_a and double and a.flags.f_contiguous,
+        check_finite=False,
+        driver="evr",
+    )
+    return (w, v) if double else (w.astype(a.real.dtype), v.astype(a.dtype))
+
+
+# From this many beams the eigendecomposition on a ROCm GPU is slow enough to warn
+# about (measured from 1000 beams on an MI250X, see `_eigh`).
+_ROCM_EIGH_WARN_BEAMS = 1000
+_rocm_eigh_warned = False
+
+
+def _warn_if_rocm_eigh_is_slow(n: int) -> None:
+    # Once per process, as for the precision warning: the warning registry is
+    # invalidated by the filters abTEM and dask change on every call.
+    global _rocm_eigh_warned
+    if n < _ROCM_EIGH_WARN_BEAMS or _rocm_eigh_warned:
+        return
+    _rocm_eigh_warned = True
+    warnings.warn(
+        f"Diagonalizing the structure matrix of {n} beams on a ROCm GPU is slower than "
+        "on the CPU: CuPy's ROCm build solves it with rocSOLVER's QR-iteration "
+        "eigensolver, which took 9 s for 1000 beams and 193 s for 3000 on an MI250X, "
+        "35 to 55 times longer than LAPACK on a 12-core CPU. Compute on the CPU "
+        "device for this size.",
+        UserWarning,
+        stacklevel=3,
+    )
+
+
+def _eigh(a: np.ndarray, overwrite_a: bool = False) -> tuple[np.ndarray, np.ndarray]:
+    """The eigenvalues and eigenvectors of a Hermitian matrix, from its lower triangle.
+
+    With `overwrite_a`, a Fortran-ordered matrix is factorized in place, its memory
+    reused for the eigenvectors, where the backend allows: `numpy.linalg.eigh` and
+    `cupy.linalg.eigh` always copy the matrix first, which at the largest sizes is a
+    sixth of the peak memory on the GPU (the matrix, the copy and cuSOLVER's workspace,
+    which was about four matrices in the measurements of issue #632).
+
+    A single-precision matrix on the CPU is still copied: `numpy.linalg.eigh` solves
+    it in double precision, an order of magnitude more accurately than LAPACK's
+    single-precision solver, and the results do not change with this function.
+
+    On a ROCm GPU the solve goes through `cupy.linalg.eigh`, which copies the matrix and
+    reaches rocSOLVER's QR-iteration eigensolver through `cupyx.cusolver.syevj`:
+    accurate, but much slower than the host at 1000 to 3000 beams (60.8 s for 2000
+    beams on an MI250X, against 0.5 s for the host's eigenvalues alone), which
+    is why a warning is issued from 1000 beams.
+    """
+    xp = get_array_module(a)
+    if xp is np and _COMPLEX_EIGH_NEEDS_EVR and np.iscomplexobj(a):
+        return _eigh_evr(a, overwrite_a)
+    double = xp is np and a.dtype in (np.float64, np.complex128)
+    if overwrite_a and double and a.flags.f_contiguous:
+        return scipy.linalg.eigh(
+            a, lower=True, overwrite_a=True, check_finite=False, driver="evd"
+        )
+    # ROCm: the HIP binding of cupy has no syevd, so cupy.linalg.eigh itself goes
+    # through cupyx.cusolver.syevj, which copies the matrix.
+    if cp is not None and xp is cp and cp.cuda.runtime.is_hip:
+        _warn_if_rocm_eigh_is_slow(len(a))
+    if (
+        overwrite_a
+        and cp is not None
+        and xp is cp
+        and a.flags.f_contiguous
+        and not cp.cuda.runtime.is_hip
+    ):
+        try:
+            # the function behind cupy.linalg.eigh, which takes overwrite_a
+            from cupy.linalg._eigenvalue import _syevd  # type: ignore
+        except ImportError:
+            pass
+        else:
+            return _syevd(a, "L", True, overwrite_a=True)
+    return xp.linalg.eigh(a)
 
 
 def calculate_dynamical_scattering(
@@ -1006,15 +1258,18 @@ def calculate_dynamical_scattering(
     cell: np.ndarray | Cell,
     energy: float,
     thicknesses: float | Iterable[float],
-    use_wave_eq: bool = False,
+    use_wave_eq: bool | Literal["exact"] = "exact",
+    inversion_center: Optional[np.ndarray] = None,
+    overwrite_structure_matrix: bool = False,
+    solver: Optional[str] = None,
 ) -> np.ndarray:
     """Calculate the dynamical scattering given a structure matrix.
 
     Parameters
     ----------
-    structure_matrix : np.ndarray
+    structure_matrix : numpy.ndarray
         The structure matrix as a (N, N) array.
-    hkl : np.ndarray
+    hkl : numpy.ndarray
         The reciprocal space vectors as Miller indices. Given as a (N, 3) array.
     cell : Cell
         The unit cell.
@@ -1022,14 +1277,31 @@ def calculate_dynamical_scattering(
         The energy of the electrons [eV].
     thicknesses : sequence of floats
         The thicknesses of the sample [Å].
-    use_wave_eq : bool, optional
-        The form of the Bloch-wave equation the structure matrix was built for (see
-        :func:`calculate_structure_matrix`); decides the metric used to map its
-        eigenvectors back to beam amplitudes.
+    use_wave_eq : bool or 'exact', optional
+        The form of the Bloch-wave equation the structure matrix was built for
+        (see :func:`calculate_structure_matrix`; default 'exact'); decides the
+        metric used to map its eigenvectors back to beam amplitudes.
+    inversion_center : numpy.ndarray, optional
+        The inversion center the structure matrix was built for (see
+        :func:`calculate_structure_matrix`), whose phases D^H map the eigenvectors
+        of the real symmetric matrix back to the crystal. None if it was built
+        without one.
+    overwrite_structure_matrix : bool, optional
+        If True, the memory of a Fortran-ordered structure matrix, as
+        :func:`calculate_structure_matrix` returns, is reused for the eigenvectors
+        where the backend allows, destroying the matrix. Default is False.
+    solver : {'auto', 'eigh', 'band'}, optional
+        How the beam amplitudes are computed (default: the configuration key
+        ``bloch.solver``). 'eigh' diagonalizes the structure matrix. 'band' reduces it
+        to band form and expands the incident wave in Chebyshev polynomials of the
+        band matrix (see :mod:`abtem.bloch.band_chebyshev`): on a GPU, for thousands
+        of beams, it is several times faster, uses a quarter of the memory and is
+        more accurate in single precision; on the CPU it is slower. 'auto' uses
+        'band' on a GPU when it is estimated to be faster, and 'eigh' otherwise.
 
     Returns
     -------
-    np.ndarray
+    numpy.ndarray
         The dynamical scattering as a complex array with shape
         (len(thicknesses), len(hkl)).
     """
@@ -1037,29 +1309,195 @@ def calculate_dynamical_scattering(
     xp = get_array_module(structure_matrix)
 
     thicknesses = np.asarray(thicknesses)
+    z = np.atleast_1d(thicknesses)
+    # exp(2 pi i z gamma), gamma = v lambda / 2: exp(i pi lambda z A) applied to e_0
+    scales = np.pi * energy2wavelength(energy) * z.astype(float)
+    direct = np.flatnonzero(np.all(np.asarray(hkl) == 0, axis=1))
+    solver, bounds = _select_solver(solver, structure_matrix, scales)
 
-    Mii = xp.asarray(_metric(hkl, cell, energy, use_wave_eq))
+    if solver == "band" and len(direct):
+        if _band_is_on_the_gpu(structure_matrix):
+            from abtem.bloch._band_double_float import (
+                propagate_incident_beam as propagate_emulated,
+            )
+
+            array = propagate_emulated(
+                structure_matrix, scales, direct=int(direct[0]), bounds=bounds
+            )
+        else:
+            array = propagate_incident_beam(
+                structure_matrix,
+                scales,
+                direct=int(direct[0]),
+                bounds=bounds,
+                overwrite_a=overwrite_structure_matrix,
+            )
+        del structure_matrix
+        if not use_wave_eq:
+            array *= xp.asarray(
+                _metric(hkl, cell, energy, use_wave_eq), dtype=array.real.dtype
+            )[:, None]
+    else:
+        array = _eigh_dynamical_scattering(
+            structure_matrix,
+            direct,
+            hkl,
+            cell,
+            energy,
+            z,
+            use_wave_eq,
+            overwrite_structure_matrix,
+        )
+
+    if inversion_center is not None:
+        # C = D^H C', with D = diag(exp(2 pi i g.t))
+        phase = np.exp(-2j * np.pi * (np.asarray(hkl) @ np.asarray(inversion_center)))
+        array *= xp.asarray(phase, dtype=array.dtype)[:, None]
+
+    array = array.T
+
+    if not thicknesses.shape:
+        return array[0]
+    return array
+
+
+_SOLVERS = ("auto", "eigh", "band")
+
+# On a Mac, from this many beams 'auto' takes the band solver over the host
+# eigendecomposition (Accelerate's LAPACK; the band reduction runs on its BLAS3). Measured
+# on an Apple M2 for quartz at 1000 Å (see benchmarks/benchmark_metal_float64.py):
+# 319 beams take 28 ms against 22 ms, 759 beams 0.097 against 0.20 s, 1299 beams 0.23
+# against 0.69 s and 3233 beams 2.1 against 11 s. Other platforms are not measured and
+# keep the eigendecomposition.
+_HOST_BAND_MIN_BEAMS = 500
+
+# From this many beams the band solver of float64 emulated on the GPU
+# (`emulates_float64`) reduces the matrix on the GPU (see
+# abtem.bloch._band_double_float): 1.25 to 1.3x faster than the host band solver from
+# 3000 beams (3233 beams: 2.3 against 2.9 s; 9009: 33 against 42 s), but 10 to 30 times
+# less accurate (1e-11 against 1e-12 of the intensities), and slower below.
+_GPU_BAND_MIN_BEAMS = 3000
+
+
+def _is_host_float64(structure_matrix: np.ndarray) -> bool:
+    return isinstance(structure_matrix, np.ndarray) and structure_matrix.dtype in (
+        np.float64,
+        np.complex128,
+    )
+
+
+def _band_is_on_the_gpu(structure_matrix: np.ndarray) -> bool:
+    """Whether the band solver reduces the matrix on the Metal GPU in emulated double
+    precision: for a large host matrix, when float64 work runs there (see
+    `abtem.core.backend.emulates_float64`)."""
+    return (
+        _is_host_float64(structure_matrix)
+        and len(structure_matrix) >= _GPU_BAND_MIN_BEAMS
+        and emulates_float64()
+    )
+
+
+def _select_solver(
+    solver: Optional[str], structure_matrix: np.ndarray, scales: np.ndarray
+) -> tuple[str, Optional[tuple[float, float]]]:
+    """The solver to use ('eigh' or 'band') and, when 'auto' has computed them for its
+    estimate, the bounds on the spectrum."""
+    if solver is None:
+        solver = config.get("bloch.solver", "auto")
+    if solver not in _SOLVERS:
+        raise ValueError(f"solver must be one of {_SOLVERS}, not {solver!r}")
+    if solver != "auto":
+        return solver, None
+    xp = get_array_module(structure_matrix)
+    if _is_host_float64(structure_matrix) and sys.platform == "darwin":
+        return ("band" if len(structure_matrix) >= _HOST_BAND_MIN_BEAMS else "eigh"), None
+    if cp is None or xp is not cp:
+        return "eigh", None
+    bounds = gershgorin_bounds(structure_matrix)
+    degree = chebyshev_degree(scales, bounds, structure_matrix.real.dtype)
+    if band_is_faster(len(structure_matrix), degree):
+        return "band", bounds
+    return "eigh", None
+
+
+def _eigh_dynamical_scattering(
+    structure_matrix: np.ndarray,
+    direct: np.ndarray,
+    hkl: np.ndarray,
+    cell: np.ndarray | Cell,
+    energy: float,
+    z: np.ndarray,
+    use_wave_eq: bool | Literal["exact"],
+    overwrite_structure_matrix: bool,
+) -> np.ndarray:
+    """The (N, len(z)) beam amplitudes from the eigendecomposition of the structure
+    matrix, before the inversion-center phases."""
+    xp = get_array_module(structure_matrix)
 
     # eigenvectors C' of the symmetrized structure matrix M A M; orthonormal
-    v, C = xp.linalg.eigh(structure_matrix)
+    v, C = _eigh(structure_matrix, overwrite_a=overwrite_structure_matrix)
+    del structure_matrix
 
     gamma = v * energy2wavelength(energy) / 2.0
 
-    # The incident plane wave, C alpha = e_0 at z = 0, with C = M C' the physical
-    # Bloch-wave coefficients: alpha = C'^H M^-1 e_0 = C'^H e_0, as M_00 = 1 (g_z = 0
-    # for the direct beam).
-    initial = plane_wave_coefficients(hkl, xp)
-    alpha = xp.conjugate(C.T) @ initial
-
-    C = Mii[:, None] * C
-    if not thicknesses.shape:
-        array = C @ (xp.exp(2.0j * xp.pi * thicknesses * gamma) * alpha)
+    # The incident plane wave, C alpha = e_0 at z = 0, with C = M C' the
+    # physical Bloch-wave coefficients: alpha = C'^H M^-1 e_0 = C'^H e_0, as
+    # M_00 = 1 (g_z = 0 for the direct beam), and D e_0 = e_0 for the same
+    # reason. C'^H e_0 is the conjugated row of the direct beam.
+    if len(direct):
+        alpha = xp.conjugate(C[int(direct[0])])
     else:
-        array = xp.zeros(shape=(len(thicknesses), len(hkl)), dtype=complex)
-        for i, thickness in enumerate(thicknesses):
-            array[i] = C @ (xp.exp(2.0j * xp.pi * thickness * gamma) * alpha)
+        alpha = xp.zeros(len(v), dtype=C.dtype)
 
-    return array
+    if not use_wave_eq:
+        C *= xp.asarray(_metric(hkl, cell, energy, use_wave_eq), dtype=v.dtype)[
+            :, None
+        ]
+
+    # thicknesses in gamma's precision: float64 would widen a single-precision
+    # result to complex128 (NEP 50)
+    z = xp.asarray(z, dtype=gamma.dtype)
+    phases = xp.exp(2.0j * xp.pi * z[None] * gamma[:, None])
+    weights = phases * alpha[:, None]
+    if xp.iscomplexobj(C):
+        return C @ weights
+    # two real products: a mixed one would first copy C to complex
+    return C @ weights.real + 1j * (C @ weights.imag)
+
+
+def _structure_factor_dynamical_scattering(
+    structure_factor: np.ndarray,
+    hkl_source: np.ndarray,
+    gpts: tuple[int, int, int],
+    hkl: np.ndarray,
+    cell: np.ndarray | Cell,
+    energy: float,
+    thicknesses: float | Iterable[float],
+    use_wave_eq: bool | Literal["exact"],
+    inversion_center: Optional[np.ndarray],
+) -> np.ndarray:
+    """The dynamical scattering from the structure factors: the structure matrix is
+    built and solved in one step, so that nothing else holds it and the solver can
+    reuse its memory for the eigenvectors."""
+    return calculate_dynamical_scattering(
+        calculate_structure_matrix(
+            structure_factor,
+            hkl=hkl_source,
+            hkl_selected=hkl,
+            cell=cell,
+            energy=energy,
+            gpts=gpts,
+            use_wave_eq=use_wave_eq,
+            inversion_center=inversion_center,
+        ),
+        hkl=hkl,
+        cell=cell,
+        energy=energy,
+        thicknesses=thicknesses,
+        use_wave_eq=use_wave_eq,
+        inversion_center=inversion_center,
+        overwrite_structure_matrix=True,
+    )
 
 
 def expm(A: np.ndarray) -> np.ndarray:
@@ -1069,20 +1507,30 @@ def expm(A: np.ndarray) -> np.ndarray:
 
     Parameters
     ----------
-    A : np.ndarray
+    A : numpy.ndarray
         Input with last two dimensions are square.
 
     Returns
     -------
-    np.ndarray
+    numpy.ndarray
         The resulting matrix exponential with the same shape of A.
     """
     xp = get_array_module(A)
 
     if xp == cp:
         return expm_cupy(A)
-    else:
+    elif xp is np:
         return expm_scipy(A)
+    else:
+        # Metal: exponentiate on the host, in double precision, and hand the
+        # result back in the device's complex64. Scaling and squaring breaks
+        # down at single precision for the norms of order 10^3 that realistic
+        # beam counts and thicknesses give (721 Si beams at 1000 Å: S off by
+        # 2.5e-3 exponentiated in complex64, by 3.5e-4 -- the share of the
+        # single-precision structure matrix -- in complex128), and torch's own
+        # matrix_exp, which runs on the device, is single precision too.
+        A = asnumpy(A)
+        return xp.asarray(expm_scipy(A.astype(np.complex128)).astype(A.dtype))
 
 
 def calculate_scattering_matrix(
@@ -1092,15 +1540,15 @@ def calculate_scattering_matrix(
     z: float,
     energy: float,
     method: str = "expm",
-    use_wave_eq: bool = False,
+    use_wave_eq: bool | Literal["exact"] = "exact",
 ) -> np.ndarray:
     """Calculate the scattering matrix for a given set of reciprocal space vectors.
 
     Parameters
     ----------
-    A : np.ndarray
+    A : numpy.ndarray
         The structure matrix. The last two dimensions must be square.
-    hkl : np.ndarray
+    hkl : numpy.ndarray
         The reciprocal space vectors as Miller indices. Given as a (N, 3) array.
     cell : Cell
         The unit cell.
@@ -1114,27 +1562,37 @@ def calculate_scattering_matrix(
                 Use a matrix exponential.
             ``decomposition`` :
                 Use a Hermitian matrix eigendecomposition.
-    use_wave_eq : bool, optional
-        The form of the Bloch-wave equation the structure matrix was built for (see
-        :func:`calculate_structure_matrix`); decides the metric used to map the
-        result back to beam amplitudes.
+    use_wave_eq : bool or 'exact', optional
+        The form of the Bloch-wave equation the structure matrix was built for
+        (see :func:`calculate_structure_matrix`; default 'exact'); decides the
+        metric used to map the result back to beam amplitudes.
 
     Returns
     -------
-    np.ndarray
+    numpy.ndarray
         The scattering matrix.
     """
     xp = get_array_module(A)
 
     if method == "expm":
-        S = expm(1.0j * xp.pi * z * A * energy2wavelength(energy))
+        # Bloch waves are accurate enough in single precision, but the matrix
+        # exponential is the exception: scaling and squaring breaks down at
+        # single precision for the norms of order 10^3 that realistic beam
+        # counts and thicknesses give (721 Si beams at 1000 Å come out NaN in
+        # complex64). The exponent is therefore formed and exponentiated in
+        # double, and only the result follows the 'precision' setting. Metal
+        # has no double precision; expm takes it to the host instead.
+        if xp is np or xp == cp:
+            A = A.astype(xp.complex128)
+        S = expm(1.0j * xp.pi * float(z) * A * energy2wavelength(energy))
+        S = S.astype(get_dtype(complex=True), copy=False)
     else:
         raise NotImplementedError("Only 'expm' method is implemented")
 
     # S = C exp(2 pi i gamma z) C^-1 with C = M C': M expm(...) M^-1
     Mii = _metric(hkl, cell, energy, use_wave_eq)
-    M = xp.asarray(np.diag(Mii))
-    M_inv = xp.asarray(np.diag(1 / Mii))
+    M = xp.asarray(np.diag(Mii), dtype=get_dtype())
+    M_inv = xp.asarray(np.diag(1 / Mii), dtype=get_dtype())
 
     S = xp.dot(M, xp.dot(S, M_inv))
     return S
@@ -1169,8 +1627,10 @@ def validate_g_max(
 
     if structure_factor is not None and g_max > structure_factor.g_max / 2:
         warnings.warn(
-            "provided g_max exceed half the g_max of the scattering factors, "
-            "some couplings are not included"
+            f"g_max ({g_max:g} 1/Å) exceeds half the g_max of the structure factors "
+            f"({structure_factor.g_max:g} 1/Å): the couplings between beams more "
+            "than that g_max apart are not included (set to zero)",
+            stacklevel=3,
         )
 
     return g_max
@@ -1184,58 +1644,66 @@ def exctinction_distances(
     return np.pi * V / (xp.abs(structure_factor) * energy2wavelength(energy) + 1e-12)
 
 
-def plane_wave_basis(
-    g: np.ndarray, x: np.ndarray, y: np.ndarray, z: np.ndarray
+def plane_wave_expansion(
+    amplitudes: np.ndarray,
+    g: np.ndarray,
+    x: np.ndarray,
+    y: np.ndarray,
+    z: np.ndarray,
 ) -> np.ndarray:
     """
-    Calculate a plane wave basis for a given set of reciprocal space vectors
-    at a set of real space positions.
+    Sum a plane wave expansion on a real space grid,
+
+    ``wave[..., t, x, y] = sum_g amplitudes[..., t, g] exp(2 pi i g . r)``,
+
+    where ``r = (x, y, z_t)``. The plane waves are separable in x, y and z, so the sum is
+    evaluated as a matrix product over the beams and the (beams x pixels x thicknesses)
+    array of plane waves is never formed.
 
     Parameters
     ----------
-    g : np.ndarray
+    amplitudes : numpy.ndarray
+        The expansion coefficients, with beams on the last axis and, unless `z` is a
+        scalar, the thicknesses on the axis before it. Any leading axes are kept.
+    g : numpy.ndarray
         The reciprocal space vectors as an Nx3 array [1 / Å].
-    x : np.ndarray
+    x : numpy.ndarray
         The x positions as a 1D array [Å].
-    y : np.ndarray
+    y : numpy.ndarray
         The y positions as a 1D array [Å].
-    z : np.ndarray
-        The z positions as a 1D array [Å].
+    z : numpy.ndarray
+        The z positions (thicknesses) as a 1D array or a scalar [Å].
 
     Returns
     -------
-    np.ndarray
-        The plane wave basis at the given positions.
+    numpy.ndarray
+        The wave function, with the shape of `amplitudes` without the beam axis,
+        followed by the x and y axes.
     """
-    g = get_array_module(x).asarray(g)  # on the device of the positions
-    plane_waves_x = complex_exponential(
-        2 * np.pi * g[None, :, 0, None, None] * x[None, None, :, None]
-    )
-    plane_waves_y = complex_exponential(
-        2 * np.pi * g[None, :, 1, None, None] * y[None, None, None, :]
-    )
-    plane_waves_z = complex_exponential(
-        2 * np.pi * g[None, :, 2, None, None] * z[..., None, None, None]
-    )
-    plane_waves = plane_waves_x * plane_waves_y * plane_waves_z
-    return plane_waves
+    xp = get_array_module(amplitudes)
+    g = xp.asarray(g)
 
+    # phase factors of the beams, with the beam axis last for z and first for x and y
+    exp_x = complex_exponential(2 * np.pi * x[:, None] * g[None, :, 0])  # (nx, G)
+    exp_y = complex_exponential(2 * np.pi * g[:, 1, None] * y[None, :])  # (G, ny)
+    exp_z = complex_exponential(2 * np.pi * z[..., None] * g[:, 2])  # (..., G)
 
-def reduce_plane_wave_expansion(values, plane_waves):
-    wave = values[..., None, None] * plane_waves
-    wave = wave.sum(-3)
-    return wave
+    weights = amplitudes * exp_z
+    return xp.matmul(exp_x, weights[..., None] * exp_y)
 
 
 def calculate_wave_functions(amplitudes, g_vec, extent, gpts, thicknesses):
     xp = get_array_module(amplitudes)
-    x = xp.linspace(0, extent[0], gpts[0], endpoint=False)
-    y = xp.linspace(0, extent[1], gpts[1], endpoint=False)
-    z = xp.array(thicknesses)
+    g_vec = xp.asarray(g_vec, dtype=get_dtype())
+    x = xp.asarray(
+        np.linspace(0, extent[0], gpts[0], endpoint=False), dtype=get_dtype()
+    )
+    y = xp.asarray(
+        np.linspace(0, extent[1], gpts[1], endpoint=False), dtype=get_dtype()
+    )
+    z = xp.asarray(thicknesses, dtype=get_dtype())
 
-    basis = plane_wave_basis(g_vec, x, y, z)
-    wave_functions = reduce_plane_wave_expansion(amplitudes, basis)
-    return wave_functions
+    return plane_wave_expansion(amplitudes, g_vec, x, y, z)
 
 
 AllowedRotations = Union[BaseDistribution, np.ndarray, SupportsFloat]
@@ -1245,14 +1713,14 @@ def allowed_chars(s: str, allowed_chars: str) -> bool:
     """
     Check if the string `s` only contains characters from `allowed_chars`.
 
-    Parameters:
+    Parameters
     ----------
     s : str
         The string to check.
     allowed_chars : str
         A string containing all allowed characters.
 
-    Returns:
+    Returns
     --------
     bool
         True if `s` only contains characters from `allowed_chars`, False otherwise.
@@ -1307,6 +1775,21 @@ def is_rotations_ensemble(axes: str, rotations: AllowedRotations) -> bool:
     return ensemble
 
 
+def _validate_energies(energy) -> np.ndarray:
+    # one or several energies [eV] as a 1D array; accepts the distribution
+    # that .energy returns, so the constructor arguments round-trip
+    if isinstance(energy, BaseDistribution):
+        energy = energy.values
+    return np.atleast_1d(np.asarray(energy, dtype=float)).ravel()
+
+
+def _energy_or_distribution(energies: np.ndarray) -> float | BaseDistribution:
+    # a float for one energy, the distribution of several, as PlaneWave.energy
+    if len(energies) > 1:
+        return validate_distribution(energies)
+    return float(energies[0])
+
+
 class BlochWaves:
     """The BlochWaves class represents a set of Bloch waves. It may be used to calculate
     the dynamical diffraction patterns.
@@ -1315,35 +1798,48 @@ class BlochWaves:
     ----------
     structure_factor : StructureFactor
         The structure factor.
-    energy : float
-        The energy of the electrons [eV].
+    energy : float or list of float
+        Electron energy [eV]. A single float runs a standard single-energy
+        calculation. A list or array of floats runs the calculation at each
+        energy, using a union of the allowed reciprocal-space vectors across
+        all energies; beams that are inactive at a given energy are set to
+        zero. The output gains a leading :class:`.EnergyAxis` dimension.
     sg_max : float
         The maximum excitation error [1/Å].
     g_max : float
         The maximum scattering vector length [1/Å].
-    orientation_matrix : np.ndarray
+    orientation_matrix : numpy.ndarray
         An optional orientation matrix given as a (3, 3) array. If provided, the unit
         cell is rotated.
         Instead of providing an orientation matrix, the `.rotate` method can be used.
     centering : {'auto', 'P', 'I', 'A', 'B', 'C', 'F'}
-        Lattice centering.
+        Lattice centering, or several combined, such as 'FI' (see
+        `get_reflection_condition`). 'auto' detects it from the atoms.
     device : {'cpu', 'gpu'}
         Device to use for calculations. Can be 'cpu' or 'gpu'.
-    use_wave_eq : bool
-        If True, the Bloch wave equation derived from the wave equation is used.
-        Otherwise standard Bloch wave is used.
+    use_wave_eq : bool or 'exact', optional
+        The form of the Bloch-wave equation. If 'exact' (default), the non-paraxial
+        wave equation solved by multislice with the default exact propagator,
+        ``FourierMultislice(order="exact")``; the most accurate form (converging to
+        exact multislice needs an `sg_max` large enough to include the beams whose
+        paraxial and exact excitation errors differ). If True, the paraxial wave
+        equation, matching ``FourierMultislice(order=1)``. If False, the standard
+        (textbook) Bloch-wave equation: the Helmholtz equation with the second
+        z-derivative of the Bloch-wave amplitudes dropped, with excitation errors
+        measured from the Ewald sphere. See
+        :func:`abtem.bloch.utils.excitation_errors`.
     """
 
     def __init__(
         self,
         structure_factor: BaseStructureFactor | Atoms,
-        energy: float,
+        energy: float | list | np.ndarray,
         sg_max: float,
         g_max: Optional[float] = None,
         orientation_matrix: Optional[np.ndarray] = None,
         centering: str = "auto",
         device: Optional[str] = None,
-        use_wave_eq: bool = False,
+        use_wave_eq: bool | Literal["exact"] = "exact",
     ):
         if isinstance(structure_factor, Atoms):
             if g_max is None:
@@ -1371,22 +1867,111 @@ class BlochWaves:
             centering = structure_factor.centering
 
         self._structure_factor = structure_factor
-        self._energy = energy
         self._sg_max = sg_max
         self._g_max = g_max
         self._cell = cell
         self._centering = centering
-        self._use_wave_eq = use_wave_eq
+        self._use_wave_eq = validate_use_wave_eq(use_wave_eq)
         self._device = validate_device(device)
 
-        self._hkl_mask = filter_reciprocal_space_vectors(
-            hkl=structure_factor.hkl,
-            cell=cell,
-            energy=energy,
-            sg_max=sg_max,
-            g_max=self._g_max,
-            centering=centering,
+        energies = _validate_energies(energy)
+        self._energies = energies
+        # several energies are carried by the EnergyAxis of the results alone
+        # and leave the accelerator without an energy, as for PlaneWave and Probe
+        self._accelerator = Accelerator(
+            energy=float(energies[0]) if len(energies) == 1 else None
         )
+
+        def select_beams(e: float) -> np.ndarray:
+            mask = filter_reciprocal_space_vectors(
+                hkl=structure_factor.hkl,
+                cell=cell,
+                energy=e,
+                sg_max=sg_max,
+                g_max=self._g_max,
+                centering=centering,
+            )
+            if self._use_wave_eq == "exact":
+                mask = _exclude_evanescent_beams(mask, structure_factor.hkl, cell, e)
+            return mask
+
+        if len(energies) == 1:
+            # Scalar path — unchanged behaviour
+            self._hkl_mask = select_beams(float(energies[0]))
+            self._energy_hkl_masks: np.ndarray | None = None
+        else:
+            # Compute per-energy masks, then take their union so all energies
+            # share the same reciprocal-space basis (higher energy → more beams,
+            # so the union equals the mask at the highest energy, but OR-ing is
+            # more rigorous and mirrors BlochwaveEnsemble.get_ensemble_hkl_mask).
+            per_energy = [select_beams(float(e)) for e in energies]
+            union_mask = per_energy[0].copy()
+            for m in per_energy[1:]:
+                union_mask |= m
+            self._hkl_mask = union_mask
+            # Boolean submask within the union for each energy:
+            # _energy_hkl_masks[i] is True at positions (in union_hkl) where
+            # energy[i]'s beams are active. Zeros fill inactive positions.
+            self._energy_hkl_masks = np.stack(
+                [m[union_mask] for m in per_energy], axis=0
+            )
+
+    def _require_single_energy(self, method: str) -> None:
+        # The structure and scattering matrices of different energies span
+        # different beam sets (different sizes), so they have no common array
+        # to stack; with several energies these methods used to answer silently
+        # for the first one.
+        if len(self._energies) > 1:
+            energies = ", ".join(f"{e:g}" for e in self._energies)
+            raise ValueError(
+                f"BlochWaves.{method} is defined for a single energy, but this "
+                f"BlochWaves has {len(self._energies)} ({energies} eV); select "
+                "one with select_energy(energy)"
+            )
+
+    def select_energy(self, energy: float) -> "BlochWaves":
+        """The Bloch waves at one of this object's energies.
+
+        Parameters
+        ----------
+        energy : float
+            One of the energies of this BlochWaves [eV].
+
+        Returns
+        -------
+        BlochWaves
+            Single-energy Bloch waves, with the beams selected for that energy:
+            the same as constructing BlochWaves with that energy alone.
+        """
+        matches = np.flatnonzero(np.isclose(self._energies, float(energy)))
+        if len(matches) == 0:
+            energies = ", ".join(f"{e:g}" for e in self._energies)
+            raise ValueError(f"energy {energy:g} eV is not one of {energies} eV")
+        if len(self._energies) == 1:
+            return self
+        idx = int(matches[0])
+        return self._with_energy(idx, float(self._energies[idx]))
+
+    def _with_energy(self, idx: int, e: float) -> "BlochWaves":
+        """Return a single-energy clone using only the beams valid at energy *e*.
+
+        The clone's ``_hkl_mask`` is narrowed to the per-energy subset of the
+        union mask so that the structure-matrix and dynamical-scattering
+        calculation work only on the active beams.  The caller embeds the
+        result back into the union-sized output array using
+        ``self._energy_hkl_masks[idx]``.
+        """
+        clone = object.__new__(BlochWaves)
+        clone.__dict__.update(self.__dict__)  # shallow copy all attrs
+        clone._energies = np.array([float(e)])
+        clone._accelerator = Accelerator(energy=float(e))
+        # Translate _energy_hkl_masks[idx] (boolean over union_hkl) back to a
+        # boolean mask over the full structure_factor.hkl index space.
+        e_mask = np.zeros(len(self._hkl_mask), dtype=bool)
+        e_mask[self._hkl_mask] = self._energy_hkl_masks[idx]
+        clone._hkl_mask = e_mask
+        clone._energy_hkl_masks = None  # scalar clone — no further splitting
+        return clone
 
     @property
     def device(self) -> str:
@@ -1412,7 +1997,7 @@ class BlochWaves:
         return np.linalg.norm(self.g_vec, axis=1)
 
     @property
-    def use_wave_eq(self) -> bool:
+    def use_wave_eq(self) -> bool | Literal["exact"]:
         return self._use_wave_eq
 
     @property
@@ -1438,8 +2023,14 @@ class BlochWaves:
         return self._structure_factor
 
     @property
-    def energy(self) -> float:
-        return self._energy
+    def accelerator(self) -> Accelerator:
+        """The accelerator; it has no energy when there are several energies."""
+        return self._accelerator
+
+    @property
+    def energy(self) -> float | BaseDistribution:
+        """Electron energy [eV], or the distribution of several energies."""
+        return _energy_or_distribution(self._energies)
 
     @property
     def num_bloch_waves(self) -> int:
@@ -1448,12 +2039,26 @@ class BlochWaves:
 
     @property
     def wavelength(self) -> float:
-        """The wavelength of the electrons [Å]."""
-        return energy2wavelength(self.energy)
+        """The wavelength of the electrons [Å]. Undefined for several energies."""
+        return self.accelerator.wavelength
 
     def excitation_errors(self) -> np.ndarray:
-        """Excitation errors for the Bloch waves."""
-        return excitation_errors(self.g_vec, self.energy)
+        """Excitation errors for the Bloch waves [1/Å], in the form set by
+        `use_wave_eq`.
+
+        With several energies, an array of shape (energies, beams) over the
+        union of the energies' beam sets (``hkl``); otherwise shape (beams,).
+        """
+        use_wave_eq = self.use_wave_eq
+        if len(self._energies) > 1:
+            # one row per energy, over the union of the energies' beams
+            return np.stack(
+                [
+                    excitation_errors(self.g_vec, e, use_wave_eq=use_wave_eq)
+                    for e in self._energies
+                ]
+            )
+        return excitation_errors(self.g_vec, self.energy, use_wave_eq=use_wave_eq)
 
     @property
     def structure_matrix_nbytes(self) -> int:
@@ -1487,6 +2092,10 @@ class BlochWaves:
         IndexedDiffractionPatterns
             The kinematical diffraction pattern.
         """
+        if len(self._energies) > 1:
+            return self._multi_energy_kinematical_diffraction_pattern(
+                excitation_error_sigma
+            )
         hkl = self.hkl
 
         structure_factor = self._get_structure_factor_array()
@@ -1514,6 +2123,37 @@ class BlochWaves:
             metadata=metadata,
         )
 
+    def _multi_energy_kinematical_diffraction_pattern(
+        self, excitation_error_sigma: Optional[float]
+    ) -> IndexedDiffractionPatterns:
+        # each energy on its own beams, embedded into the union beam set (zero
+        # where an energy does not include a beam), as for the dynamical
+        # calculate_diffraction_patterns
+        n_union = int(self._hkl_mask.sum())
+        members = []
+        for i, e in enumerate(self._energies):
+            pattern = self._with_energy(i, float(e)).get_kinematical_diffraction_pattern(
+                excitation_error_sigma
+            )
+            xp = get_array_module(pattern.array)
+            padded = xp.zeros((n_union,), dtype=pattern.array.dtype)
+            padded[self._energy_hkl_masks[i]] = pattern.array
+            members.append(padded)
+        xp = get_array_module(members[0])
+        return IndexedDiffractionPatterns(
+            miller_indices=self.hkl,
+            array=xp.stack(members),
+            reciprocal_lattice_vectors=reciprocal_cell(self.cell),
+            ensemble_axes_metadata=[
+                EnergyAxis(values=tuple(float(e) for e in self._energies))
+            ],
+            metadata={
+                "energy": None,
+                "sg_max": self._sg_max,
+                "g_max": self.g_max,
+            },
+        )
+
     def calculate_structure_matrix(self, lazy: bool = True) -> np.ndarray:
         """Calculate the structure matrix.
 
@@ -1523,6 +2163,7 @@ class BlochWaves:
             If True, the calculation is done lazily using dask. If False, the
             calculation is done eagerly.
         """
+        self._require_single_energy("calculate_structure_matrix")
         hkl = self.hkl
 
         structure_factor = self._get_structure_factor_array(lazy=lazy)
@@ -1554,75 +2195,91 @@ class BlochWaves:
             )
         return A
 
-    def calculate_scattering_matrix(self, z: float) -> np.ndarray:
+    def calculate_scattering_matrix(
+        self, z: float, lazy: bool = False
+    ) -> np.ndarray | da.core.Array:
         """Calculate the scattering matrix for a given thickness.
 
         Parameters
         ----------
         z : float
             The thickness of the sample [Å].
+        lazy : bool
+            If True, the scattering matrix is returned as a dask array, built
+            from the lazy structure matrix. If False (default), it is computed
+            eagerly.
 
         Returns
         -------
-        np.ndarray
+        numpy.ndarray or dask.array.Array
             The scattering matrix.
         """
-        # Eager: the result feeds xp.asarray, and CuPy refuses to convert a
-        # dask array implicitly (NumPy happens to accept one).
-        A = self.calculate_structure_matrix(lazy=False)
-        hkl = self.hkl
-        cell = self.cell
+        self._require_single_energy("calculate_scattering_matrix")
+        _warn_if_single_precision()
+        A = self.calculate_structure_matrix(lazy=lazy)
 
-        xp = get_array_module(self._device)
-        A = xp.asarray(A)
-
-        S = calculate_scattering_matrix(
-            A=A,
-            hkl=hkl,
-            cell=cell,
+        kwargs = dict(
+            hkl=self.hkl,
+            cell=self.cell,
             z=z,
             energy=self.energy,
             use_wave_eq=self.use_wave_eq,
         )
-        return S
+
+        xp = get_array_module(self._device)
+        if lazy:
+            # the structure matrix is a single (n, n) block; expm maps it to
+            # one block of the same shape, on the structure matrix's device
+            return da.map_blocks(
+                calculate_scattering_matrix,
+                A,
+                **kwargs,
+                meta=xp.array((), dtype=get_dtype(complex=True)),
+            )
+
+        return calculate_scattering_matrix(A=xp.asarray(A), **kwargs)
 
     def _calculate_array(
         self, thicknesses: np.ndarray, lazy: bool = True
     ) -> np.ndarray | da.core.Array:
         assert isinstance(thicknesses, np.ndarray)
+        _warn_if_single_precision()
         hkl = self.hkl
 
-        A = self.calculate_structure_matrix(lazy=lazy)
+        structure_factor = self._get_structure_factor_array(lazy=lazy)
+
+        kwargs: dict[str, Any] = dict(
+            hkl_source=structure_factor.hkl,
+            gpts=structure_factor.gpts,
+            hkl=hkl,
+            cell=self.cell,
+            energy=self.energy,
+            thicknesses=thicknesses,
+            use_wave_eq=self.use_wave_eq,
+            inversion_center=structure_factor.inversion_center,
+        )
 
         if lazy:
             xp = get_array_module(self._device)
 
+            new_axis: tuple[int, ...]
             chunks: tuple[int, ...]
             if not thicknesses.shape:
-                chunks = (len(hkl),)
+                new_axis, chunks = (), (len(hkl),)
             else:
-                chunks = (len(thicknesses), len(hkl))
+                new_axis, chunks = (0,), (len(thicknesses), len(hkl))
 
             array = da.map_blocks(
-                calculate_dynamical_scattering,
-                A,
-                hkl=hkl,
-                cell=self.cell,
-                energy=self.energy,
-                thicknesses=thicknesses,
-                use_wave_eq=self.use_wave_eq,
-                drop_axis=1,
+                _structure_factor_dynamical_scattering,
+                structure_factor._lazy_array,
+                **kwargs,
+                new_axis=new_axis,
                 chunks=chunks,
                 meta=xp.array((), dtype=get_dtype(complex=True)),
             )
         else:
-            array = calculate_dynamical_scattering(
-                structure_matrix=A,
-                hkl=hkl,
-                cell=self.cell,
-                energy=self.energy,
-                thicknesses=thicknesses,
-                use_wave_eq=self.use_wave_eq,
+            array = _structure_factor_dynamical_scattering(
+                structure_factor._eager_array, **kwargs
             )
 
         return array
@@ -1651,6 +2308,84 @@ class BlochWaves:
         IndexedDiffractionPatterns
             The dynamical diffraction patterns.
         """
+        # --- Multi-energy ensemble path ---
+        if len(self._energies) > 1:
+            energies = self._energies
+            n_union = int(self._hkl_mask.sum())
+
+            def _embed_beams(arr, active_mask, n_total):
+                """Embed (..., n_active) array into (..., n_total) with zeros."""
+                # arr is a GPU (cupy) array whenever this ensemble runs on
+                # device="gpu" -- both here (the lazy=False, eager path) and
+                # per-block inside the map_blocks call below (the lazy path,
+                # where the block itself is cupy-backed). A bare np.zeros(...)
+                # always allocates on host, and cupy refuses the implicit
+                # device->host copy that assigning it into a numpy array's
+                # boolean-masked slice would require, raising a TypeError
+                # instead of doing the transfer silently. Allocate `out` on
+                # whichever device `arr` is actually on.
+                xp = get_array_module(arr)
+                out = xp.zeros(arr.shape[:-1] + (n_total,), dtype=arr.dtype)
+                out[..., active_mask] = arr
+                return out
+
+            padded_arrays = []
+            first_result = None
+            for i, e in enumerate(energies):
+                clone = self._with_energy(i, float(e))
+                res = clone.calculate_diffraction_patterns(
+                    thicknesses, return_complex=return_complex, lazy=lazy
+                )
+                if first_result is None:
+                    first_result = res
+                active = self._energy_hkl_masks[i]
+                if lazy:
+                    new_chunks = res.array.chunks[:-1] + ((n_union,),)
+                    padded = res.array.map_blocks(
+                        _embed_beams,
+                        active_mask=active,
+                        n_total=n_union,
+                        dtype=res.array.dtype,
+                        chunks=new_chunks,
+                    )
+                else:
+                    # lazy=False -- res.array is a plain numpy/cupy array with
+                    # no .chunks to preserve, so pad it directly instead of
+                    # going through the dask-only map_blocks path above.
+                    padded = _embed_beams(res.array, active, n_union)
+                padded_arrays.append(padded)
+
+            if lazy:
+                stacked = da.stack(padded_arrays, axis=0)
+            else:
+                # Same device concern as _embed_beams above: np.stack on a
+                # list of cupy arrays happens to work today via cupy's
+                # __array_function__ dispatch, but that's an implementation
+                # detail of cupy's NEP-18 support, not something this file
+                # should depend on implicitly elsewhere. Stack on whichever
+                # device the padded arrays are actually on.
+                xp = get_array_module(padded_arrays[0])
+                stacked = xp.stack(padded_arrays, axis=0)
+            energy_ax = EnergyAxis(values=tuple(float(e) for e in energies))
+            rlv = first_result.reciprocal_lattice_vectors
+            if rlv.ndim == 3:
+                rlv = rlv[0]
+            return IndexedDiffractionPatterns(
+                miller_indices=self.hkl,  # union hkl
+                array=stacked,
+                reciprocal_lattice_vectors=rlv,
+                ensemble_axes_metadata=[energy_ax]
+                + first_result.ensemble_axes_metadata,
+                metadata={
+                    "energy": None,
+                    "sg_max": self.sg_max,
+                    "g_max": self.g_max,
+                    "label": "Intensity",
+                    "units": "arb. unit",
+                },
+            )
+
+        # --- Single-energy path (unchanged) ---
         ensemble_axes_metadata: list[AxisMetadata]
         if isinstance(thicknesses, (int, float)):
             ensemble_axes_metadata = []
@@ -1687,18 +2422,12 @@ class BlochWaves:
     @staticmethod
     def _calculate_exit_waves(amplitudes, g_vec, x, y, z):
         xp = get_array_module(amplitudes)
-        g_vec = xp.asarray(g_vec)
-        x = xp.asarray(x)
-        y = xp.asarray(y)
-        z = xp.asarray(z)
+        g_vec = xp.asarray(g_vec, dtype=get_dtype())
+        x = xp.asarray(x, dtype=get_dtype())
+        y = xp.asarray(y, dtype=get_dtype())
+        z = xp.asarray(z, dtype=get_dtype())
 
-        basis = plane_wave_basis(g_vec, x, y, z)
-
-        if not z.ndim:
-            basis = basis[0]
-
-        wave_functions = reduce_plane_wave_expansion(amplitudes, basis)
-        return wave_functions
+        return plane_wave_expansion(amplitudes, g_vec, x, y, z)
 
     def calculate_exit_waves(
         self,
@@ -1742,6 +2471,37 @@ class BlochWaves:
             normalize, normalization, "BlochWaves.calculate_exit_waves"
         )
 
+        # --- Multi-energy ensemble path ---
+        if len(self._energies) > 1:
+            energies = self._energies
+            results = [
+                self._with_energy(i, float(e)).calculate_exit_waves(
+                    thicknesses,
+                    gpts=gpts,
+                    extent=extent,
+                    normalize=normalize,
+                    g_max=g_max,
+                    lazy=lazy,
+                )
+                for i, e in enumerate(energies)
+            ]
+            arrays = [r.array for r in results]
+            if lazy:
+                stacked = da.stack(arrays, axis=0)
+            else:
+                # da.stack would wrap the eager per-energy arrays in dask
+                stacked = get_array_module(arrays[0]).stack(arrays, axis=0)
+            energy_ax = EnergyAxis(values=tuple(float(e) for e in energies))
+            return Waves(
+                array=stacked,
+                extent=results[0].extent,
+                energy=None,
+                ensemble_axes_metadata=[energy_ax]
+                + results[0].ensemble_axes_metadata,
+                metadata={**results[0].metadata, "energy": None},
+            )
+
+        # --- Single-energy path (unchanged) ---
         if extent is None:
             extent = tuple(cell_bounds(self.cell)[:2])
 
@@ -1806,12 +2566,6 @@ class BlochWaves:
         else:
             array = calculate_wave_functions(values, g_vec, extent, gpts, thicknesses)
 
-            if thicknesses.ndim == 0:
-                # a scalar thickness has no ensemble (thickness) axis; drop the spurious
-                # leading size-1 axis so the array matches the empty axis metadata (the
-                # lazy path already returns a 2D array in this case).
-                array = array[0]
-
         if normalize:
             # the incident wave is one in every pixel; normalized, its raw Fourier
             # transform has a unit intensity
@@ -1874,47 +2628,20 @@ class BlochWaves:
         Parameters
         ----------
         args : sequence of (str, float)
-            The rotation axes and angles. The axes must be given as a string of 'x', 'y'
-             or 'z',
-            representing a sequence of rotation axes.
+            The rotation axes and angles. The axes must be given as a string of 'x',
+            'y' or 'z', representing a sequence of rotation axes.
         degrees : bool
             If True, the angles are given in degrees. Default is False.
-
-        Examples
-        --------
-        Rotate the unit cell by 45 degrees around the x-axis:
-
-        >>> rotated = bloch.rotate('x', 45)
-        >>> rotated
-        BlochWaves
-        >>> rotated.ensemble_shape
-        ()
-
-        Rotate the unit cell by 0 and 45 degrees around the x-axis. For each x-rotation,
-         do the same around the y-axis:
-
-        >>> rotated = bloch.rotate('x', [0, 45], 'y', [0, 45], units="deg")
-        >>> rotated
-        BlochWavesEnsemble
-        >>> print(rotated.ensemble_shape)
-        (2, 2)
-
-        Rotate the unit cell by (0, 0) and (45, 45) degress in (x, y).
-
-        >>> bloch.rotate('xy', [[0, 0], [45, 45]], units="deg")
-        >>> rotated
-        BlochWavesEnsemble
-        >>> rotated.ensemble_shape
-        (2,)
 
         Returns
         -------
         BlochWaves
-            The rotated Bloch waves.
-        BlochWavesEnsemble
-            The rotated Bloch waves ensemble.
+            The rotated Bloch waves, for fixed angles.
+        BlochwaveEnsemble
+            The rotated Bloch waves ensemble, for distributions of angles. With
+            several energies, its results have an energy axis after the rotation
+            axes, each energy and orientation with its own beams.
         """
-
         all_axes, all_rotations = validate_rotations(args)
 
         bloch_waves: BlochWaves | BlochwaveEnsemble
@@ -1926,7 +2653,7 @@ class BlochWaves:
             bloch_waves = BlochwaveEnsemble(
                 *args,
                 structure_factor=self.structure_factor,
-                energy=self.energy,
+                energy=self._energies,
                 sg_max=self.sg_max,
                 g_max=self.g_max,
                 centering=self._centering,
@@ -1944,7 +2671,7 @@ class BlochWaves:
 
             bloch_waves = BlochWaves(
                 structure_factor=self.structure_factor,
-                energy=self.energy,
+                energy=self._energies,
                 sg_max=self.sg_max,
                 g_max=self.g_max,
                 centering=self._centering,
@@ -1954,6 +2681,76 @@ class BlochWaves:
             )
 
         return bloch_waves
+
+    def calculate_cbed_patterns(
+        self,
+        probe: Probe,
+        thicknesses: float | Sequence[float] | np.ndarray,
+        scan: Optional[Sequence | np.ndarray | BaseScan] = None,
+        lazy: bool = True,
+        pbar: Optional[bool] = None,
+    ) -> DiffractionPatterns:
+        """Calculate convergent-beam electron diffraction (CBED) patterns.
+
+        Each plane wave of the probe, one per pixel of its reciprocal-space grid
+        inside the aperture, is a Bloch-wave calculation of the crystal rotated to
+        bring the plane wave's direction onto the optic axis. Its beams are placed
+        on the probe's grid, at the plane wave's wave vector plus the beam's
+        transverse reciprocal lattice vector.
+
+        Without a scan, the result is the position-averaged (PACBED) pattern: the
+        incoherent sum over the plane waves, weighted by the aperture. It is also
+        the CBED pattern at any position when the discs do not overlap. With a
+        scan, the plane waves add coherently at each probe position, with the
+        probe's aberrations, which gives the interference where discs overlap.
+
+        The probe may have ensemble axes. Members of an aberration or aperture
+        series, such as a defocus series, share the Bloch-wave solutions; members
+        of a tilt series or an energy ensemble are solved separately. A tilted
+        probe meets the crystal at its tilt, with the pattern centred on the beam,
+        as in multislice. Bloch waves of several energies give an energy axis.
+
+        The probe's extent should be a whole number of unit cells, so that the
+        reciprocal lattice falls on its grid; the crystal must then have an
+        orthogonal cell. A beam that misses the grid is placed at the nearest
+        pixel, with a warning.
+
+        Parameters
+        ----------
+        probe : Probe
+            The probe. Its grid (extent and gpts or sampling) sets the detector:
+            the patterns have its gpts and a sampling of 1 / extent [1/Å]. Its
+            energies, if given, must be among those of the Bloch waves; if not
+            given, the Bloch waves' energies are used. Its scan positions, if it
+            has any, are the scan.
+        thicknesses : float or sequence of floats
+            The thicknesses of the sample [Å].
+        scan : array of xy-positions or BaseScan, optional
+            Probe positions [Å]. If neither this nor the probe gives positions,
+            the position-averaged pattern is calculated.
+        lazy : bool
+            If True (default), the calculation is done lazily using dask. If False,
+            the calculation is done eagerly.
+        pbar : bool, optional
+            If True, a progress bar over the plane waves is shown when the
+            calculation is eager; a lazy result shows its progress when it is
+            computed. Default is None, which means the value is taken from the
+            configuration.
+
+        Returns
+        -------
+        DiffractionPatterns
+            The CBED patterns. Their ensemble axes are those of the probe (tilt,
+            aberrations, aperture), the scan's, an energy axis if there are several
+            energies, and a thickness axis if several thicknesses are given. For
+            a single position, the intensities sum to the fraction of the probe
+            that the beams carry onto the grid.
+        """
+        from abtem.bloch.cbed import calculate_cbed_patterns
+
+        return calculate_cbed_patterns(
+            self, probe, thicknesses, scan=scan, lazy=lazy, pbar=pbar
+        )
 
 
 def is_base_distribution_tuple(
@@ -1967,12 +2764,12 @@ class BlochwaveEnsemble(Ensemble, CopyMixin):
         self,
         *args: str | BaseDistribution | np.ndarray | SupportsFloat,
         structure_factor: BaseStructureFactor,
-        energy: float,
+        energy: float | Sequence[float] | np.ndarray,
         sg_max: float,
         g_max: float,
         centering: str = "P",
         device: Optional[str] = None,
-        use_wave_eq: bool = False,
+        use_wave_eq: bool | Literal["exact"] = "exact",
         use_degrees: bool = False,
         orientation_matrix: Optional[np.ndarray] = None,
     ):
@@ -1990,28 +2787,50 @@ class BlochwaveEnsemble(Ensemble, CopyMixin):
             validate_distribution(rotation) for rotation in rotations
         )
 
-        if not is_base_distribution_tuple(validated_rotations):
+        if not all(
+            isinstance(rotation, (BaseDistribution, Number))
+            for rotation in validated_rotations
+        ):
             raise ValueError(
-                "The rotations must be given as a tuple of BaseDistribution or sequence"
-                "of angles"
+                "The rotations must be given as a tuple of BaseDistribution, sequence "
+                "of angles or single angles"
             )
 
         self._rotations = validated_rotations
 
         self._use_degrees = use_degrees
-        # the orientation the rotations are applied to
-        self._orientation_matrix = (
-            np.eye(3)
-            if orientation_matrix is None
-            else np.array(orientation_matrix, dtype=float)
-        )
         self._structure_factor = structure_factor
-        self._energy = energy
+        # Mirrors BlochWaves.__init__: a list/array of energies runs the
+        # calculation at each energy, with an EnergyAxis after the rotation
+        # axes of the results.
+        self._energies = _validate_energies(energy)
         self._centering = centering
         self._sg_max = sg_max
         self._g_max = g_max
-        self._use_wave_eq = use_wave_eq
+        self._use_wave_eq = validate_use_wave_eq(use_wave_eq)
         self._device = validate_device(device)
+        self._orientation_matrix = orientation_matrix
+
+    def _copy_kwargs(self, exclude: tuple[str, ...] = (), cls=None) -> dict:
+        # Every block (one per dask chunk of the rotation ensemble, see
+        # _partial_transform) is rebuilt from these kwargs and must keep every
+        # energy; pass a plain array rather than the .energy distribution.
+        kwargs = super()._copy_kwargs(exclude=exclude, cls=cls)
+        if "energy" in kwargs:
+            kwargs["energy"] = self._energies.copy()
+        return kwargs
+
+    @property
+    def _energy_shape(self) -> tuple[int, ...]:
+        # the energy axis of the results, between the rotation axes and the
+        # thickness axis; none for a single energy
+        return (len(self._energies),) if len(self._energies) > 1 else ()
+
+    @property
+    def _energy_axes_metadata(self) -> list[AxisMetadata]:
+        if len(self._energies) > 1:
+            return [EnergyAxis(values=tuple(float(e) for e in self._energies))]
+        return []
 
     def get_ensemble_hkl_mask(self) -> np.ndarray:
         """Get the mask selecting all the reciprocal space vectors included in the
@@ -2019,10 +2838,17 @@ class BlochwaveEnsemble(Ensemble, CopyMixin):
 
         Returns
         -------
-        np.ndarray
+        numpy.ndarray
             The mask selecting the reciprocal space vectors.
         """
         hkl = self._structure_factor.hkl
+        orientation_matrices = self.get_orientation_matrices().reshape(-1, 3, 3)
+
+        # Union across energies too, mirroring BlochWaves.__init__'s
+        # per-energy union mask -- each energy admits a different set of
+        # beams, and every energy in the ensemble must share the same
+        # reciprocal-space basis for the results to stack.
+        #
         # The ensemble takes the excitation errors from the unrotated cell and each
         # member from its rotated cell, which differ in the last bits. A beam on
         # the boundary of a member could then fall outside the ensemble's, which
@@ -2030,23 +2856,42 @@ class BlochwaveEnsemble(Ensemble, CopyMixin):
         # a band far wider than that rounding (~1e-15 1/A) and far narrower than any
         # spacing of beams: it can only add a beam to the union that no member has.
         boundary_tolerance = 1e-9
-        mask = filter_reciprocal_space_vectors(
-            hkl=hkl,
-            cell=self._structure_factor.cell,
-            energy=self.energy,
-            sg_max=self.sg_max + boundary_tolerance,
-            g_max=self.g_max + boundary_tolerance,
-            centering=self.centering,
-            orientation_matrices=self.get_orientation_matrices().reshape(-1, 3, 3),
-        )
+        mask = np.zeros(len(hkl), dtype=bool)
+        for energy in self._energies:
+            mask |= filter_reciprocal_space_vectors(
+                hkl=hkl,
+                cell=self._structure_factor.cell,
+                energy=float(energy),
+                sg_max=self.sg_max + boundary_tolerance,
+                g_max=self.g_max + boundary_tolerance,
+                centering=self.centering,
+                orientation_matrices=orientation_matrices,
+            )
         return mask
+
+    def _built_structure_factor(self) -> BaseStructureFactor:
+        """The structure factors, computed once for all the orientations: each
+        orientation's BlochWaves would otherwise compute them anew."""
+        if isinstance(self._structure_factor, StructureFactor):
+            return self._structure_factor.build(lazy=False)
+        return self._structure_factor
+
+    def _with_built_structure_factor(self) -> "BlochwaveEnsemble":
+        """A copy holding the computed structure factors, whose ensemble blocks then
+        share them instead of each computing them."""
+        pairs = zip(self._axes, self._rotations)
+        args: tuple[Any, ...] = tuple(itertools.chain(*pairs))
+        kwargs = self._copy_kwargs(exclude=("structure_factor",))
+        return self.__class__(
+            *args, structure_factor=self._built_structure_factor(), **kwargs
+        )
 
     def get_orientation_matrices(self) -> np.ndarray:
         """Get the orientation matrices for the ensemble.
 
         Returns
         -------
-        np.ndarray
+        numpy.ndarray
             The orientation matrices. The shape is the ensemble shape + (3, 3).
         """
         orientation_matrices = np.eye(3)
@@ -2060,15 +2905,25 @@ class BlochwaveEnsemble(Ensemble, CopyMixin):
                 ).as_matrix()
                 R = R[(slice(None),) + (None,) * (orientation_matrices.ndim - 2)]
             else:
-                R = Rotation.from_euler(axes, rotation).as_matrix()
+                R = Rotation.from_euler(
+                    axes, rotation, degrees=self._use_degrees
+                ).as_matrix()
 
             orientation_matrices = orientation_matrices @ R
 
-        return orientation_matrices @ self._orientation_matrix
+        # a fixed orientation, applied before the rotations
+        if self._orientation_matrix is not None:
+            orientation_matrices = orientation_matrices @ self._orientation_matrix
+
+        return orientation_matrices
 
     @property
     def structure_factor(self) -> BaseStructureFactor:
         return self._structure_factor
+
+    @property
+    def orientation_matrix(self) -> Optional[np.ndarray]:
+        return self._orientation_matrix
 
     @property
     def axes(self) -> Sequence[str]:
@@ -2083,13 +2938,9 @@ class BlochwaveEnsemble(Ensemble, CopyMixin):
         return self._use_degrees
 
     @property
-    def orientation_matrix(self) -> np.ndarray:
-        """The orientation the rotations are applied to."""
-        return self._orientation_matrix
-
-    @property
-    def energy(self) -> float:
-        return self._energy
+    def energy(self) -> float | BaseDistribution:
+        """Electron energy [eV], or the distribution of several energies."""
+        return _energy_or_distribution(self._energies)
 
     @property
     def centering(self) -> str:
@@ -2100,7 +2951,7 @@ class BlochwaveEnsemble(Ensemble, CopyMixin):
         return self._g_max
 
     @property
-    def use_wave_eq(self) -> bool:
+    def use_wave_eq(self) -> bool | Literal["exact"]:
         return self._use_wave_eq
 
     @property
@@ -2161,7 +3012,7 @@ class BlochwaveEnsemble(Ensemble, CopyMixin):
 
     @property
     def ensemble_shape(self) -> tuple[int, ...]:
-        return tuple(len(self._ensemble_rotations[i]) for i in self._ensemble_args)
+        return tuple(len(rotation) for rotation in self._ensemble_rotations)
 
     def _partition_args(
         self,
@@ -2171,8 +3022,8 @@ class BlochwaveEnsemble(Ensemble, CopyMixin):
         assert chunks is not None
         chunks = validate_chunks(self.ensemble_shape, chunks)
         blocks = tuple(
-            self._ensemble_rotations[i].divide(n, lazy=lazy)
-            for i, n in zip(self._ensemble_args, chunks)
+            rotation.divide(n, lazy=lazy)
+            for rotation, n in zip(self._ensemble_rotations, chunks)
         )
         return blocks
 
@@ -2233,9 +3084,14 @@ class BlochwaveEnsemble(Ensemble, CopyMixin):
 
         orientation_matrices = self.get_orientation_matrices()
 
-        shape = orientation_matrices.shape[:-2] + (
-            len(thicknesses),
-            hkl_mask.sum(),
+        # An energy ensemble inserts one more axis, between the rotation
+        # ensemble and (thickness, hkl) -- the axis order
+        # BlochWaves.calculate_diffraction_patterns's multi-energy branch
+        # produces per orientation.
+        shape = (
+            orientation_matrices.shape[:-2]
+            + self._energy_shape
+            + (len(thicknesses), hkl_mask.sum())
         )
 
         pbar_obj = TqdmWrapper(
@@ -2249,10 +3105,12 @@ class BlochwaveEnsemble(Ensemble, CopyMixin):
 
         # lil_matrix((np.prod(shape[:-1]), shape[-1]))
 
+        structure_factor = self._built_structure_factor()
+
         for i in np.ndindex(orientation_matrices.shape[:-2]):
             bw = BlochWaves(
-                structure_factor=self._structure_factor,
-                energy=self.energy,
+                structure_factor=structure_factor,
+                energy=self._energies,
                 sg_max=self.sg_max,
                 g_max=self.g_max,
                 orientation_matrix=orientation_matrices[i],
@@ -2306,18 +3164,25 @@ class BlochwaveEnsemble(Ensemble, CopyMixin):
         return_complex: bool,
         pbar: bool,
     ) -> tuple[da.core.Array, np.ndarray]:
-        blocks = self.ensemble_blocks(1)
+        blocks = self._with_built_structure_factor().ensemble_blocks(1)
 
         hkl_mask = self.get_ensemble_hkl_mask()
 
-        shape = self.ensemble_shape + (
-            len(thicknesses),
-            int(hkl_mask.sum()),
+        shape = (
+            self.ensemble_shape
+            + self._energy_shape
+            + (len(thicknesses), int(hkl_mask.sum()))
         )
 
         out_ind = tuple(range(len(shape)))
 
         xp = get_array_module(self.device)
+
+        # Every axis past the (chunked) rotation-ensemble axes is new to
+        # da.blockwise -- not derived from `blocks` -- so each needs its full
+        # size declared in new_axes, energy included when present.
+        n = len(self.ensemble_shape)
+        new_axes = dict(zip(out_ind[n:], shape[n:]))
 
         out = da.blockwise(
             self._run_calculate_diffraction_patterns,
@@ -2326,7 +3191,7 @@ class BlochwaveEnsemble(Ensemble, CopyMixin):
             tuple(range(len(self.ensemble_shape))),
             da.from_array(hkl_mask),
             (-1,),
-            new_axes={out_ind[-2]: shape[-2], out_ind[-1]: shape[-1]},
+            new_axes=new_axes,
             thicknesses=thicknesses,
             return_complex=return_complex,
             pbar=pbar,
@@ -2375,6 +3240,7 @@ class BlochwaveEnsemble(Ensemble, CopyMixin):
                 ThicknessAxis(label="z", units="Å", values=tuple(thicknesses))
             ]
 
+        _warn_if_single_precision()
         thicknesses = np.array(thicknesses, dtype=get_dtype())
 
         if thicknesses.ndim == 0:
@@ -2406,6 +3272,13 @@ class BlochwaveEnsemble(Ensemble, CopyMixin):
             np.swapaxes(orientation_matrices, -2, -1),
         )
 
+        # reciprocal_lattice_vectors never depends on energy -- the Ewald
+        # sphere does, but the rotated lattice itself doesn't -- so it gets a
+        # size-1 placeholder for the energy axis, in the position the array
+        # has it: __getitem__ zips the two positionally.
+        if self._energy_shape:
+            reciprocal_lattice_vectors = reciprocal_lattice_vectors[..., None, :, :]
+
         if squeeze_thickness_dim:
             array = array[..., 0, :]
             ensemble_axes_metadata = ensemble_axes_metadata[:-1]
@@ -2418,12 +3291,14 @@ class BlochwaveEnsemble(Ensemble, CopyMixin):
             reciprocal_lattice_vectors=reciprocal_lattice_vectors,
             ensemble_axes_metadata=[
                 *self.ensemble_axes_metadata,
+                *self._energy_axes_metadata,
                 *ensemble_axes_metadata,
             ],
             metadata={
                 "label": "intensity",
                 "units": "arb. unit",
-                "energy": self.energy,
+                # an energy ensemble carries its energies on the EnergyAxis
+                "energy": None if self._energy_shape else self.energy,
                 "sg_max": self.sg_max,
                 "g_max": self.g_max,
             },
@@ -2442,7 +3317,12 @@ class BlochwaveEnsemble(Ensemble, CopyMixin):
     ) -> np.ndarray:
         orientation_matrices = self.get_orientation_matrices()
 
-        shape = orientation_matrices.shape[:-2] + (len(thicknesses),) + gpts
+        shape = (
+            orientation_matrices.shape[:-2]
+            + self._energy_shape
+            + (len(thicknesses),)
+            + gpts
+        )
 
         pbar_obj = TqdmWrapper(
             enabled=pbar,
@@ -2453,10 +3333,12 @@ class BlochwaveEnsemble(Ensemble, CopyMixin):
         xp = get_array_module(self.device)
         array = xp.zeros(shape, dtype=get_dtype(complex=True))
 
+        structure_factor = self._built_structure_factor()
+
         for i in np.ndindex(orientation_matrices.shape[:-2]):
             bw = BlochWaves(
-                structure_factor=self._structure_factor,
-                energy=self.energy,
+                structure_factor=structure_factor,
+                energy=self._energies,
                 sg_max=self.sg_max,
                 g_max=self.g_max,
                 orientation_matrix=orientation_matrices[i],
@@ -2509,23 +3391,23 @@ class BlochwaveEnsemble(Ensemble, CopyMixin):
         g_max: Optional[float],
         pbar: bool,
     ) -> da.core.Array:
-        blocks = self.ensemble_blocks(1)
+        blocks = self._with_built_structure_factor().ensemble_blocks(1)
 
-        shape = self.ensemble_shape + (len(thicknesses),) + gpts
+        shape = self.ensemble_shape + self._energy_shape + (len(thicknesses),) + gpts
         out_ind = tuple(range(len(shape)))
 
         xp = get_array_module(self.device)
+
+        # the energy, thickness and grid axes are new to da.blockwise
+        n = len(self.ensemble_shape)
+        new_axes = dict(zip(out_ind[n:], shape[n:]))
 
         out = da.blockwise(
             self._run_calculate_exit_waves,
             out_ind,
             blocks,
             tuple(range(len(self.ensemble_shape))),
-            new_axes={
-                out_ind[-3]: shape[-3],
-                out_ind[-2]: shape[-2],
-                out_ind[-1]: shape[-1],
-            },
+            new_axes=new_axes,
             thicknesses=thicknesses,
             gpts=gpts,
             extent=extent,
@@ -2617,6 +3499,7 @@ class BlochwaveEnsemble(Ensemble, CopyMixin):
                 )
             ]
 
+        _warn_if_single_precision()
         thicknesses = np.array(thicknesses, dtype=get_dtype())
 
         if thicknesses.ndim == 0:
@@ -2651,9 +3534,11 @@ class BlochwaveEnsemble(Ensemble, CopyMixin):
         waves = Waves(
             array=array,
             extent=extent,
-            energy=self.energy,
+            # an energy ensemble carries its energies on the EnergyAxis
+            energy=None if self._energy_shape else self.energy,
             ensemble_axes_metadata=[
                 *self.ensemble_axes_metadata,
+                *self._energy_axes_metadata,
                 *ensemble_axes_metadata,
             ],
             metadata={"normalization": "reciprocal_space" if normalize else "values"},
