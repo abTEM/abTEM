@@ -105,8 +105,8 @@ grid:
   #           from atoms, also when a numeric sampling is its target; not with
   #           commensurate=False)
   #   true    additionally round gpts that Grid derives from a numeric sampling
-  #           elsewhere
-  #   false   never round
+  #           elsewhere (1 is read as true)
+  #   false   never round (0 is read as false)
   round-to-fast-fft: auto
 warnings:
   # Show the dask warning about the blockwise performance when the number are increased dramatically
