@@ -4751,7 +4751,7 @@ def test_common_log_limits_of_complex_profiles_cover_the_real_and_imaginary_line
         (np.uint8, 200),
         (np.uint16, 60000),
         (np.int16, 30000),
-        (np.int32, 2**20),
+        (np.int32, 2**30),
     ],
 )
 def test_binning_of_integer_counts_does_not_overflow(
@@ -4787,6 +4787,7 @@ def test_binning_of_integer_counts_does_not_overflow(
     assert binned.array.dtype == np.dtype(get_dtype())
     # every pixel inside the outer angle counts once, whatever the dtype
     n_pixels = asnumpy(patterns.integrate_radial(0, 40).compute().array)[0] / value
+    assert n_pixels * value > np.iinfo(dtype).max  # the sum overflows the counts' type
     np.testing.assert_allclose(asnumpy(binned.array).sum(), n_pixels * value, rtol=1e-5)
 
 
