@@ -344,6 +344,11 @@ Performance:
   `reduce` at a `dask.chunk-size` of 16 kB builds 3 instead of 165. The pool is held while the member is built and
   released when its build returns; values are unchanged
   ([PR #666](https://github.com/abTEM/abTEM/pull/666))
+- `ScanNoiseTransform` (`Images.scan_noise`) evaluates the raster-scan sinusoidal distortion as a blocked
+  matrix product using the separability of fast- and slow-axis pixel times, instead of broadcasting a
+  `(num_components, n_x, n_y)` array. For a 512 x 512 frame with 1000 components, peak allocation per axis
+  drops from ~4 GB to ~26 MB (from ~8 s to ~50 ms on CPU); values agree to float64 rounding
+  ([PR #731](https://github.com/abTEM/abTEM/pull/731))
 
 Dependencies:
 
