@@ -115,6 +115,9 @@ warnings:
   overspecified-grid: true
 potential:
   # Number of slices to build at once during multislice. "auto" = memory-budget-aware.
+  # A number or numeric string is truncated to an integer (2.5 is 2, "4" is 4) and
+  # used when positive. "auto" in any case, and any other value (null, 0, -1, a
+  # typo), chooses the size from the memory budget, the latter with a warning.
   slice-chunk-size: "auto"
   # The largest sampling [Å] of a Potential (and of the other fields built from
   # atoms) that is given neither `sampling` nor `gpts`; its grid is chosen
