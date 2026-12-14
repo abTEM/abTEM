@@ -4,7 +4,7 @@ The changes of each release, newest first.
 
 ## Upcoming: 1.2.0
 
-EBSD is new on `dev`. The phonon-loss workflow, the magnetic potentials and fields from GPAW and the plasmon fixes below are already in the 1.1.0 package; their entries were held back from the 1.1.0 changelog until the open work on them lands.
+EBSD is new on `dev`. The phonon-loss workflow and the magnetic potentials and fields from GPAW below are already in the 1.1.0 package; their entries were held back from the 1.1.0 changelog until the open work on them lands.
 
 Features:
 
@@ -40,16 +40,8 @@ Bugfixes:
   cause, where it said spglib was not installed. An error of the symmetry search of an EBSD reference pattern other
   than spglib finding no symmetry reaches the caller; the pattern was built with the symmetry unknown
   ([PR #697](https://github.com/abTEM/abTEM/pull/697))
-- Magnetic fields: `depth_profile` works for magnetic fields and vector potentials, keeping the components as an
-  ensemble axis (it raised a `RuntimeError`), and `GPAWMagneticField` and `GPAWVectorPotential` have the labelled
-  component axis of their base classes (it was `None`) ([PR #695](https://github.com/abTEM/abTEM/pull/695));
-  `FieldArray.tile()` works for vector-valued fields, and unsupported `frozen_phonons`/`repetitions` on magnetic
-  fields raise instead of being silently ignored ([PR #326](https://github.com/abTEM/abTEM/pull/326))
-- Plasmons: `MonteCarloPlasmons.draw_events` runs again, where it raised `TypeError` because
-  `PlasmonScatteringEvents` was abstract; the `CoreLoss.local_potential` docstring gives `max_angle` in mrad, not
-  degrees ([PR #617](https://github.com/abTEM/abTEM/pull/617)).
-  `PlasmonScatteringEvents.show_cumulative_scattering_events` plots the requested integer `num_excitations` instead
-  of the first and no longer prints the axes ([PR #695](https://github.com/abTEM/abTEM/pull/695))
+- Magnetic fields: `FieldArray.tile()` works for vector-valued fields, and unsupported `frozen_phonons`/`repetitions`
+  on magnetic fields raise instead of being silently ignored ([PR #326](https://github.com/abTEM/abTEM/pull/326))
 - The potentials with several ensemble axes that PRISM handles include an `EnergyResolvedAtomsEnsemble` (energy
   loss x configuration) ([PR #650](https://github.com/abTEM/abTEM/pull/650)), and a `GPAWPotential` of a single
   calculator with an `EnergyResolvedAtomsEnsemble` as `frozen_phonons` raises a `ValueError` at construction, as
@@ -67,7 +59,8 @@ Documentation:
 Planned for this release (not yet merged):
 
 - Support for skewed pixels (non-orthogonal x,y,z cell axes) ([PR #282](https://github.com/abTEM/abTEM/pull/282))
-- Plasmons: fast `PhaseScramblePlasmons` for multislice and PRISM, and `MonteCarloPlasmons` for Bloch wave
+- Plasmons: fast `PhaseScramblePlasmons` for multislice and PRISM, and `MonteCarloPlasmons` for Bloch waves
+  ([PR #385](https://github.com/abTEM/abTEM/pull/385))
 
 ## 1.1.0
 
