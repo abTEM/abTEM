@@ -29,109 +29,155 @@ first_derivative_fd_coefficients = {
 }
 
 
+_THREADS = 256
+
 _PAULI_KERNELS = r"""
 #include <cupy/complex.cuh>
+
+#define THREADS 256
 
 // One thread per element of the (batch, x, y) wave array; the thread index is
 // split into (m, i, j) with y fastest, so neighbouring threads read neighbouring
 // columns. Neighbours across the boundary are found by wrapping the index.
 //
-// Template parameter T is the complex floating-point type.
+// Template parameters: T the complex floating-point type, R its real type.
 
-// A_x d/dx + A_y d/dy of the waves at (m, i, j) for the fields ax, ay there.
-template<typename T>
+// Sum of v over the block, written to partial[blockIdx.x] by thread 0. Every
+// thread of the block must call it (a thread past the end passes 0). The
+// partial sums are added on the host side in a fixed order, so the total does
+// not change from run to run, as a sum with atomics would.
+template<typename R>
+__device__ __forceinline__ void block_sum(R v, R* __restrict__ partial) {
+    __shared__ R shared[THREADS];
+    shared[threadIdx.x] = v;
+    __syncthreads();
+    for (int stride = THREADS / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) shared[threadIdx.x] += shared[threadIdx.x + stride];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) partial[blockIdx.x] = shared[0];
+}
+
+template<typename T, typename R>
+__device__ __forceinline__ R abs_of(const T z) {
+    return sqrt(z.real() * z.real() + z.imag() * z.imag());
+}
+
+// A_x d/dx + A_y d/dy of the waves at (m, i, j), for the fields ax, ay there:
+// ax * (sum_k cx[k] a[i + k, j]) + ay * (sum_k cy[k] a[i, j + k]). The
+// coefficients are real, so each tap is two real multiplications, and the
+// complex fields multiply the two sums once instead of every tap.
+template<typename T, typename R>
 __device__ __forceinline__ T a_dot_grad_point(
-    const T* __restrict__ a, const T* __restrict__ cx, const T* __restrict__ cy,
+    const T* __restrict__ a, const R* __restrict__ cx, const R* __restrict__ cy,
     const int n, const int H, const int W,
     const int m, const int i, const int j, const T ax, const T ay
 ) {
     const T* am = a + (long long)m * H * W;
-    T cumul = T(0);
+    R sx_re = 0, sx_im = 0, sy_re = 0, sy_im = 0;
     for (int k = -n; k <= n; k++) {
         int ik = i + k;
         if (ik < 0) ik += H; else if (ik >= H) ik -= H;
         int jk = j + k;
         if (jk < 0) jk += W; else if (jk >= W) jk -= W;
-        cumul += ax * cx[k + n] * am[(long long)ik * W + j];
-        cumul += ay * cy[k + n] * am[(long long)i * W + jk];
+        const T vx = am[(long long)ik * W + j];
+        const T vy = am[(long long)i * W + jk];
+        const R ckx = cx[k + n];
+        const R cky = cy[k + n];
+        sx_re += ckx * vx.real();
+        sx_im += ckx * vx.imag();
+        sy_re += cky * vy.real();
+        sy_im += cky * vy.imag();
     }
-    return cumul;
+    return ax * T(sx_re, sx_im) + ay * T(sy_re, sy_im);
 }
 
-// out = scale * (A_x d/dx + A_y d/dy) a, and optionally accumulator += out.
+// out = scale * (A_x d/dx + A_y d/dy) a, and optionally accumulator += out;
+// partial[block] is the sum of |out| over the block.
 // Ax, Ay: (H, W); Ax_u: (Bu, W); Ay_u: (Bu, H), indexed by m % Bu.
-template<typename T>
+template<typename T, typename R>
 __device__ __forceinline__ void series_term_impl(
     T* __restrict__ out, const T* __restrict__ a,
     const T* __restrict__ Ax, const T* __restrict__ Ay,
     const T* __restrict__ Ax_u, const T* __restrict__ Ay_u,
-    const T* __restrict__ cx, const T* __restrict__ cy,
+    const R* __restrict__ cx, const R* __restrict__ cy,
     const T* __restrict__ scale, T* __restrict__ accumulator,
+    R* __restrict__ partial,
     const int accumulate, const int n, const int M, const int H, const int W,
     const int Bu
 ) {
     const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= (long long)M * H * W) return;
-    const int j = (int)(idx % W);
-    const long long r = idx / W;
-    const int i = (int)(r % H);
-    const int m = (int)(r / H);
-    const int bu = m % Bu;
+    R amplitude = 0;
+    if (idx < (long long)M * H * W) {
+        const int j = (int)(idx % W);
+        const long long r = idx / W;
+        const int i = (int)(r % H);
+        const int m = (int)(r / H);
+        const int bu = m % Bu;
 
-    const T ax = Ax[(long long)i * W + j] + Ax_u[(long long)bu * W + j];
-    const T ay = Ay[(long long)i * W + j] + Ay_u[(long long)bu * H + i];
-    const T value = scale[0] * a_dot_grad_point<T>(a, cx, cy, n, H, W, m, i, j, ax, ay);
-    out[idx] = value;
-    if (accumulate) accumulator[idx] += value;
+        const T ax = Ax[(long long)i * W + j] + Ax_u[(long long)bu * W + j];
+        const T ay = Ay[(long long)i * W + j] + Ay_u[(long long)bu * H + i];
+        const T value = scale[0]
+            * a_dot_grad_point<T, R>(a, cx, cy, n, H, W, m, i, j, ax, ay);
+        out[idx] = value;
+        if (accumulate) accumulator[idx] += value;
+        amplitude = abs_of<T, R>(value);
+    }
+    block_sum<R>(amplitude, partial);
 }
 
 // In place, for waves a of shape (P, 2, Q, H, W) with the spin axis second:
-// [up, down] <- t * [[u, ud], [du, conj(u)]] [up, down], pixel by pixel.
-template<typename T>
+// [up, down] <- t * [[u, ud], [du, conj(u)]] [up, down], pixel by pixel;
+// partial[block] is the sum of |up| + |down| of the result over the block.
+template<typename T, typename R>
 __device__ __forceinline__ void spin_rotation_impl(
     T* __restrict__ a, const T* __restrict__ t, const T* __restrict__ u,
-    const T* __restrict__ ud, const T* __restrict__ du,
+    const T* __restrict__ ud, const T* __restrict__ du, R* __restrict__ partial,
     const int P, const int Q, const int H, const int W
 ) {
     const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= (long long)P * Q * H * W) return;
-    const long long HW = (long long)H * W;
-    const int ij = (int)(idx % HW);
-    const long long r = idx / HW;
-    const int q = (int)(r % Q);
-    const int p = (int)(r / Q);
+    R amplitude = 0;
+    if (idx < (long long)P * Q * H * W) {
+        const long long HW = (long long)H * W;
+        const int ij = (int)(idx % HW);
+        const long long r = idx / HW;
+        const int q = (int)(r % Q);
+        const int p = (int)(r / Q);
 
-    const long long up_at = (((long long)p * 2 + 0) * Q + q) * HW + ij;
-    const long long down_at = (((long long)p * 2 + 1) * Q + q) * HW + ij;
-    const T up = a[up_at];
-    const T down = a[down_at];
-    const T uu = u[ij];
-    const T conj_u = T(uu.real(), -uu.imag());
-    a[up_at] = (uu * up + ud[ij] * down) * t[ij];
-    a[down_at] = (conj_u * down + du[ij] * up) * t[ij];
+        const long long up_at = (((long long)p * 2 + 0) * Q + q) * HW + ij;
+        const long long down_at = (((long long)p * 2 + 1) * Q + q) * HW + ij;
+        const T up = a[up_at];
+        const T down = a[down_at];
+        const T uu = u[ij];
+        const T conj_u = T(uu.real(), -uu.imag());
+        const T new_up = (uu * up + ud[ij] * down) * t[ij];
+        const T new_down = (conj_u * down + du[ij] * up) * t[ij];
+        a[up_at] = new_up;
+        a[down_at] = new_down;
+        amplitude = abs_of<T, R>(new_up) + abs_of<T, R>(new_down);
+    }
+    block_sum<R>(amplitude, partial);
 }
 
-#define PAULI_KERNELS(NAME, T) \
+#define PAULI_KERNELS(NAME, T, R) \
 extern "C" __global__ void series_term_##NAME( \
     T* out, const T* a, const T* Ax, const T* Ay, const T* Ax_u, const T* Ay_u, \
-    const T* cx, const T* cy, const T* scale, T* accumulator, int accumulate, \
-    int n, int M, int H, int W, int Bu \
+    const R* cx, const R* cy, const T* scale, T* accumulator, R* partial, \
+    int accumulate, int n, int M, int H, int W, int Bu \
 ) { \
-    series_term_impl<T>(out, a, Ax, Ay, Ax_u, Ay_u, cx, cy, scale, accumulator, \
-                        accumulate, n, M, H, W, Bu); \
+    series_term_impl<T, R>(out, a, Ax, Ay, Ax_u, Ay_u, cx, cy, scale, accumulator, \
+                           partial, accumulate, n, M, H, W, Bu); \
 } \
 extern "C" __global__ void spin_rotation_##NAME( \
-    T* a, const T* t, const T* u, const T* ud, const T* du, \
+    T* a, const T* t, const T* u, const T* ud, const T* du, R* partial, \
     int P, int Q, int H, int W \
 ) { \
-    spin_rotation_impl<T>(a, t, u, ud, du, P, Q, H, W); \
+    spin_rotation_impl<T, R>(a, t, u, ud, du, partial, P, Q, H, W); \
 }
 
-PAULI_KERNELS(c64, complex<float>)
-PAULI_KERNELS(c128, complex<double>)
+PAULI_KERNELS(c64, complex<float>, float)
+PAULI_KERNELS(c128, complex<double>, double)
 """
-
-_THREADS = 256
 
 
 @lru_cache(maxsize=None)
@@ -156,8 +202,9 @@ def _kernel_name(dtype) -> str:
     raise TypeError(f"the GPU kernels need complex64 or complex128, got {dtype}")
 
 
-def _launch(kernel, total: int, args: tuple) -> None:
-    kernel((math.ceil(total / _THREADS),), (_THREADS,), args)
+def _blocks(total: int) -> int:
+    """The number of blocks of `_THREADS` threads that cover `total` elements."""
+    return math.ceil(total / _THREADS)
 
 
 @lru_cache(maxsize=None)
@@ -194,8 +241,11 @@ def _a_dot_gradient_stencil(
         )
 
     c = np.array(first_derivative_fd_coefficients[accuracy])
-    cx = (c / sampling[0]).astype(dtype)
-    cy = (c / sampling[1]).astype(dtype)
+    # the coefficients are real: the taps multiply the waves by them, and the
+    # complex fields multiply the sums of the taps
+    real_dtype = np.zeros(1, dtype=dtype).real.dtype
+    cx = (c / sampling[0]).astype(real_dtype)
+    cy = (c / sampling[1]).astype(real_dtype)
     cx = np.roll(cx, -(len(cx) // 2))
     cy = np.roll(cy, -(len(cy) // 2))
     n = len(c) // 2
@@ -213,7 +263,8 @@ def _a_dot_gradient_stencil(
     @njit(inline="always", fastmath=True)
     def _point_cpu(a, m, i, j, ax, ay):
         _, H, W = a.shape
-        cumul = dtype(0.0)
+        sum_x = dtype(0.0)
+        sum_y = dtype(0.0)
         for k in range(-n, n + 1):
             ik = i + k
             if ik < 0:
@@ -225,9 +276,9 @@ def _a_dot_gradient_stencil(
                 jk += W
             elif jk >= W:
                 jk -= W
-            cumul += ax * cx[k] * a[m, ik, j]
-            cumul += ay * cy[k] * a[m, i, jk]
-        return cumul
+            sum_x += cx[k] * a[m, ik, j]
+            sum_y += cy[k] * a[m, i, jk]
+        return ax * sum_x + ay * sum_y
 
     # One pass over the rows of every member: rows rather than members are
     # the parallel unit, so a single probe position still uses every core.
@@ -270,23 +321,28 @@ def _a_dot_gradient_stencil(
     gpu_coefficients = {}
 
     def _gpu_launch(a, Ax, Ay, Ax_uniform, Ay_uniform, scale, out, accumulator,
-                    accumulate):
+                    accumulate, need_amplitude):
+        """Compute one term on the device; return the sum of its absolute values
+        (0.0 when `need_amplitude` is false)."""
         if not gpu_coefficients:
-            gpu_coefficients["x"] = cp.asarray(np.roll(cx, n).astype(dtype))
-            gpu_coefficients["y"] = cp.asarray(np.roll(cy, n).astype(dtype))
+            gpu_coefficients["x"] = cp.asarray(np.roll(cx, n))
+            gpu_coefficients["y"] = cp.asarray(np.roll(cy, n))
         series_term_kernel, _ = _pauli_kernels(_kernel_name(a.dtype))
         M, H, W = a.shape
-        _launch(
-            series_term_kernel, M * H * W,
+        blocks = _blocks(M * H * W)
+        partial = cp.empty(blocks, dtype=real_dtype)
+        series_term_kernel(
+            (blocks,), (_THREADS,),
             (
                 out, a, cp.ascontiguousarray(Ax), cp.ascontiguousarray(Ay),
                 cp.ascontiguousarray(Ax_uniform), cp.ascontiguousarray(Ay_uniform),
                 gpu_coefficients["x"], gpu_coefficients["y"],
-                cp.asarray([scale], dtype=dtype), accumulator, np.int32(accumulate),
-                np.int32(n), np.int32(M), np.int32(H), np.int32(W),
-                np.int32(Ax_uniform.shape[0]),
+                cp.asarray([scale], dtype=dtype), accumulator, partial,
+                np.int32(accumulate), np.int32(n), np.int32(M), np.int32(H),
+                np.int32(W), np.int32(Ax_uniform.shape[0]),
             ),
         )
+        return float(partial.sum()) if need_amplitude else 0.0
 
     def zero_uniform(xp, n_points):
         """A disabled uniform term: one row of zeros, broadcast by the
@@ -315,7 +371,9 @@ def _a_dot_gradient_stencil(
         if device == "cpu":
             _stencil_cpu(a, Ax, Ay, Ax_uniform, Ay_uniform, out)
         elif device == "gpu":
-            _gpu_launch(a, Ax, Ay, Ax_uniform, Ay_uniform, 1.0, out, out, False)
+            _gpu_launch(
+                a, Ax, Ay, Ax_uniform, Ay_uniform, 1.0, out, out, False, False
+            )
         else:
             raise ValueError(f"Unsupported device: {device}")
 
@@ -354,10 +412,10 @@ def _a_dot_gradient_stencil(
             )
             amplitude = row_amplitude.sum()
         elif device == "gpu":
-            _gpu_launch(
-                a, Ax, Ay, Ax_uniform, Ay_uniform, scale, out, accumulator, accumulate
+            amplitude = _gpu_launch(
+                a, Ax, Ay, Ax_uniform, Ay_uniform, scale, out, accumulator,
+                accumulate, True,
             )
-            amplitude = xp.abs(out).sum()
         else:
             raise ValueError(f"Unsupported device: {device}")
 
@@ -413,15 +471,18 @@ def spin_rotation(array, spin_axis, t, u, u_up_down, u_down_up):
         _spin_rotation_cpu(view, t, u, u_up_down, u_down_up, row_amplitude)
         return float(row_amplitude.sum())
     _, spin_rotation_kernel = _pauli_kernels(_kernel_name(array.dtype))
-    _launch(
-        spin_rotation_kernel, P * Q * shape[-2] * shape[-1],
+    blocks = _blocks(P * Q * shape[-2] * shape[-1])
+    partial = xp.empty(blocks, dtype=array.real.dtype)
+    spin_rotation_kernel(
+        (blocks,), (_THREADS,),
         (
             view, xp.ascontiguousarray(t), xp.ascontiguousarray(u),
             xp.ascontiguousarray(u_up_down), xp.ascontiguousarray(u_down_up),
-            np.int32(P), np.int32(Q), np.int32(shape[-2]), np.int32(shape[-1]),
+            partial, np.int32(P), np.int32(Q), np.int32(shape[-2]),
+            np.int32(shape[-1]),
         ),
     )
-    return float(xp.abs(array).sum())
+    return float(partial.sum())
 
 
 @njit(parallel=True)
