@@ -709,17 +709,17 @@ def _resolve_grid_and_slicing(
         default_box = tuple(float(length) for length in np.diag(cell))
     placed_box = box if box is not None else default_box
 
-    # A multi-configuration `AtomsEnsemble` (e.g. an MD trajectory), or an
-    # `EnergyResolvedAtomsEnsemble` of several configurations per energy, has no
-    # shared reference lattice: each configuration is an independent, generally
-    # non-commensurate snapshot, and `atoms` here is only the first frame, so
-    # commensurability is not searched for. A single configuration is the
-    # structure itself, just as it would be if passed as plain `Atoms`.
+    # An ensemble of several independent snapshots has no shared reference lattice:
+    # an `AtomsEnsemble` (e.g. an MD trajectory) or an `EnergyResolvedAtomsEnsemble`,
+    # counted over all its snapshots (energies times configurations). Each snapshot
+    # is a generally non-commensurate structure of its own, and `atoms` here is only
+    # the first one, so commensurability is not searched for. A single snapshot is
+    # the structure itself, just as it would be if passed as plain `Atoms`.
     # The members of a lazily read trajectory are not known here either.
     # (`FrozenPhonons` displaces one reference structure, so it is searched.)
     has_multiple_configs = (
         isinstance(frozen_phonons, (AtomsEnsemble, EnergyResolvedAtomsEnsemble))
-        and frozen_phonons.num_configs > 1
+        and int(np.prod(frozen_phonons.ensemble_shape)) > 1
     )
     atoms = frozen_phonons.atoms
     search = commensurate and not has_multiple_configs and isinstance(atoms, Atoms)
@@ -1906,8 +1906,8 @@ class Potential(_FieldBuilderFromAtoms, BasePotential):
         plain commensurate grid). The realized sampling is never coarser than
         requested. Where the commensurate grid would need more than 15 % more grid
         points than the plain grid, or along an axis on which the atoms are not
-        periodic (`pbc`), or for an `AtomsEnsemble` of several independent
-        configurations (e.g. an MD trajectory), the plain grid is used, rounded up to
+        periodic (`pbc`), or for an `AtomsEnsemble` or `EnergyResolvedAtomsEnsemble` of
+        several independent snapshots (e.g. an MD trajectory), the plain grid is used, rounded up to
         a fast FFT size. With `commensurate=False` the sampling gives the plain grid,
         as for the waves.
         If neither `sampling` nor `gpts` is given, the configured default
@@ -1925,7 +1925,8 @@ class Potential(_FieldBuilderFromAtoms, BasePotential):
         positions agree within 0.2 Å, so with a thickness below that a slice limit
         can fall inside a buckled plane. For
         atoms that are not periodic along the propagation direction, an
-        `AtomsEnsemble` of several configurations, or with `commensurate=False`,
+        `AtomsEnsemble` or `EnergyResolvedAtomsEnsemble` of several snapshots, or
+        with `commensurate=False`,
         the height of the potential is instead divided into the fewest equal
         slices that are no thicker than the thickness.
         The slice thickness may also be given as a sequence of values for each slice,
