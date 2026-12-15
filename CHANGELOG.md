@@ -11,6 +11,23 @@ Fixes that were also released in 1.0.11 are listed under that version as well.
 
 Features:
 
+- Parity projection separates one-phonon from multi-phonon scattering in energy-resolved phonon-loss
+  simulations: `EnergyResolvedAtomsEnsemble(..., parity_projection=True)` also propagates each snapshot's
+  displacement-reversed twin `2*R_eq - R`, and `phonon_loss_diffraction_patterns` then returns a leading
+  `"Phonon order"` axis with the channels `("all", "one", "multi")`. The odd part of the exit wave,
+  `(psi_real - psi_twin)/2`, carries only odd powers of the displacement, so the one-phonon channel needs no
+  coherent subtraction and avoids the catastrophic-cancellation floor of `I_incoherent - I_coherent`: in
+  single precision it reproduces its own double-precision result to ~3e-5, where the ordinary estimator is
+  off by a few percent. Multi-phonon contributions no longer leak into the wrong energy bin, which showed in
+  S(q, E) as a spurious dispersion repeated where no mode of that energy exists. The multi-phonon channel is
+  the variance of the even part across configurations and is evaluated in complex128 whatever precision is
+  configured, since it is an O(u^4) quantity sitting on O(1) Bragg intensities; `all == one + multi` holds
+  exactly. `unfold_loss_gain(measurement, temperature)` splits a bin's combined intensity into signed loss
+  and gain sides by Bose-Einstein detailed balance, taking a whole channel stack and selecting the
+  one-phonon channel itself, and `snapshot_statistics="classical"` gives the weights for
+  equipartition-sampled snapshots such as molecular dynamics, applying the quantum correction `x coth x`
+  ([issue #373](https://github.com/abTEM/abTEM/issues/373),
+  [PR #374](https://github.com/abTEM/abTEM/pull/374))
 - Double precision on Apple Metal: the device `mps` with `precision: float64` (it was refused before) keeps
   the data as float64 on the host and runs the Fourier multislice (also the core-loss one), the
   infinite-projection potential and the large host FFTs on the GPU in double-float arithmetic (pairs of
