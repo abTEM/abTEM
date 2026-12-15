@@ -848,6 +848,39 @@ def test_finite_projection_gpu_matches_cpu_near_atom_core(device):
     assert max_dev < 1e-4, f"GPU vs CPU max relative deviation {max_dev:.3e}"
 
 
+@pytest.mark.parametrize("device", [gpu])
+def test_finite_projection_gpu_handles_more_atoms_in_a_slice_than_cuda_has_blocks(
+    device,
+):
+    """The atoms of a slice are on the y axis of the CUDA grid, which CUDA limits to
+    65535 blocks; one call received all the atoms within the cutoff of a slice, set by
+    the slab, not the slice (91,810 for a Si slab of 40 x 40 x 2.2 nm)."""
+    from ase.build import bulk
+
+    slab = bulk("Si", cubic=True) * (74, 74, 4)
+    first_slice = 10
+
+    def build(dev):
+        pot = Potential(
+            slab,
+            gpts=(800, 800),
+            slice_thickness=1.0,
+            projection="finite",
+            commensurate=False,
+            device=dev,
+        )
+        array = pot.build(
+            lazy=False, first_slice=first_slice, last_slice=first_slice + 1
+        ).array
+        return np.asarray(array.get() if hasattr(array, "get") else array)
+
+    cpu = build("cpu")
+    gpu_array = build(device)
+
+    max_dev = np.abs(gpu_array - cpu).max() / cpu.max()
+    assert max_dev < 1e-4, f"GPU vs CPU max relative deviation {max_dev:.3e}"
+
+
 def test_integer_exit_planes_include_entrance_plane_up_to_num_slices():
     # issue #515: exit_planes == num_slices used to drop the thickness axis while
     # exit_planes == num_slices - 1 kept it

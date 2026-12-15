@@ -555,7 +555,9 @@ def test_bipprism_s2_vacuum_columns(monkeypatch, thicknesses, device):
         cols = np.rint(targets[:, 1] * extent[1]).astype(int) % gpts[1]
         phase = np.ones(len(targets), dtype=complex)
         for dz in thicknesses[1:]:
-            phase *= _free_space_propagator_array(-dz, gpts, (1., 1.), 100e3, "cpu")[rows, cols]
+            phase *= _free_space_propagator_array(-dz, gpts, (1., 1.), 100e3, "cpu")[
+                rows, cols
+            ]
         carrier = np.exp(2j * np.pi * (
             targets[:, 0, None, None] * iy[None, :, None]
             + targets[:, 1, None, None] * ix[None, None, :])) / np.prod(gpts)
@@ -677,3 +679,142 @@ def test_prism_eels_vacuum_detector_normalization(interpolation, inelastic_crop,
         # Single channel shares the real-space driver's cell detection grid,
         # including when the transition-potential crop is smaller than the cell.
         np.testing.assert_allclose(results["beam_basis", False], expected, rtol=1e-5, atol=1e-16)
+
+
+@pytest.mark.parametrize("reduction", ["beam_basis", "bipartite"])
+@pytest.mark.parametrize(
+    "detector",
+    [
+        abtem.WavesDetector(),
+        abtem.PixelatedDetector(reciprocal_space=False),
+        abtem.PixelatedDetector(max_angle="full", margin=3.0),
+        abtem.PixelatedDetector(max_angle="full", window_func="hann"),
+    ],
+    ids=["waves", "real-space-pixelated", "margin", "window-func"],
+)
+def test_single_channel_beam_basis_refuses_detectors_of_the_phase_or_real_space(
+    detector, reduction
+):
+    # The field of each site is Fourier transformed in the window around the site,
+    # not in the cell frame the real-space reduction detects in: only intensities in
+    # reciprocal space agree. The other detectors returned shifted fields.
+    sm, tp, scan, _, atoms = _vacuum_eels_setup()
+    for lazy in (False, True):
+        with pytest.raises(NotImplementedError, match="single-channel beam-basis"):
+            sm.transition_potential_scan(
+                tp,
+                scan=scan,
+                detectors=detector,
+                sites=atoms,
+                reduction=reduction,
+                partitions_s1=2 if reduction == "bipartite" else None,
+                double_channel=False,
+                lazy=lazy,
+            )
+
+
+def _off_centre_vacuum_eels_setup():
+    # A site away from the cell centre and a transition with a p-like part, so that
+    # the window around the site and the cell frame differ, and so do the fields
+    # of a frame-dependent detection.
+    gpts, extent, energy = (32, 32), (16.0, 16.0), 100e3
+    pot = abtem.PotentialArray(
+        np.zeros((1, *gpts)), slice_thickness=(1.0,), extent=extent
+    )
+    atoms = ase.Atoms(
+        "Si", positions=[(5.0, 11.0, 0.5)], cell=(*extent, 1.0), pbc=True
+    )
+    fy, fx = (np.fft.fftfreq(n, e / n) for n, e in zip(gpts, extent))
+    transition = np.exp(-2 * (fy[:, None] ** 2 + fx[None, :] ** 2)) * (
+        1 + 2j * fx[None, :]
+    )
+    tp = TransitionPotentialArray(
+        Z=14,
+        array=transition[None].astype(np.complex128),
+        energy=energy,
+        extent=extent,
+        ensemble_axes_metadata=[OrdinalAxis(values=(0,))],
+    )
+    sm = abtem.SMatrix(
+        potential=pot, energy=energy, semiangle_cutoff=20, downsample=False
+    )
+    scan = abtem.CustomScan([(8.0, 8.0), (4.0, 6.0), (12.0, 3.0)])
+    return sm, tp, scan, atoms
+
+
+@pytest.mark.float64
+@pytest.mark.parametrize(
+    "detector",
+    [
+        abtem.PixelatedDetector(max_angle="full"),
+        abtem.PixelatedDetector(max_angle="full", resample=(0.1, 0.1)),
+        abtem.AnnularDetector(0, 20),
+        abtem.FlexibleAnnularDetector(step_size=5.0),
+        abtem.SegmentedDetector(2, 2, inner=0, outer=20),
+        abtem.SpectralSlitDetector(width=2.0, q_max=20),
+    ],
+    ids=["pixelated", "resampled", "annular", "flexible", "segmented", "slit"],
+)
+def test_single_channel_beam_basis_agrees_with_real_space_for_an_off_centre_site(
+    detector,
+):
+    # The detectors the single-channel beam basis serves read reciprocal-space
+    # intensities, which do not depend on the frame of the field: away from the
+    # cell centre they agree with the real-space reduction as at the centre.
+    sm, tp, scan, atoms = _off_centre_vacuum_eels_setup()
+
+    def run(reduction):
+        result = sm.transition_potential_scan(
+            tp,
+            scan=scan,
+            detectors=detector,
+            sites=atoms,
+            reduction=reduction,
+            double_channel=False,
+            lazy=False,
+        )
+        return asnumpy(result.array)
+
+    with abtem.config.set({"precision": "float64"}):
+        expected = run("real_space")
+        actual = run("beam_basis")
+    assert expected.dtype == np.float64
+    assert np.abs(expected).max() > 0
+    np.testing.assert_allclose(
+        actual, expected, rtol=0, atol=1e-12 * np.abs(expected).max()
+    )
+
+
+def test_beam_basis_still_serves_every_detector_where_the_frame_is_irrelevant():
+    sm, tp, scan, pixelated, atoms = _vacuum_eels_setup()
+    for detector, double_channel in [
+        (pixelated, False),
+        (abtem.AnnularDetector(0, 20), False),
+        (abtem.SegmentedDetector(2, 2, inner=0, outer=20), False),
+        (abtem.SpectralSlitDetector(width=2.0, q_max=20), False),
+        (abtem.WavesDetector(), True),
+        (abtem.PixelatedDetector(reciprocal_space=False), True),
+    ]:
+        sm.transition_potential_scan(
+            tp,
+            scan=scan,
+            detectors=detector,
+            sites=atoms,
+            reduction="beam_basis",
+            double_channel=double_channel,
+        )
+
+
+def test_new_smatrix_parameters_follow_the_positional_ones_of_the_last_release():
+    # `upsample` and the C-PRISM parameters were inserted between `interpolation`
+    # and `downsample`, so a positional `downsample` switched on C-PRISM.
+    atoms = ase.Atoms("Si", positions=[(1, 1, 1)], cell=(4, 4, 4), pbc=True)
+    pot = abtem.Potential(atoms, gpts=32, slice_thickness=2.0)
+
+    s_matrix = abtem.SMatrix(
+        20, 100e3, pot, None, None, None, 2, "cutoff", "cpu", False
+    )
+
+    assert s_matrix.interpolation == (2, 2)
+    assert s_matrix.downsample == "cutoff"
+    assert not s_matrix.upsample
