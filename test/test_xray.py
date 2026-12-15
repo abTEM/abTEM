@@ -27,6 +27,13 @@ from abtem.inelastic.xray_data import (
 
 xraydb = pytest.importorskip("xraydb", reason="EDX data requires xraydb")
 
+# xraydb >= 4.6 warns that its Elam tables are unreliable below 500 eV. These
+# tests probe soft X-rays (C K, window cut-offs) on purpose, and check only
+# qualitative behaviour there.
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:Elam tables can be unreliable:UserWarning"
+)
+
 
 # Fluorescence yields from the Elam/Krause tabulation, i.e. the values the
 # adapter must reproduce exactly for a K edge.

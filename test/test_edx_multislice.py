@@ -758,7 +758,8 @@ class TestPrismEffectiveIonization:
         np.testing.assert_allclose(
             np.asarray(abtem.core.backend.asnumpy(got.array)),
             np.asarray(abtem.core.backend.asnumpy(reference.array)),
-            rtol=1e-6 if device == "cpu" else 1e-4,
+            # float32: CI's Linux BLAS lands 1.1e-6 apart over three slices.
+            rtol=1e-5 if device == "cpu" else 1e-4,
         )
 
     def test_exit_planes_are_resolved_and_monotonic(self):
