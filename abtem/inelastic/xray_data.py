@@ -29,6 +29,7 @@ a weighted sum -- see :meth:`~abtem.XrayDetector.to_counts_from_subshells`.
 from __future__ import annotations
 
 import re
+import warnings
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -44,6 +45,7 @@ __all__ = [
     "fluorescence_yield",
     "emission_lines",
     "line_families",
+    "known_line_names",
     "natural_width",
     "absorption_edge",
 ]
@@ -220,8 +222,18 @@ def _coster_kronig_cascade(
     ``total=True`` already folds the cascade in, and using it here would double
     count. The identity ``f13_total = f13_direct + f12 * f23`` holds exactly in
     the tabulation, which is a useful check.
+
+    A vacancy leaves a level by Coster-Kronig transfer, by an Auger transition
+    or radiatively, so the direct rates out of it can sum to at most one minus
+    its fluorescence yield. The tabulation breaks that for some M and N levels:
+    the M1-M3 rates of Ti to Nb sum to up to 1.9, and the N6 and N7 rates of
+    the heavy elements repeat one value that looks like the combined N6,7 rate.
+    Rates out of such a level are scaled down proportionally to the bound, with
+    a warning, so vacancies are still conserved; the levels concerned radiate
+    little, and the K and L shells are unaffected.
     """
     xraydb = _xraydb()
+    edges = None  # looked up only once there is something to transfer
 
     vacancies = dict(vacancies)
     for i, upper in enumerate(levels):
@@ -234,12 +246,28 @@ def _coster_kronig_cascade(
             if rate:
                 transfers[lower] = vacancies[upper] * rate
 
+        if not transfers:
+            continue
+
+        if edges is None:
+            edges = xraydb.xray_edges(symbol)
         outgoing = sum(transfers.values())
-        if outgoing > vacancies[upper]:
-            raise RuntimeError(
-                f"Coster-Kronig rates out of {symbol} {upper} sum to more than "
-                "one; the tabulation cannot be applied as a cascade"
+        omega = edges[upper].fyield if upper in edges else 0.0
+        bound = (1.0 - omega) * vacancies[upper]
+        if outgoing > bound:
+            warnings.warn(
+                f"the tabulated Coster-Kronig rates out of {symbol} {upper} sum "
+                f"to {outgoing / vacancies[upper]:.3f}, more than the "
+                f"{1.0 - omega:.3f} a level can lose without radiating; they "
+                "are scaled down to it, so the vacancy distribution over this "
+                "shell is uncertain",
+                RuntimeWarning,
+                stacklevel=2,
             )
+            transfers = {
+                lower: amount * bound / outgoing for lower, amount in transfers.items()
+            }
+            outgoing = bound
 
         vacancies[upper] -= outgoing
         for lower, amount in transfers.items():
@@ -287,7 +315,7 @@ def vacancy_distribution(
     n, l : int
         Quantum numbers of the ionised subshell.
     coster_kronig : bool, optional
-        Apply the intra-subshell Coster-Kronig transfer. Default is True.
+        Apply Coster-Kronig transfer across the shell. Default is True.
 
     Returns
     -------
@@ -323,7 +351,7 @@ def fluorescence_yield(
     n, l : int
         Quantum numbers of the ionised subshell.
     coster_kronig : bool, optional
-        Apply the intra-subshell Coster-Kronig transfer. Default is True.
+        Apply Coster-Kronig transfer across the shell. Default is True.
 
     Returns
     -------
@@ -367,7 +395,7 @@ def emission_lines(
     n, l : int
         Quantum numbers of the ionised subshell.
     coster_kronig : bool, optional
-        Apply the intra-subshell Coster-Kronig transfer. Default is True.
+        Apply Coster-Kronig transfer across the shell. Default is True.
     min_intensity : float, optional
         Discard lines emitting fewer photons per ionisation than this. Default
         is 0.0, which keeps every tabulated line.
@@ -376,7 +404,10 @@ def emission_lines(
     -------
     lines : dict
         Mapping of Siegbahn name to :class:`EmissionLine`, sorted by decreasing
-        intensity. The intensities sum to :func:`fluorescence_yield`.
+        intensity. The intensities sum to :func:`fluorescence_yield`, except
+        that a level for which xraydb tabulates no lines contributes none (e.g.
+        M4 and M5 below about Z = 56, and the M1-M3 levels of many elements);
+        such an edge may yield no lines at all.
 
     Examples
     --------
@@ -453,6 +484,40 @@ def _emission_lines(
             )
 
     return dict(sorted(collected.items(), key=lambda kv: -kv[1].intensity))
+
+
+@lru_cache(maxsize=None)
+def known_line_names() -> frozenset[str]:
+    """
+    Every Siegbahn line name and line family that xraydb tabulates, for any
+    element and level, e.g. ``"Ka1"`` and ``"Ka"``.
+
+    Used to tell a misspelt line from one that the element or edge at hand
+    simply does not emit.
+
+    Returns
+    -------
+    names : frozenset of str
+    """
+    xraydb = _xraydb()
+    names: set[str] = set()
+    for symbol in chemical_symbols[1:]:
+        try:
+            lines = xraydb.xray_lines(symbol)
+        except Exception:  # elements beyond the tabulation
+            continue
+        for name, line in lines.items():
+            names.add(name)
+            names.add(
+                EmissionLine(
+                    name=name,
+                    energy=line.energy,
+                    intensity=line.intensity,
+                    initial_level=line.initial_level,
+                    final_level=line.final_level,
+                ).family
+            )
+    return frozenset(names)
 
 
 def line_families(lines: dict[str, EmissionLine]) -> dict[str, list[EmissionLine]]:

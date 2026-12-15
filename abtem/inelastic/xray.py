@@ -10,7 +10,8 @@ converting an ionisation probability into detected X-ray counts:
 where :math:`\\omega` is the fluorescence yield of the ionised subshell,
 :math:`b_L` the radiative branching ratio into line :math:`L`, :math:`\\Omega`
 the collected solid angle and :math:`\\varepsilon` the detection efficiency.
-Emission is assumed isotropic and specimen self-absorption is neglected.
+Emission is assumed isotropic; specimen self-absorption is optional (see
+:class:`SpecimenAbsorption`).
 
 .. warning::
     The multislice path that computes :math:`P_\\mathrm{ion}` integrated over all
@@ -23,6 +24,7 @@ Emission is assumed isotropic and specimen self-absorption is neglected.
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence, cast
@@ -35,6 +37,8 @@ from abtem.core.utils import CopyMixin, get_dtype
 from abtem.inelastic.xray_data import (
     EmissionLine,
     emission_lines,
+    fluorescence_yield,
+    known_line_names,
     line_families,
 )
 
@@ -315,8 +319,8 @@ class XrayDetector(IonizationDetector):
     Detector for characteristic X-ray emission.
 
     Converts an ionisation probability into detected photons per incident
-    electron, assuming isotropic emission and no self-absorption in the
-    specimen.
+    electron, assuming isotropic emission. Self-absorption in the specimen is
+    neglected unless ``absorption`` is given.
 
     Parameters
     ----------
@@ -332,8 +336,8 @@ class XrayDetector(IonizationDetector):
         families (``"Ka"``). Default is ``"all"``, which detects every
         tabulated line of the ionised subshell.
     coster_kronig : bool, optional
-        Apply Coster-Kronig redistribution of the vacancy within the ionised
-        subshell. Default is True.
+        Apply Coster-Kronig redistribution of the vacancy across the shell of
+        the ionised subshell. Default is True.
     absorption : SpecimenAbsorption, optional
         Attenuation of the emitted photons inside the specimen. Default is
         None, i.e. a transparent specimen. Needs the emission depth, which the
@@ -468,7 +472,7 @@ class XrayDetector(IonizationDetector):
 
     @property
     def coster_kronig(self) -> bool:
-        """Coster-Kronig redistribution is applied within the ionised subshell."""
+        """Coster-Kronig redistribution is applied across the shell."""
         return self._coster_kronig
 
     @property
@@ -544,11 +548,33 @@ class XrayDetector(IonizationDetector):
         }
 
         if not selected:
-            available = sorted({line.family for line in lines.values()})
-            raise ValueError(
-                f"none of the requested lines {self._lines} are emitted by "
-                f"{element} (n={n}, l={l}); available families are {available}"
-            )
+            # A misspelt line is an error. A real line that this edge does not
+            # emit is not: one detector serves several elements and edges (a
+            # 2s edge without Coster-Kronig transfer emits no La, for instance),
+            # and it detects nothing there.
+            unknown = [
+                name
+                for name in self._lines
+                if name != "all" and name not in known_line_names()
+            ]
+            if unknown:
+                raise ValueError(
+                    f"{unknown} are not emission lines or line families; give "
+                    "Siegbahn names such as 'Ka1' or families such as 'Ka'"
+                )
+
+            if not lines and fluorescence_yield(
+                element, n, l, coster_kronig=self._coster_kronig
+            ):
+                warnings.warn(
+                    f"xraydb tabulates no emission lines for {element} (n={n}, "
+                    f"l={l}), although its fluorescence yield is "
+                    f"{fluorescence_yield(element, n, l, self._coster_kronig):.3g}; "
+                    "the detected yield is taken as zero",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+            return {}
 
         energies = np.array(
             [line.energy for line in selected.values()], dtype=get_dtype()
@@ -637,6 +663,8 @@ class XrayDetector(IonizationDetector):
             )
 
         lines = self.detected_lines(element, n, l)
+        if not lines:
+            return 0.0
         energies = np.array(
             [line.energy for line in lines.values()], dtype=get_dtype()
         )
@@ -777,6 +805,10 @@ class XrayDetector(IonizationDetector):
         from abtem.array import stack
 
         families = self.detected_families(element, n, l)
+        if not families:
+            # Nothing of the selection is emitted, so there is no family axis
+            # to stack along: the total, zero.
+            return _scale(ionization, 0.0)
 
         measurements = []
         for members in families.values():

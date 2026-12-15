@@ -320,10 +320,32 @@ class TestXrayDetector:
         beta = XrayDetector(solid_angle=1.0, lines="Kb").total_yield("Cu", 1, 0)
         assert alpha + beta == pytest.approx(everything)
 
-    def test_unavailable_line_raises_with_available_families(self):
+    def test_line_the_edge_does_not_emit_detects_nothing(self):
+        # One detector serves several edges; a K edge emits no La.
         detector = XrayDetector(solid_angle=1.0, lines="La")
-        with pytest.raises(ValueError, match="available families"):
+        assert detector.detected_lines("Cu", 1, 0) == {}
+        assert detector.total_yield("Cu", 1, 0) == 0.0
+
+    def test_misspelt_line_raises(self):
+        detector = XrayDetector(solid_angle=1.0, lines="Kz")
+        with pytest.raises(ValueError, match="not emission lines"):
             detector.detected_lines("Cu", 1, 0)
+
+    def test_edge_without_tabulated_lines_yields_zero_with_a_warning(self):
+        # xraydb lists no lines for Ag M4/M5, although its fluorescence yield
+        # is nonzero; a 3d edge used to raise here, aborting a whole scan.
+        assert fluorescence_yield("Ag", 3, 2) > 0.0
+        detector = XrayDetector(solid_angle=1.0)
+        with pytest.warns(RuntimeWarning, match="no emission lines"):
+            assert detector.total_yield("Ag", 3, 2) == 0.0
+
+    def test_per_family_counts_of_an_edge_emitting_nothing_are_zero(self):
+        from abtem.measurements import Images
+
+        ionization = Images(np.ones((2, 2)), sampling=(0.1, 0.1))
+        detector = XrayDetector(solid_angle=1.0, lines="La")
+        counts = detector.to_counts(ionization, "Cu", 1, 0, per_family=True)
+        assert np.all(np.asarray(counts.array) == 0.0)
 
     def test_empty_line_selection_raises(self):
         with pytest.raises(ValueError):
@@ -560,6 +582,35 @@ class TestCrossShellCosterKronig:
         assert "L3" in {line.initial_level for line in lines.values()}
 
 
+class TestOverfullCosterKronigTabulation:
+    """xraydb's direct rates out of some levels sum to more than a level can
+    lose (Fe M2 to 1.93); they used to raise for the 3s and 3p edges of Ti to
+    Nb and the 4s edge of Au."""
+
+    @pytest.mark.parametrize("element, n, l", [("Fe", 3, 0), ("Ti", 3, 1), ("Au", 4, 0)])
+    def test_rates_are_capped_and_vacancies_conserved(self, element, n, l):
+        from abtem.inelastic.xray_data import _vacancy_distribution
+
+        # The warning comes from the cascade, which is cached.
+        _vacancy_distribution.cache_clear()
+        with pytest.warns(RuntimeWarning, match="Coster-Kronig rates"):
+            distribution = vacancy_distribution(element, n, l)
+        assert sum(distribution.values()) == pytest.approx(1.0, abs=1e-12)
+        assert all(v >= 0.0 for v in distribution.values())
+
+    def test_well_tabulated_levels_are_unchanged(self):
+        # The L shell of Ag sums to well below one: no cap, no warning, and the
+        # L3 share of an L1 vacancy matches xraydb's own cascaded total.
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            distribution = vacancy_distribution("Ag", 2, 0)
+        assert distribution["L3"] == pytest.approx(
+            xraydb.ck_probability("Ag", "L1", "L3", total=True), rel=1e-6
+        )
+
+
 class TestCrossShellCosterKronigMShell:
     """The same cross-shell migration as TestCrossShellCosterKronig, but for
     the 5-level M shell (M1..M5), which exercises transfers that skip levels
@@ -724,6 +775,17 @@ class TestCombineSubshells:
     def test_empty_input_is_refused(self):
         with pytest.raises(ValueError, match="at least one subshell"):
             XrayDetector(solid_angle=0.7).to_counts_from_subshells({}, "Ag")
+
+    def test_subshell_emitting_none_of_the_selection_contributes_zero(self):
+        # Without Coster-Kronig transfer an L1 vacancy stays in L1, which emits
+        # no La; the L1 term is zero, not an error.
+        detector = XrayDetector(solid_angle=0.7, lines="La", coster_kronig=False)
+        got = detector.to_counts_from_subshells(
+            {(2, 0): self._image(1e-3), (2, 1): self._image(2e-3)}, "Ag"
+        )
+        expected = 2e-3 * detector.total_yield("Ag", 2, 1)
+        assert expected > 0.0
+        assert float(np.asarray(got.array)[0, 0]) == pytest.approx(expected)
 
 
 class TestSpecimenAbsorption:
