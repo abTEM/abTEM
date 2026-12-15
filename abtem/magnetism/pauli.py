@@ -6,9 +6,9 @@ from typing import Callable
 
 import numba  # type: ignore
 import numpy as np
-from numba import cuda, njit, prange
+from numba import njit, prange
 
-from abtem.core.backend import get_array_module
+from abtem.core.backend import check_cupy_is_installed, cp, get_array_module
 
 # 1D first-derivative centered stencils
 first_derivative_fd_coefficients = {
@@ -29,11 +29,135 @@ first_derivative_fd_coefficients = {
 }
 
 
-def _launch_3d(kernel, shape, *args):
-    """Launch a CUDA kernel over a (batch, x, y) grid of `shape`."""
-    threads = (4, 8, 8)
-    blocks = tuple(math.ceil(size / t) for size, t in zip(shape, threads))
-    kernel[blocks, threads](*args)
+_PAULI_KERNELS = r"""
+#include <cupy/complex.cuh>
+
+// One thread per element of the (batch, x, y) wave array; the thread index is
+// split into (m, i, j) with y fastest, so neighbouring threads read neighbouring
+// columns. Neighbours across the boundary are found by wrapping the index.
+//
+// Template parameter T is the complex floating-point type.
+
+// A_x d/dx + A_y d/dy of the waves at (m, i, j) for the fields ax, ay there.
+template<typename T>
+__device__ __forceinline__ T a_dot_grad_point(
+    const T* __restrict__ a, const T* __restrict__ cx, const T* __restrict__ cy,
+    const int n, const int H, const int W,
+    const int m, const int i, const int j, const T ax, const T ay
+) {
+    const T* am = a + (long long)m * H * W;
+    T cumul = T(0);
+    for (int k = -n; k <= n; k++) {
+        int ik = i + k;
+        if (ik < 0) ik += H; else if (ik >= H) ik -= H;
+        int jk = j + k;
+        if (jk < 0) jk += W; else if (jk >= W) jk -= W;
+        cumul += ax * cx[k + n] * am[(long long)ik * W + j];
+        cumul += ay * cy[k + n] * am[(long long)i * W + jk];
+    }
+    return cumul;
+}
+
+// out = scale * (A_x d/dx + A_y d/dy) a, and optionally accumulator += out.
+// Ax, Ay: (H, W); Ax_u: (Bu, W); Ay_u: (Bu, H), indexed by m % Bu.
+template<typename T>
+__device__ __forceinline__ void series_term_impl(
+    T* __restrict__ out, const T* __restrict__ a,
+    const T* __restrict__ Ax, const T* __restrict__ Ay,
+    const T* __restrict__ Ax_u, const T* __restrict__ Ay_u,
+    const T* __restrict__ cx, const T* __restrict__ cy,
+    const T* __restrict__ scale, T* __restrict__ accumulator,
+    const int accumulate, const int n, const int M, const int H, const int W,
+    const int Bu
+) {
+    const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (long long)M * H * W) return;
+    const int j = (int)(idx % W);
+    const long long r = idx / W;
+    const int i = (int)(r % H);
+    const int m = (int)(r / H);
+    const int bu = m % Bu;
+
+    const T ax = Ax[(long long)i * W + j] + Ax_u[(long long)bu * W + j];
+    const T ay = Ay[(long long)i * W + j] + Ay_u[(long long)bu * H + i];
+    const T value = scale[0] * a_dot_grad_point<T>(a, cx, cy, n, H, W, m, i, j, ax, ay);
+    out[idx] = value;
+    if (accumulate) accumulator[idx] += value;
+}
+
+// In place, for waves a of shape (P, 2, Q, H, W) with the spin axis second:
+// [up, down] <- t * [[u, ud], [du, conj(u)]] [up, down], pixel by pixel.
+template<typename T>
+__device__ __forceinline__ void spin_rotation_impl(
+    T* __restrict__ a, const T* __restrict__ t, const T* __restrict__ u,
+    const T* __restrict__ ud, const T* __restrict__ du,
+    const int P, const int Q, const int H, const int W
+) {
+    const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (long long)P * Q * H * W) return;
+    const long long HW = (long long)H * W;
+    const int ij = (int)(idx % HW);
+    const long long r = idx / HW;
+    const int q = (int)(r % Q);
+    const int p = (int)(r / Q);
+
+    const long long up_at = (((long long)p * 2 + 0) * Q + q) * HW + ij;
+    const long long down_at = (((long long)p * 2 + 1) * Q + q) * HW + ij;
+    const T up = a[up_at];
+    const T down = a[down_at];
+    const T uu = u[ij];
+    const T conj_u = T(uu.real(), -uu.imag());
+    a[up_at] = (uu * up + ud[ij] * down) * t[ij];
+    a[down_at] = (conj_u * down + du[ij] * up) * t[ij];
+}
+
+#define PAULI_KERNELS(NAME, T) \
+extern "C" __global__ void series_term_##NAME( \
+    T* out, const T* a, const T* Ax, const T* Ay, const T* Ax_u, const T* Ay_u, \
+    const T* cx, const T* cy, const T* scale, T* accumulator, int accumulate, \
+    int n, int M, int H, int W, int Bu \
+) { \
+    series_term_impl<T>(out, a, Ax, Ay, Ax_u, Ay_u, cx, cy, scale, accumulator, \
+                        accumulate, n, M, H, W, Bu); \
+} \
+extern "C" __global__ void spin_rotation_##NAME( \
+    T* a, const T* t, const T* u, const T* ud, const T* du, \
+    int P, int Q, int H, int W \
+) { \
+    spin_rotation_impl<T>(a, t, u, ud, du, P, Q, H, W); \
+}
+
+PAULI_KERNELS(c64, complex<float>)
+PAULI_KERNELS(c128, complex<double>)
+"""
+
+_THREADS = 256
+
+
+@lru_cache(maxsize=None)
+def _pauli_kernels(name: str) -> tuple[Callable, Callable]:
+    """The compiled (series term, spin rotation) kernels for the complex type
+    `name`, "c64" or "c128". Compiled once and cached by CuPy."""
+    check_cupy_is_installed()
+    # no --std option: the dialect requirement comes from CuPy's bundled headers
+    # (see `abtem.finite_difference._init_laplace_stencil_kernels`)
+    module = cp.RawModule(code=_PAULI_KERNELS)
+    return (
+        module.get_function(f"series_term_{name}"),
+        module.get_function(f"spin_rotation_{name}"),
+    )
+
+
+def _kernel_name(dtype) -> str:
+    if dtype == np.complex64:
+        return "c64"
+    if dtype == np.complex128:
+        return "c128"
+    raise TypeError(f"the GPU kernels need complex64 or complex128, got {dtype}")
+
+
+def _launch(kernel, total: int, args: tuple) -> None:
+    kernel((math.ceil(total / _THREADS),), (_THREADS,), args)
 
 
 @lru_cache(maxsize=None)
@@ -141,47 +265,28 @@ def _a_dot_gradient_stencil(
                 amplitude += abs(value)
             row_amplitude[r] = amplitude
 
-    @cuda.jit(device=True)
-    def _point_gpu(a, m, i, j, ax, ay):
-        _, H, W = a.shape
-        cumul = dtype(0.0)
-        for k in range(-n, n + 1):
-            ik = i + k
-            if ik < 0:
-                ik += H
-            elif ik >= H:
-                ik -= H
-            jk = j + k
-            if jk < 0:
-                jk += W
-            elif jk >= W:
-                jk -= W
-            cumul += ax * cx[k] * a[m, ik, j]
-            cumul += ay * cy[k] * a[m, i, jk]
-        return cumul
+    # The coefficients of the GPU kernels, in natural order (index k + n for
+    # offset k) and on the device, made when the first term is computed.
+    gpu_coefficients = {}
 
-    @cuda.jit
-    def _stencil_gpu(a, Ax, Ay, Ax_u, Ay_u, out):
-        m, i, j = cuda.grid(3)
+    def _gpu_launch(a, Ax, Ay, Ax_uniform, Ay_uniform, scale, out, accumulator,
+                    accumulate):
+        if not gpu_coefficients:
+            gpu_coefficients["x"] = cp.asarray(np.roll(cx, n).astype(dtype))
+            gpu_coefficients["y"] = cp.asarray(np.roll(cy, n).astype(dtype))
+        series_term_kernel, _ = _pauli_kernels(_kernel_name(a.dtype))
         M, H, W = a.shape
-        if m < M and i < H and j < W:
-            bu = m % Ax_u.shape[0]
-            ax = Ax[i, j] + Ax_u[bu, j]
-            ay = Ay[i, j] + Ay_u[bu, i]
-            out[m, i, j] = _point_gpu(a, m, i, j, ax, ay)
-
-    @cuda.jit
-    def _series_term_gpu(a, Ax, Ay, Ax_u, Ay_u, scale, out, accumulator, accumulate):
-        m, i, j = cuda.grid(3)
-        M, H, W = a.shape
-        if m < M and i < H and j < W:
-            bu = m % Ax_u.shape[0]
-            ax = Ax[i, j] + Ax_u[bu, j]
-            ay = Ay[i, j] + Ay_u[bu, i]
-            value = scale[0] * _point_gpu(a, m, i, j, ax, ay)
-            out[m, i, j] = value
-            if accumulate:
-                accumulator[m, i, j] += value
+        _launch(
+            series_term_kernel, M * H * W,
+            (
+                out, a, cp.ascontiguousarray(Ax), cp.ascontiguousarray(Ay),
+                cp.ascontiguousarray(Ax_uniform), cp.ascontiguousarray(Ay_uniform),
+                gpu_coefficients["x"], gpu_coefficients["y"],
+                cp.asarray([scale], dtype=dtype), accumulator, np.int32(accumulate),
+                np.int32(n), np.int32(M), np.int32(H), np.int32(W),
+                np.int32(Ax_uniform.shape[0]),
+            ),
+        )
 
     def zero_uniform(xp, n_points):
         """A disabled uniform term: one row of zeros, broadcast by the
@@ -210,7 +315,7 @@ def _a_dot_gradient_stencil(
         if device == "cpu":
             _stencil_cpu(a, Ax, Ay, Ax_uniform, Ay_uniform, out)
         elif device == "gpu":
-            _launch_3d(_stencil_gpu, a.shape, a, Ax, Ay, Ax_uniform, Ay_uniform, out)
+            _gpu_launch(a, Ax, Ay, Ax_uniform, Ay_uniform, 1.0, out, out, False)
         else:
             raise ValueError(f"Unsupported device: {device}")
 
@@ -249,9 +354,8 @@ def _a_dot_gradient_stencil(
             )
             amplitude = row_amplitude.sum()
         elif device == "gpu":
-            _launch_3d(
-                _series_term_gpu, a.shape, a, Ax, Ay, Ax_uniform, Ay_uniform,
-                xp.asarray([scale], dtype=dtype), out, accumulator, accumulate,
+            _gpu_launch(
+                a, Ax, Ay, Ax_uniform, Ay_uniform, scale, out, accumulator, accumulate
             )
             amplitude = xp.abs(out).sum()
         else:
@@ -288,21 +392,6 @@ def _spin_rotation_cpu(a, t, u, u_up_down, u_down_up, row_amplitude):
         row_amplitude[r] = amplitude
 
 
-@cuda.jit
-def _spin_rotation_gpu(a, t, u, u_up_down, u_down_up):
-    pq, i, j = cuda.grid(3)
-    P, _, Q, H, W = a.shape
-    if pq < P * Q and i < H and j < W:
-        p = pq // Q
-        q = pq % Q
-        up = a[p, 0, q, i, j]
-        down = a[p, 1, q, i, j]
-        a[p, 0, q, i, j] = (u[i, j] * up + u_up_down[i, j] * down) * t[i, j]
-        a[p, 1, q, i, j] = (
-            u[i, j].conjugate() * down + u_down_up[i, j] * up
-        ) * t[i, j]
-
-
 def spin_rotation(array, spin_axis, t, u, u_up_down, u_down_up):
     """
     Apply, in place and in one pass, the per-pixel spin rotation
@@ -323,9 +412,14 @@ def spin_rotation(array, spin_axis, t, u, u_up_down, u_down_up):
         row_amplitude = np.empty(P * Q * shape[-2], dtype=array.real.dtype)
         _spin_rotation_cpu(view, t, u, u_up_down, u_down_up, row_amplitude)
         return float(row_amplitude.sum())
-    _launch_3d(
-        _spin_rotation_gpu, (P * Q,) + shape[-2:], view, t, u, u_up_down,
-        u_down_up,
+    _, spin_rotation_kernel = _pauli_kernels(_kernel_name(array.dtype))
+    _launch(
+        spin_rotation_kernel, P * Q * shape[-2] * shape[-1],
+        (
+            view, xp.ascontiguousarray(t), xp.ascontiguousarray(u),
+            xp.ascontiguousarray(u_up_down), xp.ascontiguousarray(u_down_up),
+            np.int32(P), np.int32(Q), np.int32(shape[-2]), np.int32(shape[-1]),
+        ),
     )
     return float(xp.abs(array).sum())
 
