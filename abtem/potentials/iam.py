@@ -709,14 +709,17 @@ def _resolve_grid_and_slicing(
         default_box = tuple(float(length) for length in np.diag(cell))
     placed_box = box if box is not None else default_box
 
-    # A multi-configuration `AtomsEnsemble` (e.g. an MD trajectory) has no shared
-    # reference lattice: each configuration is an independent, generally
+    # A multi-configuration `AtomsEnsemble` (e.g. an MD trajectory), or an
+    # `EnergyResolvedAtomsEnsemble` of several configurations per energy, has no
+    # shared reference lattice: each configuration is an independent, generally
     # non-commensurate snapshot, and `atoms` here is only the first frame, so
     # commensurability is not searched for. A single configuration is the
     # structure itself, just as it would be if passed as plain `Atoms`.
     # The members of a lazily read trajectory are not known here either.
+    # (`FrozenPhonons` displaces one reference structure, so it is searched.)
     has_multiple_configs = (
-        isinstance(frozen_phonons, AtomsEnsemble) and frozen_phonons.num_configs > 1
+        isinstance(frozen_phonons, (AtomsEnsemble, EnergyResolvedAtomsEnsemble))
+        and frozen_phonons.num_configs > 1
     )
     atoms = frozen_phonons.atoms
     search = commensurate and not has_multiple_configs and isinstance(atoms, Atoms)

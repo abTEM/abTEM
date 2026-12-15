@@ -640,6 +640,70 @@ def test_atoms_ensemble_single_config_still_uses_commensurate_search():
     assert ensemble_pot.slice_thickness == plain_pot.slice_thickness
 
 
+def _jittered_copies(atoms, n, scale=0.05, seed=0):
+    rng = np.random.default_rng(seed)
+    copies = []
+    for _ in range(n):
+        copy = atoms.copy()
+        copy.positions += rng.normal(scale=scale, size=copy.positions.shape)
+        copies.append(copy)
+    return copies
+
+
+@pytest.mark.parametrize("device", ["cpu", gpu])
+@pytest.mark.parametrize("extra_kwargs", [{}, {"sampling": 0.05}])
+def test_energy_resolved_ensemble_slices_like_atoms_ensemble(device, extra_kwargs):
+    """`EnergyResolvedAtomsEnsemble` and a per-energy `AtomsEnsemble` hold the same
+    independent snapshots, so they must be sliced (and gridded) the same way:
+    neither searches for commensurate planes in the first frame."""
+    base = bulk("Si", cubic=True) * (1, 1, 2)
+    base.cell[0, 0] += 0.13
+    rows = [_jittered_copies(base, 3, seed=i) for i in range(2)]
+
+    kwargs = dict(slice_thickness=2, device=device, **extra_kwargs)
+    if not extra_kwargs:
+        kwargs["gpts"] = 64
+    resolved = abtem.Potential(
+        abtem.EnergyResolvedAtomsEnsemble(
+            rows, energies=[10.0, 20.0], ensemble_mean=True
+        ),
+        **kwargs,
+    )
+    per_energy = [
+        abtem.Potential(abtem.AtomsEnsemble(row, ensemble_mean=True), **kwargs)
+        for row in rows
+    ]
+
+    cell_z = float(base.cell[2, 2])
+    n_slices = int(np.ceil(cell_z / 2))
+    assert resolved.num_slices == n_slices
+    assert np.allclose(resolved.slice_thickness, cell_z / n_slices)
+    for potential in per_energy:
+        assert potential.num_slices == resolved.num_slices
+        assert np.allclose(potential.slice_thickness, resolved.slice_thickness)
+        assert potential.gpts == resolved.gpts
+
+
+@pytest.mark.parametrize("device", ["cpu", gpu])
+def test_energy_resolved_ensemble_single_config_still_uses_commensurate_search(device):
+    """With one configuration per energy, each energy is a single structure, as for
+    a single-configuration `AtomsEnsemble`: the commensurate search stays on."""
+    base = bulk("Si", cubic=True) * (1, 1, 2)
+    base.cell[0, 0] += 0.13
+
+    plain = abtem.Potential(base, slice_thickness=2, device=device)
+    resolved = abtem.Potential(
+        abtem.EnergyResolvedAtomsEnsemble(
+            [[base], [base.copy()]], energies=[10.0, 20.0]
+        ),
+        slice_thickness=2,
+        device=device,
+    )
+
+    assert resolved.gpts == plain.gpts
+    assert np.allclose(resolved.slice_thickness, plain.slice_thickness)
+
+
 # ── the defaults are commensurate targets that yield to the waves ────────────
 def _gold():
     return bulk("Au", cubic=True).repeat((2, 2, 2))
