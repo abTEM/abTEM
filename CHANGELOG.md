@@ -49,18 +49,6 @@ Bugfixes:
 - The spline interpolation fix of `interpolate_line` also applies to `momentum_resolved_spectrum` with a
   `SpectralSlitDetector`, whose values change by 5e-6 to 4e-5 of the maximum for random data in the cases checked
   ([PR #680](https://github.com/abTEM/abTEM/pull/680))
-- `grid.round-to-fast-fft` takes `1` and `0` as `true` and `false`, so `ABTEM_GRID__ROUND_TO_FAST_FFT=1` works; it
-  raised a `ValueError` at every `Potential` ([PR #734](https://github.com/abTEM/abTEM/pull/734))
-- `potential.slice-chunk-size` set to a value that `int()` does not turn into a positive integer (`null`, `0`,
-  `-1`, `.inf`, a typo) chooses the size as `"auto"` does, with a `UserWarning` naming the key and the value, and
-  `"AUTO"` in any case means `"auto"`; the multislice failed with a raw `TypeError`, `ZeroDivisionError`,
-  `AssertionError`, `OverflowError` or `ValueError` ([PR #734](https://github.com/abTEM/abTEM/pull/734))
-- `dask.multi-gpu-devices` takes a single device index, so `ABTEM_DASK__MULTI_GPU_DEVICES=1` starts the cluster on
-  GPU 1 and `0` on GPU 0; `1` raised a `TypeError` and `0` was ignored, spanning every GPU. `false` no longer spans
-  every GPU either: it reaches dask-cuda's own error about `CUDA_VISIBLE_DEVICES`
-  ([PR #734](https://github.com/abTEM/abTEM/pull/734))
-- The test suite runs without pytest-xdist: `pytest` stopped at `unrecognized arguments: --dist=loadgroup`
-  ([PR #734](https://github.com/abTEM/abTEM/pull/734))
 
 Documentation:
 
@@ -73,6 +61,21 @@ Planned for this release (not yet merged):
 - Support for skewed pixels (non-orthogonal x,y,z cell axes) ([PR #282](https://github.com/abTEM/abTEM/pull/282))
 - Plasmons: fast `PhaseScramblePlasmons` for multislice and PRISM, and `MonteCarloPlasmons` for Bloch waves
   ([PR #385](https://github.com/abTEM/abTEM/pull/385))
+
+## Upcoming: 1.1.1
+
+Bugfixes:
+
+- `grid.round-to-fast-fft` takes `1` and `0` as `true` and `false`, so `ABTEM_GRID__ROUND_TO_FAST_FFT=1` works; it
+  raised a `ValueError` at every `Potential` ([PR #734](https://github.com/abTEM/abTEM/pull/734))
+- `potential.slice-chunk-size` set to a value that `int()` does not turn into a positive integer (`null`, `0`,
+  `-1`, `.inf`, a typo) chooses the size as `"auto"` does, with a `UserWarning` naming the key and the value, and
+  `"AUTO"` in any case means `"auto"`; the multislice failed with a raw `TypeError`, `ZeroDivisionError`,
+  `AssertionError`, `OverflowError` or `ValueError` ([PR #734](https://github.com/abTEM/abTEM/pull/734))
+- `dask.multi-gpu-devices` takes a single device index, so `ABTEM_DASK__MULTI_GPU_DEVICES=1` starts the cluster on
+  GPU 1 and `0` on GPU 0; `1` raised a `TypeError` and `0` was ignored, spanning every GPU. `false` no longer spans
+  every GPU either: it reaches dask-cuda's own error about `CUDA_VISIBLE_DEVICES`
+  ([PR #734](https://github.com/abTEM/abTEM/pull/734))
 
 ## 1.1.0
 
