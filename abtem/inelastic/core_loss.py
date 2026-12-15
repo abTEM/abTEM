@@ -3966,6 +3966,11 @@ def effective_ionization_multislice_and_detect(
             "transition_potential_multislice for angle-resolved detectors"
         )
 
+    # mu is set on the detectors slice by slice below; work on copies, so that
+    # the caller's detectors are not left weighting by the last slice's mu (a
+    # detector reused on scattered waves would then be silently wrong).
+    detectors = [detector.copy() for detector in detectors]
+
     (
         extra_ensemble_axes_shape,
         extra_ensemble_axes_metadata,

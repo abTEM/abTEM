@@ -310,6 +310,26 @@ def test_signal_grows_monotonically_with_thickness(device):
     assert np.all(np.diff(values) >= -1e-12), values
 
 
+def test_caller_detectors_are_not_mutated():
+    # The driver sets mu on its detectors slice by slice. Setting it on the
+    # caller's own left a detector that, reused on scattered waves, weighted
+    # them by the last slice's mu (nine orders of magnitude off).
+    atoms = ase.build.bulk("Si", cubic=True) * (1, 1, 2)
+    potential = abtem.Potential(atoms, gpts=(32, 32), slice_thickness=2.715)
+    probe = abtem.Probe(energy=ENERGY, semiangle_cutoff=20)
+    probe.grid.match(potential)
+    detector = IonizationDetector()
+
+    effective_ionization_multislice_and_detect(
+        probe.build(np.array([[0.0, 0.0]])).compute(),
+        potential,
+        _transition_potential(potential.extent, potential.gpts, band_limited=True),
+        detectors=[detector],
+    )
+
+    assert detector.mu is None
+
+
 def test_no_matching_sites_raises():
     atoms = ase.build.bulk("Cu", cubic=True)
     potential = abtem.Potential(atoms, gpts=(64, 64), slice_thickness=1.8)

@@ -3600,7 +3600,7 @@ class Probe(WavesBuilder):
         >>> integral = abtem.EnergyIntegral(stop=7000.0, num=8)  # doctest: +SKIP
         >>> transitions = SubshellTransitions(14, 1, 0, epsilon=integral)  # doctest: +SKIP
         >>> ionisation = probe.ionization_scan(potential, transitions)  # doctest: +SKIP
-        >>> counts = abtem.XrayDetector(0.7).apply(ionisation, "Si", 1, 0)  # doctest: +SKIP
+        >>> counts = abtem.XrayDetector(0.7).to_counts(ionisation, "Si", 1, 0)  # doctest: +SKIP
         """
         probe = self
         if potential is not None:

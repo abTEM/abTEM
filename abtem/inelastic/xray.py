@@ -355,7 +355,7 @@ class XrayDetector(IonizationDetector):
 
     Doing so needs the waves to carry the identity of the ionised edge, which
     the transition potential stamps on them. Applied to waves that carry no such
-    metadata it raises; use :meth:`apply` on an already-detected ionisation
+    metadata it raises; use :meth:`to_counts` on an already-detected ionisation
     measurement instead.
 
     Examples
