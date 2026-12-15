@@ -931,6 +931,45 @@ def test_a_dot_gradient_kernels_match_reference(device, accuracy):
     assert np.isclose(amplitude, np.abs(scale * reference).sum(), rtol=1e-12)
 
 
+@pytest.mark.parametrize("device", [gpu])
+def test_a_dot_gradient_stencil_first_use_from_many_threads(device):
+    """The stencil is cached and shared by the threads of a lazy computation,
+    so its first use may come from several at once (one thread used to find the
+    coefficients another had only half made: KeyError). A race, so many fresh
+    stencils are each used for the first time by many threads."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    import cupy as cp
+
+    from abtem.magnetism.pauli import _a_dot_gradient_stencil
+
+    rng = np.random.default_rng(8)
+    M, H, W = 2, 16, 18
+    a = rng.standard_normal((M, H, W)) + 1j * rng.standard_normal((M, H, W))
+    Ax, Ay = (rng.standard_normal((H, W)) + 0j for _ in range(2))
+    d = [cp.asarray(x) for x in (a, Ax, Ay)]
+    threads, trials = 16, 40
+
+    with ThreadPoolExecutor(threads) as pool:
+        for trial in range(trials):
+            # a sampling no other call uses, so that the stencil is built here
+            stencil = _a_dot_gradient_stencil(
+                6, (0.1 + 1e-4 * trial, 0.2 + 1e-4 * trial), np.complex128, device
+            )
+            barrier = Barrier(threads)
+
+            def first_use(_):
+                barrier.wait()
+                term, amplitude = stencil.series_term(*d, None, None, 0.5)
+                return to_numpy(term), amplitude
+
+            results = list(pool.map(first_use, range(threads)))
+            for term, amplitude in results[1:]:
+                assert np.array_equal(term, results[0][0])
+                assert amplitude == results[0][1]
+
+
 @pytest.mark.parametrize("device", ["cpu", gpu])
 @pytest.mark.parametrize("spin_axis", [0, 1, 2])
 def test_spin_rotation_matches_reference(device, spin_axis):

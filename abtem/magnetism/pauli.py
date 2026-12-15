@@ -317,16 +317,20 @@ def _a_dot_gradient_stencil(
             row_amplitude[r] = amplitude
 
     # The coefficients of the GPU kernels, in natural order (index k + n for
-    # offset k) and on the device, made when the first term is computed.
+    # offset k) and on the device. Made here, not when the first term is
+    # computed: this stencil is cached and shared by the threads of a lazy
+    # computation, and a coefficient made on first use by one thread could be
+    # missed by another.
     gpu_coefficients = {}
+    if device == "gpu":
+        check_cupy_is_installed()
+        gpu_coefficients["x"] = cp.asarray(np.roll(cx, n))
+        gpu_coefficients["y"] = cp.asarray(np.roll(cy, n))
 
     def _gpu_launch(a, Ax, Ay, Ax_uniform, Ay_uniform, scale, out, accumulator,
                     accumulate, need_amplitude):
         """Compute one term on the device; return the sum of its absolute values
         (0.0 when `need_amplitude` is false)."""
-        if not gpu_coefficients:
-            gpu_coefficients["x"] = cp.asarray(np.roll(cx, n))
-            gpu_coefficients["y"] = cp.asarray(np.roll(cy, n))
         series_term_kernel, _ = _pauli_kernels(_kernel_name(a.dtype))
         M, H, W = a.shape
         blocks = _blocks(M * H * W)
