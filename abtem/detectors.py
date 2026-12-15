@@ -2081,6 +2081,14 @@ class IonizationDetector(AnnularDetector):
         self._mu = mu
         super().__init__(inner=0.0, outer=None, to_cpu=to_cpu)
 
+    def _copy_kwargs(self, exclude: tuple[str, ...] = (), cls=None) -> dict:
+        # The radial base adds `outer`, which this detector's constructor does
+        # not take; a copy (and every lazy block) is rebuilt from its own
+        # arguments only.
+        kwargs = super()._copy_kwargs(exclude=exclude, cls=cls)
+        keys = self._arg_keys(self.__class__ if cls is None else cls)
+        return {key: value for key, value in kwargs.items() if key in keys}
+
     @property
     def mu(self) -> np.ndarray | float | None:
         """Weight applied to the intensity; None weights uniformly."""
@@ -2100,8 +2108,6 @@ class IonizationDetector(AnnularDetector):
         return 1.0
 
     def _calculate_new_array(self, waves: WavesType) -> np.ndarray:
-        xp = get_array_module(waves.array)
-
         intensity = abs2(waves.array)
 
         if self._mu is not None:
@@ -2117,12 +2123,9 @@ class IonizationDetector(AnnularDetector):
         values = intensity.sum((-2, -1)) * np.prod(waves.gpts)
         values = values * self._photon_yield(waves.metadata)
 
-        # Match AnnularDetector, which puts the scan axes last.
-        scan_axes = _scan_axes(waves)
-        if scan_axes:
-            order = [i for i in range(values.ndim) if i not in scan_axes]
-            order += list(scan_axes)
-            values = xp.transpose(values, order)
+        # The result keeps the waves' own axis order, like every
+        # _calculate_new_array; ArrayObject.apply_transform moves the scan axes
+        # to the end, as AnnularDetector._out_ensemble_source declares.
 
         if self.to_cpu:
             values = asnumpy(values)

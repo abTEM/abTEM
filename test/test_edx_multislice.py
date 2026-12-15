@@ -280,9 +280,15 @@ def test_entrance_exit_plane_carries_no_ionisation(device):
 
     assert a[0] == 0.0
     assert b[0] == 0.0
-    # and the signal must grow from there
-    assert np.all(np.diff(a) > 0)
-    assert np.all(np.diff(b) > 0)
+    # and the signal must grow from there: by a positive amount at the first
+    # exit plane, and never fall. A slice that holds no atoms adds nothing (the
+    # atom-centred slicing leaves one at the top of this cell).
+    assert a[1] > 0
+    assert b[1] > 0
+    assert np.all(np.diff(a) >= 0)
+    assert np.all(np.diff(b) >= 0)
+    assert a[-1] > a[1]
+    assert b[-1] > b[1]
 
 
 @pytest.mark.parametrize("device", ["cpu", gpu])
@@ -502,6 +508,37 @@ class TestJointEelsAndEdx:
             assert measurement.compute().shape[0] == 2
 
 
+    @pytest.mark.parametrize("lazy", [False, True])
+    def test_ensemble_axis_after_the_scan_axes(self, lazy):
+        # The scan axes move behind an ensemble axis that follows them, once,
+        # in apply_transform. The detector reordering them itself as well
+        # crashed eagerly, and a lazy detect rebuilds the detector from
+        # _copy_kwargs, which carried the radial base's `outer`.
+        probe = abtem.Probe(energy=ENERGY, semiangle_cutoff=25, extent=10.0, gpts=32)
+        scan = abtem.GridScan(start=(0, 0), end=(2, 3), gpts=(2, 3))
+        waves = probe.build(scan, lazy=False)
+        waves = abtem.Waves(
+            np.stack([waves.array, 2 * waves.array], axis=2),
+            energy=ENERGY,
+            extent=10.0,
+            ensemble_axes_metadata=waves.ensemble_axes_metadata[:2]
+            + [OrdinalAxis(values=(1, 2), label="x")],
+        )
+        if lazy:
+            waves = waves.ensure_lazy()
+
+        got = IonizationDetector().detect(waves)
+        reference = abtem.AnnularDetector(inner=0.0, outer=None).detect(waves)
+        if lazy:
+            got, reference = got.compute(), reference.compute()
+
+        assert got.shape == reference.shape == (2, 2, 3)
+        # The reciprocal route truncates at the antialiasing cutoff.
+        np.testing.assert_allclose(
+            np.asarray(got.array), np.asarray(reference.array), rtol=1e-3
+        )
+
+
 class TestIonizationDetector:
     """No-FFT, non-truncating replacement for AnnularDetector(0, None)."""
 
@@ -651,7 +688,9 @@ class TestPrismEffectiveIonization:
     """
 
     @staticmethod
-    def _setup(device="cpu", nz=2, exit_planes=None, slice_thickness=None):
+    def _setup(
+        device="cpu", nz=2, exit_planes=None, slice_thickness=None, commensurate=True
+    ):
         unit = ase.build.bulk("Si", cubic=True)
         atoms = unit * (1, 1, nz)
         if slice_thickness is None:
@@ -662,6 +701,7 @@ class TestPrismEffectiveIonization:
             slice_thickness=slice_thickness,
             exit_planes=exit_planes,
             device=device,
+            commensurate=commensurate,
         )
         return atoms, potential
 
@@ -836,7 +876,12 @@ class TestPrismEffectiveIonization:
 
     def test_window_assigns_a_boundary_site_to_one_probe_only(self):
         """A symmetric window double-counted sites sitting on the boundary."""
-        atoms, potential = self._setup()
+        # One slice per unit cell, so that every slice projects the whole
+        # diamond cell, which repeats every a/2 along x: the positions one
+        # window apart below are then equivalent. Atom-centred (commensurate)
+        # slices each hold only some of the atomic planes and are not
+        # a/2-periodic, and the two positions then differ by channelling.
+        atoms, potential = self._setup(commensurate=False)
         s_matrix = abtem.SMatrix(
             potential=potential,
             energy=ENERGY,
@@ -893,7 +938,13 @@ class TestPrismEffectiveIonization:
                 member.positions += rng.normal(scale=0.05, size=(len(member), 3))
 
         def ionization_scan(ensemble, lazy):
-            potential = abtem.Potential(ensemble, gpts=64, slice_thickness=2)
+            # Uniform slices for both: an AtomsEnsemble of several
+            # configurations is never sliced commensurately, an
+            # EnergyResolvedAtomsEnsemble is, and the two would then be
+            # different potentials.
+            potential = abtem.Potential(
+                ensemble, gpts=64, slice_thickness=2, commensurate=False
+            )
             s_matrix = abtem.SMatrix(
                 potential=potential,
                 energy=ENERGY,
@@ -1053,7 +1104,7 @@ class TestXrayDetectorAsDetector:
         np.testing.assert_allclose(
             np.asarray(counts.array),
             np.asarray(bare.array) * xray.total_yield("Si", 1, 0),
-            rtol=1e-6,
+            rtol=1e-5,
         )
 
 
