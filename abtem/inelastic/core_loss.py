@@ -3881,6 +3881,7 @@ def effective_ionization_multislice_and_detect(
     """
     from abtem.multislice import (
         FourierMultislice,
+        FreeSpacePropagator,
         LaplaceOperator,
         RealSpaceMultislice,
         _generate_potential_configurations,
@@ -3891,7 +3892,6 @@ def effective_ionization_multislice_and_detect(
         realspace_multislice_step,
     )
     from abtem.antialias import AntialiasAperture
-    from abtem.multislice import FresnelPropagator
 
     if algorithm is None:
         algorithm = FourierMultislice()
@@ -3900,7 +3900,7 @@ def effective_ionization_multislice_and_detect(
 
     if isinstance(algorithm, FourierMultislice):
         antialias_aperture = AntialiasAperture()
-        propagator = FresnelPropagator()
+        propagator = FreeSpacePropagator()
 
         def multislice_step(waves, potential_slice):
             return conventional_multislice_step(
