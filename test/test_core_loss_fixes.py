@@ -1330,7 +1330,15 @@ def test_ensemble_indices_handle_a_multi_axis_potential_ensemble(device):
     snapshots = [
         [snapshot(e, c) for c in range(num_configs)] for e in range(num_energies)
     ]
-    potential_kwargs = dict(gpts=32, slice_thickness=1.0, exit_planes=2, device=device)
+    # Uniform slices for both: an ensemble of several configurations is not sliced
+    # commensurately with its first frame, a lone `Atoms` would be.
+    potential_kwargs = dict(
+        gpts=32,
+        slice_thickness=1.0,
+        exit_planes=2,
+        commensurate=False,
+        device=device,
+    )
     potential = abtem.Potential(
         abtem.EnergyResolvedAtomsEnsemble(snapshots, energies=[0.0, 0.05]),
         **potential_kwargs,
