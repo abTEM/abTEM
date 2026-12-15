@@ -15,7 +15,7 @@ import ase
 import dask.array as da
 import numpy as np
 import pytest
-from utils import gpu, requires_mps
+from utils import gpu, requires_mps, skip_float64_on_single_precision_arrays
 
 import abtem
 from abtem import distributions
@@ -105,12 +105,12 @@ def test_detector_matches_the_exit_wave_route(scan, lazy, device):
     _assert_close(result, reference, rtol=2e-4)
 
 
-# Double precision: the collection hook of conftest.py skips it on Metal. The float32
-# accumulation is the case of the test above.
+# Double precision. The float32 accumulation is the case of the test above.
 @pytest.mark.float64
 @pytest.mark.parametrize("lazy", [False, True])
 @pytest.mark.parametrize("device", ["cpu", gpu])
 def test_float64_accumulation_matches_the_exit_wave_route(lazy, device):
+    skip_float64_on_single_precision_arrays(device, "summed in float64")
     detector = PixelatedDetector(MAX_ANGLE, components="all", reduction_dtype="float64")
     result = _detected(True, device, lazy, detector)
     reference = _reference(True, device, lazy, reduction_dtype="float64")
@@ -343,11 +343,12 @@ def test_detecting_waves_directly_and_reducing(lazy, device):
     _assert_close(result, reference, rtol=1e-5)
 
 
-# Double precision: the collection hook of conftest.py skips it on Metal.
+# Double precision.
 @pytest.mark.float64
 @pytest.mark.parametrize("lazy", [False, True])
 @pytest.mark.parametrize("device", ["cpu", gpu])
 def test_a_weak_diffuse_signal_needs_the_float64_reduction(lazy, device):
+    skip_float64_on_single_precision_arrays(device, "summed in float64")
     """The diffuse part is the difference of two large numbers where it is far below the
     Bragg peaks: a strong mean wave (300 against noise of 1 per pixel) puts 1e10 in the
     central pixel against a diffuse part of a few hundred, which the single-precision
@@ -465,11 +466,12 @@ def test_averaged_waves_detector_matches_the_mean_of_the_exit_waves(scan, lazy, 
     )
 
 
-# Double precision: the collection hook of conftest.py skips it on Metal.
+# Double precision.
 @pytest.mark.float64
 @pytest.mark.parametrize("lazy", [False, True])
 @pytest.mark.parametrize("device", ["cpu", gpu])
 def test_averaged_waves_in_double_precision(lazy, device):
+    skip_float64_on_single_precision_arrays(device, "averaged in float64")
     detector = WavesDetector(average_frozen_phonons=True, reduction_dtype="float64")
     result = _detected(True, device, lazy, detector)
     _, expected = _mean_wave_reference(True, device, lazy)
@@ -762,11 +764,71 @@ def test_prism_upsample_refuses_components_but_averages_waves(device):
     )
 
 
+@pytest.mark.parametrize("frozen_phonons", [False, True])
+@pytest.mark.parametrize("lazy", [False, True])
+@pytest.mark.parametrize("method", ["reduce", "scan"])
+@pytest.mark.parametrize("device", ["cpu", gpu])
+def test_prism_upsample_with_a_cropped_window_refuses_components(
+    device, method, lazy, frozen_phonons
+):
+    # the window (16, 20) is smaller than the downsampled grid (32, 32), and
+    # differs along x and y: the patterns are then detected on the full grid by a
+    # stand-in for the detector, which must carry the components to the refusal
+    potential = _potential(True)
+    if not frozen_phonons:
+        potential = abtem.Potential(
+            potential.frozen_phonons.atoms, gpts=48, slice_thickness=2.0
+        )
+    s_matrix = abtem.SMatrix(
+        energy=100e3,
+        semiangle_cutoff=20,
+        potential=potential,
+        interpolation=2,
+        upsample=True,
+        window_gpts=(16, 20),
+        device=device,
+    )
+    assert s_matrix.window_gpts != s_matrix.downsampled_gpts
+    scan = abtem.GridScan((1, 1), (3, 4), gpts=(2, 3))
+
+    with pytest.raises(NotImplementedError, match="upsample"):
+        getattr(s_matrix, method)(
+            scan=scan,
+            detectors=PixelatedDetector(MAX_ANGLE, components="all"),
+            lazy=lazy,
+        )
+
+
 # ---------------------------------------------------------------------------------
 # The same options through the PRISM scan of several energies
 # ---------------------------------------------------------------------------------
 
 ENERGIES = [100e3, 200e3]
+
+
+@pytest.mark.parametrize("device", ["cpu", gpu])
+def test_prism_upsample_with_a_cropped_window_refuses_components_for_energies(device):
+    # the same refusal for the scan of several energies, which takes the cropped
+    # window to the detection one energy at a time
+    s_matrix = abtem.SMatrix(
+        energy=ENERGIES,
+        semiangle_cutoff=20,
+        potential=abtem.Potential(
+            _potential(True).frozen_phonons.atoms, gpts=48, slice_thickness=2.0
+        ),
+        interpolation=2,
+        upsample=True,
+        window_gpts=(16, 20),
+        device=device,
+    )
+    assert s_matrix.window_gpts != s_matrix.downsampled_gpts
+
+    with pytest.raises(NotImplementedError, match="upsample"):
+        s_matrix.scan(
+            scan=abtem.GridScan((1, 1), (3, 4), gpts=(2, 3)),
+            detectors=PixelatedDetector(MAX_ANGLE, components="all"),
+            lazy=False,
+        )
 
 
 def _prism_scan_energies(device, lazy, detector, ensemble_mean=True):

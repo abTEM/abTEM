@@ -375,7 +375,7 @@ def test_entrance_exit_plane_carries_no_core_loss_signal(device):
     """
     atoms = ase.build.bulk("Si", cubic=True) * (1, 1, 3)
     potential = abtem.Potential(
-        atoms, gpts=(64, 64), slice_thickness=1.4, exit_planes=3, device=device
+        atoms, gpts=(64, 64), num_slices=12, exit_planes=3, device=device
     )
     assert potential.exit_planes[0] == -1
 
@@ -1127,7 +1127,7 @@ class TestPotentialEnsembleAccumulation:
                 atoms, num_configs=num_configs, sigmas=0.05, seed=seed
             )
         potential = abtem.Potential(
-            ensemble, gpts=(64, 64), slice_thickness=2.0, exit_planes=exit_planes
+            ensemble, gpts=(64, 64), num_slices=2, exit_planes=exit_planes
         )
         probe = abtem.Probe(semiangle_cutoff=32, energy=ENERGY, extent=(8.0, 8.0))
         probe.grid.match(potential)
@@ -1216,16 +1216,14 @@ class TestPotentialEnsembleAccumulation:
         phonons = abtem.FrozenPhonons(
             atoms, num_configs=3, sigmas=0.05, seed=7, ensemble_mean=False
         )
-        potential = abtem.Potential(phonons, gpts=(64, 64), slice_thickness=2.0)
+        potential = abtem.Potential(phonons, gpts=(64, 64), num_slices=4)
         probe = abtem.Probe(semiangle_cutoff=32, energy=ENERGY, extent=(8.0, 8.0))
         probe.grid.match(potential)
         got = self._run(potential, probe, atoms, lazy=False)
         assert got.shape[0] == 3
 
         for index, configuration in enumerate(phonons):
-            single = abtem.Potential(
-                configuration, gpts=(64, 64), slice_thickness=2.0
-            )
+            single = abtem.Potential(configuration, gpts=(64, 64), num_slices=4)
             reference = self._run(single, probe, atoms, lazy=False)
             assert np.array_equal(got[index], reference), (
                 f"slot {index} does not hold configuration {index}"
@@ -1261,7 +1259,7 @@ class TestPrismPotentialEnsembleAccumulation:
             )
         )
         potential = abtem.Potential(
-            ensemble, gpts=(64, 64), slice_thickness=2.0, exit_planes=exit_planes
+            ensemble, gpts=(64, 64), num_slices=4, exit_planes=exit_planes
         )
         return atoms, potential
 
@@ -2006,6 +2004,45 @@ class TestTransitionPotentialDeviceMemo:
         assert a is not b, "each call must return an independently-mutable wrapper"
         assert a.array is b.array, "the array data itself should be memoized"
         assert a._local_potential is b._local_potential
+
+    @devices
+    def test_compute_drops_the_copies_cached_while_lazy(self, device):
+        tp = self._make().copy_to_device(device)
+        lazy = tp.ensure_lazy()
+        lazy.copy_to_device(device)  # caches the lazy array and local potential
+        lazy.compute()
+
+        on_device = lazy.copy_to_device(device)
+        assert not on_device.is_lazy
+        np.testing.assert_array_equal(
+            to_host_array(on_device.array), to_host_array(tp.array)
+        )
+        # tp's local potential was derived on the host and copied over; the
+        # computed one is derived on the device, by another FFT.
+        expected = to_host_array(tp._local_potential)
+        np.testing.assert_allclose(
+            to_host_array(on_device._local_potential),
+            expected,
+            rtol=0,
+            atol=1e-5 * np.abs(expected).max(),
+        )
+
+    @devices
+    def test_setting_the_array_derives_the_local_potential_from_it(self, device):
+        tp = self._make().copy_to_device(device)
+        doubled = 2 * tp.array
+        tp.array = doubled
+
+        expected = TransitionPotentialArray(
+            Z=14,
+            array=doubled,
+            energy=ENERGY,
+            extent=(8.0, 8.0),
+            ensemble_axes_metadata=[OrdinalAxis(values=(0, 1))],
+        )
+        np.testing.assert_array_equal(
+            to_host_array(tp._local_potential), to_host_array(expected._local_potential)
+        )
 
     def test_mutating_one_wrapper_does_not_corrupt_the_cache(self):
         """The defect this guards against: if the memo cached the *wrapper*

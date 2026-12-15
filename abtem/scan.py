@@ -18,7 +18,7 @@ from abtem.core.backend import get_array_module, validate_device
 from abtem.core.chunks import validate_chunks
 from abtem.core.ensemble import _wrap_with_array, unpack_blockwise_args
 from abtem.core.fft import fft_shift_kernel
-from abtem.core.grid import Grid, HasGrid2DMixin
+from abtem.core.grid import Grid, HasGrid2DMixin, validate_gpts
 from abtem.core.utils import get_dtype, itemset, safe_ceiling_int
 from abtem.potentials.iam import BasePotential, validate_potential
 from abtem.transfer import _raise_if_parallel_beam, nyquist_sampling
@@ -31,6 +31,12 @@ if TYPE_CHECKING:
 
 
 ScanWithSampling = Union["LineScan", "GridScan"]
+
+
+def _validate_scan_gpts(gpts: int | Sequence[int] | None) -> None:
+    """Raise a ``ValueError`` for a number of scan positions below 1."""
+    if gpts is not None:
+        validate_gpts(np.atleast_1d(gpts))
 
 
 def validate_scan(
@@ -98,7 +104,7 @@ def _validate_scan_sampling(scan: ScanWithSampling, probe: Probe | BaseSMatrix):
             "translation invariant, so a single position (`gpts=1`) gives the whole "
             "result.",
         )
-        scan.sampling = 0.99 * nyquist_sampling(semiangle_cutoff, probe._valid_energy)
+        scan.sampling = nyquist_sampling(semiangle_cutoff, probe._valid_energy)
 
 
 class BaseScan(ReciprocalSpaceMultiplication):
@@ -131,7 +137,9 @@ class BaseScan(ReciprocalSpaceMultiplication):
         """Get the scan positions as numpy array."""
 
     def _get_weights(self):
-        raise NotImplementedError
+        """Weights of the positions, or None for an unweighted scan."""
+
+        return None
 
     @abstractmethod
     def match_probe(self, probe: Probe | BaseSMatrix):
@@ -179,10 +187,9 @@ class BaseScan(ReciprocalSpaceMultiplication):
 
         kernel = fft_shift_kernel(positions, shape=waves._valid_gpts)
 
-        try:
-            kernel *= self._get_weights()[..., None, None]
-        except NotImplementedError:
-            pass
+        weights = self._get_weights()
+        if weights is not None:
+            kernel *= weights[..., None, None]
 
         return kernel
 
@@ -475,6 +482,7 @@ class LineScan(BaseScan):
         fractional: bool = False,
         potential: BasePotential | Atoms | None = None,
     ):
+        _validate_scan_gpts(gpts)
         self._gpts = gpts
         self._sampling = sampling
 
@@ -665,6 +673,7 @@ class LineScan(BaseScan):
 
     @gpts.setter
     def gpts(self, gpts: int):
+        _validate_scan_gpts(gpts)
         self._gpts = gpts
         self._adjust_sampling()
 
@@ -800,27 +809,42 @@ class LineScan(BaseScan):
         return (blocks,)
 
     def get_positions(
-        self, chunks: int | None = None, lazy: bool = False
+        self,
+        chunks: int | None = None,
+        lazy: bool = False,
+        dtype: type | np.dtype | None = None,
     ) -> np.ndarray:
+        """
+        Get the positions of the scan as an array of shape (gpts, 2) [Å].
+
+        Parameters
+        ----------
+        dtype : dtype, optional
+            The data type of the positions. By default, the real data type of the
+            configured precision.
+        """
         if self.gpts is None:
             raise RuntimeError("gpts is not defined")
 
         if self.start is None or self.end is None:
             raise RuntimeError("start and end is not defined")
 
+        if dtype is None:
+            dtype = get_dtype(complex=False)
+
         x = np.linspace(
             self.start[0],
             self.end[0],
             self.gpts,
             endpoint=self.endpoint,
-            dtype=get_dtype(complex=False),
+            dtype=dtype,
         )
         y = np.linspace(
             self.start[1],
             self.end[1],
             self.gpts,
             endpoint=self.endpoint,
-            dtype=get_dtype(complex=False),
+            dtype=dtype,
         )
         return np.stack((np.reshape(x, (-1,)), np.reshape(y, (-1,))), axis=1)
 
@@ -916,6 +940,8 @@ class GridScan(HasGrid2DMixin, BaseScan):
     ):
         super().__init__()
 
+        _validate_scan_gpts(gpts)
+
         self._start = validate_coordinate(
             coordinate=start, potential=potential, fractional=fractional
         )
@@ -967,6 +993,11 @@ class GridScan(HasGrid2DMixin, BaseScan):
         not included."""
         assert len(self.grid.endpoint) == 2
         return self.grid.endpoint
+
+    @HasGrid2DMixin.gpts.setter
+    def gpts(self, gpts: tuple[int, int]):
+        _validate_scan_gpts(gpts)
+        self.grid.gpts = gpts
 
     @property
     def shape(self) -> tuple[int, int]:

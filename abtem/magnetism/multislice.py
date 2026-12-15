@@ -65,7 +65,7 @@ from abtem.multislice import (
     FourierMultislice,
     MultisliceTransform,
     RealSpaceMultislice,
-    _fresnel_propagator_array,
+    _free_space_propagator_array,
     _generate_potential_configurations,
     _potential_ensemble_shape_and_metadata,
     _update_measurements,
@@ -303,7 +303,7 @@ class _SplitStepPropagator:
     Pauli equation of the papers), optionally with the antialiasing
     aperture folded in (saving the separate per-slice bandlimiting FFT
     pair the series method needs). The kernel itself is built by the same
-    `_fresnel_propagator_array` the conventional multislice uses.
+    `_free_space_propagator_array` the conventional multislice uses.
 
     Kernels are cached per (thickness, mask) so the Strang half/merged
     steps (dz/2 at entry and exit planes, (dz_i + dz_{i+1})/2 between
@@ -333,7 +333,7 @@ class _SplitStepPropagator:
         kernel = self._kernels.get(key)
         if kernel is None:
             xp = get_array_module(waves.device)
-            kernel = _fresnel_propagator_array(
+            kernel = _free_space_propagator_array(
                 thickness,
                 waves._valid_gpts,
                 waves._valid_sampling,
