@@ -1542,8 +1542,10 @@ class _BaseMeasurement2D(BaseMeasurements):
         gpts : int
             Number of grid points along the line.
         width : float, optional
-            The interpolation will be averaged across a perpendicular distance equal to
-            this width.
+            The interpolation is averaged across a perpendicular distance equal to
+            this width, centred on the line: a midpoint rule with cells no wider
+            than ``min(sampling) / 2``, one sample at the centre of each. A width
+            of zero takes the line itself.
         margin : float or tuple of float, optional
             Add margin [Å] to the start and end interpolated line.
         order : int, optional
@@ -1612,17 +1614,20 @@ class _BaseMeasurement2D(BaseMeasurements):
                 )
             direction = direction / length
             perpendicular_direction = xp.array([-direction[1], direction[0]])
-            n = int(xp.floor(width / min(self.sampling) / 2) * 2 + 1)
-            # The offsets are spaced by min(sampling) along the perpendicular
-            # direction in physical units (Å) and only then converted to
-            # pixels (`positions` is in pixels): applying the physical unit
-            # vector directly in pixel space tilts and stretches the offsets
-            # whenever the sampling is anisotropic.
-            # A single sample is on the line itself.
-            offsets = xp.linspace(-n / 2, n / 2, n) if n > 1 else xp.zeros(1)
+            # Midpoint rule over the width: m cells of width / m, no more than
+            # min(sampling) / 2 wide, with a sample at the centre of each, so
+            # the samples span the width exactly and are symmetric about the
+            # line. With two samples per pixel, no single linearly
+            # interpolated pixel row weighs more than 1.042 rows (1.125 with
+            # one sample per pixel). A single sample is on the line itself.
+            # The offsets are physical (Å) along the perpendicular direction
+            # and only then converted to pixels (`positions` is in pixels):
+            # applying the physical unit vector directly in pixel space tilts
+            # and stretches the offsets whenever the sampling is anisotropic.
+            m = max(1, int(np.ceil(2 * width / min(self.sampling))))
+            offsets = ((xp.arange(m) + 0.5) / m - 0.5) * width
             perpendicular_positions = (
                 offsets[:, None]
-                * min(self.sampling)
                 * perpendicular_direction[None]
                 / xp.asarray(self.sampling)
             )
@@ -2116,8 +2121,8 @@ class _BaseMeasurement2D(BaseMeasurements):
         sampling : float
             Sampling of grid points along the line [Å].
         width : float, optional
-            The interpolation will be averaged across a perpendicular distance equal to
-            this width.
+            The interpolation is averaged across a perpendicular distance equal to
+            this width, centred on the line (see :meth:`interpolate_line`).
         order : int, optional
             The spline interpolation order.
         endpoint : bool
@@ -8786,19 +8791,16 @@ def momentum_resolved_spectrum(
         # interpolate_line with width>0 returns the AVERAGE across the
         # perpendicular direction.  Convert to a SUM over pixels to be
         # consistent with the annular detector path (which sums all pixels
-        # inside the mask): each sample stands for the area between its
-        # neighbours along and across the slit, divided by the pixel area.
-        # interpolate_line places its n_perp perpendicular samples at
-        # linspace(-n_perp / 2, n_perp / 2, n_perp) * sampling_inv, i.e.
-        # n_perp / (n_perp - 1) * sampling_inv apart, and the N line samples
-        # (endpoint included) (q_max_inv - q_min_inv) / (N - 1) apart.
-        n_perp = int(np.floor(width_inv / sampling_inv / 2) * 2 + 1)
-        perpendicular_step = sampling_inv * (
-            n_perp / (n_perp - 1) if n_perp > 1 else 1.0
-        )
+        # inside the mask): each sample stands for the area of the strip cell
+        # around it, line_step (along the N line samples, endpoint included)
+        # times width_inv (across, the whole slit), divided by the pixel area,
+        # whatever number of samples the average takes across.  A slit of width
+        # 0 is a line cut, weighted as a strip min(sampling) wide (one pixel
+        # row for square pixels): a special case, not the limit of small widths.
         line_step = (q_max_inv - q_min_inv) / (N - 1)
         pixel_area = dp.sampling[0] * dp.sampling[1]
-        samples_to_sum = n_perp * line_step * perpendicular_step / pixel_area
+        strip_width_inv = width_inv if width_inv > 0 else sampling_inv
+        samples_to_sum = line_step * strip_width_inv / pixel_area
 
         # energy dim is at energy_axis_idx; move it last → (...other, n_q, n_E)
         xp = get_array_module(line_profiles.array)
