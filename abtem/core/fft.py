@@ -492,7 +492,7 @@ class CachedFFTWConvolution:
     def __getstate__(self) -> dict:
         # threading.local is not picklable, and a plan cache built on one
         # process/thread is not valid on another -- drop it rather than the
-        # object as a whole failing to pickle. FresnelPropagator's documented
+        # object as a whole failing to pickle. FreeSpacePropagator's documented
         # `propagator=` reuse argument invites sending an unused instance to
         # a dask.distributed worker before it has cached anything.
         state = self.__dict__.copy()

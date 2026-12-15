@@ -144,7 +144,7 @@ def _run_with_every_backend(tmp_path, init=None):
         [sys.executable, "-c", code], env=env, capture_output=True, timeout=120
     )
     assert result.returncode == 0, result.stderr.decode()
-    return result.stdout.decode().split("\n")
+    return result.stdout.decode().splitlines()
 
 
 def test_a_broken_optional_backend_reports_its_import_error(tmp_path):

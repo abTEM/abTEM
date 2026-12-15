@@ -77,7 +77,7 @@ from abtem.core.utils import (
 # from abtem.distributions import BaseDistribution
 from abtem.noise import NoiseTransform, ScanNoiseTransform
 from abtem.visualize.artists import LinesArtist
-from abtem.visualize.visualizations import Visualization
+from abtem.visualize.visualizations import Visualization, _validate_axes_types
 
 interpolate_bilinear_cuda: Optional[Callable] = None
 sum_run_length_encoded: Optional[Callable] = None
@@ -269,12 +269,19 @@ def _on_device_of(array, like):
     CuPy, where an array on another GPU is not converted by `asarray` and cannot be
     mixed with `like`: it is copied onto the GPU of `like`, read off `like` itself
     rather than the current-device context, which can differ under multi-GPU use.
+    When `like` is not a CuPy array but `array` is, `array` is copied to the host
+    (`array.get()`), since NumPy refuses the implicit conversion.
     """
     xp = get_array_module(like)
     if cp is not None and xp is cp:
         if get_array_module(array) is not cp or array.device != like.device:
             with like.device:
                 return cp.array(array)
+    elif cp is not None and get_array_module(array) is cp:
+        # CuPy refuses the implicit conversion of np.asarray. A measurement detected
+        # on a GPU can be on the host (`to_cpu`) and still be labelled with the device
+        # it was computed on, which the arrays built for it are placed on.
+        return array.get()
     return xp.asarray(array)
 
 
@@ -712,9 +719,9 @@ def _integrated_dtype(dtype, weighted: bool) -> np.dtype:
 
 
 def _averaged_dtype(dtype) -> np.dtype:
-    """The dtype of an average of an array of `dtype`: its own if floating point or
-    complex, otherwise the configured precision (averaging integer counts must not
-    truncate them, nor ignore the configured precision)."""
+    """The dtype of an average, or of binned sums, of an array of `dtype`: its own if
+    floating point or complex, otherwise the configured precision (integer counts
+    must not be truncated or wrap around, nor ignore the configured precision)."""
     dtype = np.dtype(dtype)
     return dtype if _is_inexact(dtype) else get_dtype(complex=False)
 
@@ -1428,6 +1435,20 @@ class MeasurementsEnsemble(BaseMeasurements):
         # ]
 
         artist_type = LinesArtist
+
+        # A measurement without base axes is plotted along one of its ensemble axes,
+        # which is overlaid: by default the last one that is not exploded.
+        overlaid, exploded = _validate_axes_types(
+            overlay, explode, len(self.ensemble_shape)
+        )
+        if not overlaid:
+            free = [i for i in range(len(self.ensemble_shape)) if i not in exploded]
+            if not free:
+                raise ValueError(
+                    "every ensemble axis is exploded, so none is left to plot along; "
+                    "leave one out of `explode`"
+                )
+            overlay = (free[-1],)
 
         visualization = Visualization(
             measurement=self,
@@ -5009,6 +5030,7 @@ class DiffractionPatterns(_BaseMeasurement2D):
         sensitivity=None,
     ):
         xp = get_array_module(array)
+        dtype = _averaged_dtype(array.dtype)
 
         if sensitivity is not None:
             weights = _radial_weight_map(
@@ -5047,14 +5069,18 @@ class DiffractionPatterns(_BaseMeasurement2D):
         )[..., flat_indices]
 
         # The sums keep the precision of the patterns, as _AbstractRadialDetector's
-        # declared output dtype does (the real counterpart of the waves' precision).
-        fp_dtype = array.dtype
+        # declared output dtype does (the real counterpart of the waves' precision),
+        # whatever the precision of a sensitivity. Integer counts are summed in the
+        # configured precision: their own type wraps around (uint8, uint16), and the
+        # GPU kernel reads floating point.
+        if array.dtype != dtype:
+            array = array.astype(dtype)
         result = xp.zeros(
             (
                 array.shape[0],
                 n_bins,
             ),
-            dtype=fp_dtype,
+            dtype=dtype,
         )
 
         if xp is cp:
@@ -5163,7 +5189,7 @@ class DiffractionPatterns(_BaseMeasurement2D):
                     len(self.shape) - 2,
                     len(self.shape) - 1,
                 ),
-                meta=xp.array((), dtype=self.array.dtype),
+                meta=xp.array((), dtype=_averaged_dtype(self.array.dtype)),
             )
         else:
             array = self._radial_binning(
