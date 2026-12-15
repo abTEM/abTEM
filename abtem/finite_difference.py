@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import math
+import threading
 from typing import TYPE_CHECKING, Callable, Sequence
 
 import numpy as np
 import scipy.ndimage  # type: ignore
 from numba import njit, prange  # type: ignore
+from scipy.special import binom  # type: ignore
 
 from abtem.antialias import AntialiasAperture
+from abtem.core._numba_threads import numba_thread_cap
 from abtem.core.backend import check_cupy_is_installed, cp, get_array_module
 from abtem.core.energy import energy2sigma, energy2wavelength
 from abtem.core.utils import get_dtype
@@ -241,6 +244,32 @@ extern "C" __global__ void laplace_stencil_c128(
 }
 """
 
+# The CPU stencil is a numba parallel=True kernel, and dask's threaded scheduler
+# calls it from several threads at once. Numba's workqueue threading layer, the
+# only one on many macOS installations (neither TBB nor OpenMP), aborts the whole
+# process on concurrent launches, so with that layer the launches take turns. The
+# other layers are threadsafe and keep their concurrent launches, which the
+# parallelism of a run capped to one thread per kernel relies on.
+_CPU_STENCIL_LAUNCH_LOCK = threading.Lock()
+_cpu_stencil_needs_lock: bool | None = None  # unknown until a launch chose a layer
+
+
+def _launch_cpu_stencil(kernel, a):
+    global _cpu_stencil_needs_lock
+    if _cpu_stencil_needs_lock is False:
+        return kernel(a)
+    with _CPU_STENCIL_LAUNCH_LOCK:
+        result = kernel(a)
+        if _cpu_stencil_needs_lock is None:
+            from numba import threading_layer  # type: ignore
+
+            try:
+                _cpu_stencil_needs_lock = threading_layer() == "workqueue"
+            except ValueError:  # no layer chosen yet: keep the lock
+                pass
+    return result
+
+
 _laplace_stencil_c64 = None
 _laplace_stencil_c128 = None
 
@@ -298,7 +327,8 @@ def _laplace_operator_stencil(
     padding = n + 1
 
     def _laplace_stencil_cpu_batch(a):
-        return _laplace_stencil_cpu_kernel(a, c, n)
+        with numba_thread_cap():
+            return _laplace_stencil_cpu_kernel(a, c, n)
 
     if device == "gpu":
         check_cupy_is_installed()
@@ -312,6 +342,9 @@ def _laplace_operator_stencil(
         out = xp.zeros_like(a)
 
         M, H, W = a.shape
+        if M == 0:
+            # a launch with a grid of depth 0 is not valid
+            return out
 
         _init_laplace_stencil_kernels()
         if a.dtype == xp.complex128:
@@ -400,7 +433,7 @@ def _laplace_operator_stencil(
 
         # Apply stencil
         if device == "cpu":
-            result = _laplace_stencil_cpu_batch(a)
+            result = _launch_cpu_stencil(_laplace_stencil_cpu_batch, a)
         elif device == "gpu":
             result = _laplace_stencil_gpu(a)
         elif device == "mps":
@@ -614,6 +647,17 @@ def conventional_operator(
     return laplace(waves) / (4 * np.pi * K0) + transmission_function * waves
 
 
+def _series_prefactor(i: int, wavelength: float) -> float:
+    """
+    Coefficient of C^i (i >= 1) in the Taylor series of K (sqrt(1 + 2 C / K) - 1),
+    with K = 2 pi / wavelength, which is binom(1/2, i) 2^i K^(1 - i): 1, -1/(2K),
+    1/(2K^2), -5/(8K^3), ...
+    """
+    # a Python float: a NumPy float64 scalar would make `temp * prefactor`
+    # double precision for single-precision waves
+    return float(binom(0.5, i) * 2**i * (wavelength / (2.0 * np.pi)) ** (i - 1))
+
+
 def propagator_taylor_series(
     waves: np.ndarray | da.core.Array,
     order: int,
@@ -642,7 +686,7 @@ def propagator_taylor_series(
     temp = laplace_waves.copy()
 
     for i in range(2, order + 1):
-        prefactor = (wavelength / (-2.0 * np.pi)) ** (i - 1) * 0.5
+        prefactor = _series_prefactor(i, wavelength)
         temp = laplace(temp) / (4 * np.pi * K0)
         series += temp * prefactor
 
@@ -670,7 +714,7 @@ def full_series(
                 i - 1
             ]  # Note that the first prefactor always gets skipped and is always 1
         else:
-            prefactor = (wavelength / (-2.0 * np.pi)) ** (i - 1) * 0.5
+            prefactor = _series_prefactor(i, wavelength)
         temp = conventional_operator(temp, laplace, transmission_function, wavelength)
         series += temp * prefactor
     return series * 1.0j * thickness

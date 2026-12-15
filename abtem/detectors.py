@@ -3,9 +3,10 @@ types."""
 
 from __future__ import annotations
 
+import numbers
 from abc import abstractmethod
 from copy import copy
-from functools import partial
+from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence, Type, TypeVar
 
 import numpy as np
@@ -985,13 +986,6 @@ class AnnularDetector(_AbstractRadialDetector):
         detected waves.
     offset: two float, optional
         Center offset of the annular integration region [mrad].
-    sensitivity : RadialSensitivity, callable or tuple of array-like, optional
-        A radially varying detector sensitivity. If given, the diffraction patterns are
-        weighted by this factor as a function of the radial scattering angle [mrad]
-        before integration, simulating a detector that is not uniformly sensitive within
-        its integration limits. May be given as a :class:`RadialSensitivity`, a callable
-        ``w(alpha)``, or a tuple ``(angles, values)`` describing a measured sensitivity
-        curve. By default the detector is uniformly sensitive.
     to_cpu : bool, optional
         If True, copy the measurement data from the calculation device to CPU memory
         after applying the detector, otherwise the data stays on the respective devices.
@@ -1001,6 +995,13 @@ class AnnularDetector(_AbstractRadialDetector):
         location, typically a path to a local file. A URL can also include a protocol
         specifier like s3:// for remote data. If not set (default) the data stays in
         memory.
+    sensitivity : RadialSensitivity, callable or tuple of array-like, optional
+        A radially varying detector sensitivity. If given, the diffraction patterns are
+        weighted by this factor as a function of the radial scattering angle [mrad]
+        before integration, simulating a detector that is not uniformly sensitive within
+        its integration limits. May be given as a :class:`RadialSensitivity`, a callable
+        ``w(alpha)``, or a tuple ``(angles, values)`` describing a measured sensitivity
+        curve. By default the detector is uniformly sensitive.
     """
 
     def __init__(
@@ -1008,9 +1009,9 @@ class AnnularDetector(_AbstractRadialDetector):
         inner: float = 0.0,
         outer: Optional[float] = None,
         offset: tuple[float, float] = (0.0, 0.0),
-        sensitivity: Optional[RadialSensitivity | Callable | tuple[Any, Any]] = None,
         to_cpu: bool = True,
         url: Optional[str] = None,
+        sensitivity: Optional[RadialSensitivity | Callable | tuple[Any, Any]] = None,
     ):
         self._inner = inner
         self._outer = outer
@@ -2146,14 +2147,6 @@ class FlexibleAnnularDetector(_AbstractRadialDetector):
         trailing partial step is dropped and the last bin ends at
         ``inner + n * step_size``. If not given, the antialias cutoff angle of
         the detected waves is used.
-    sensitivity : RadialSensitivity, callable or tuple of array-like, optional
-        A radially varying detector sensitivity. If given, the diffraction patterns are
-        weighted by this factor as a function of the radial scattering angle [mrad]
-        before binning, simulating a detector that is not uniformly sensitive across the
-        bins. May be given as a :class:`RadialSensitivity`, a callable ``w(alpha)``, or a
-        tuple ``(angles, values)`` describing a measured sensitivity curve. By default
-        the bins are uniformly sensitive. Note that integrating the resulting polar
-        measurement reproduces the signal of a sensitivity-weighted annular detector.
     to_cpu : bool, optional
         If True, copy the measurement data from the calculation device to CPU memory
         after applying the detector, otherwise the data stays on the respective
@@ -2163,6 +2156,14 @@ class FlexibleAnnularDetector(_AbstractRadialDetector):
         location, typically a path to a local file. A URL can also include a
         protocol specifier like s3:// for remote data. If not set (default)
         the data stays in memory.
+    sensitivity : RadialSensitivity, callable or tuple of array-like, optional
+        A radially varying detector sensitivity. If given, the diffraction patterns are
+        weighted by this factor as a function of the radial scattering angle [mrad]
+        before binning, simulating a detector that is not uniformly sensitive across the
+        bins. May be given as a :class:`RadialSensitivity`, a callable ``w(alpha)``, or a
+        tuple ``(angles, values)`` describing a measured sensitivity curve. By default
+        the bins are uniformly sensitive. Note that integrating the resulting polar
+        measurement reproduces the signal of a sensitivity-weighted annular detector.
     """
 
     def __init__(
@@ -2170,9 +2171,9 @@ class FlexibleAnnularDetector(_AbstractRadialDetector):
         step_size: float = 1.0,
         inner: float = 0.0,
         outer: Optional[float] = None,
-        sensitivity: Optional[RadialSensitivity | Callable | tuple[Any, Any]] = None,
         to_cpu: bool = True,
         url: Optional[str] = None,
+        sensitivity: Optional[RadialSensitivity | Callable | tuple[Any, Any]] = None,
     ):
         self._step_size = step_size
         super().__init__(
@@ -2241,12 +2242,6 @@ class SegmentedDetector(_AbstractRadialDetector):
         Rotation of the bins around the origin [rad].
     offset : two float
         Offset of the bins from the origin in `x` and `y` [mrad].
-    sensitivity : RadialSensitivity, callable or tuple of array-like, optional
-        A radially varying detector sensitivity. If given, the diffraction patterns are
-        weighted by this factor as a function of the radial scattering angle [mrad]
-        before binning. May be given as a :class:`RadialSensitivity`, a callable
-        ``w(alpha)``, or a tuple ``(angles, values)`` describing a measured sensitivity
-        curve. By default the bins are uniformly sensitive.
     to_cpu : bool, optional
         If True, copy the measurement data from the calculation device to CPU memory
         after applying the detector, otherwise the data stays on the respective devices.
@@ -2256,6 +2251,12 @@ class SegmentedDetector(_AbstractRadialDetector):
         location,typically a path to a local file. A URL can also include a protocol
         specifier like s3:// for remote data. If not set (default) the data stays in
         memory.
+    sensitivity : RadialSensitivity, callable or tuple of array-like, optional
+        A radially varying detector sensitivity. If given, the diffraction patterns are
+        weighted by this factor as a function of the radial scattering angle [mrad]
+        before binning. May be given as a :class:`RadialSensitivity`, a callable
+        ``w(alpha)``, or a tuple ``(angles, values)`` describing a measured sensitivity
+        curve. By default the bins are uniformly sensitive.
     """
 
     def __init__(
@@ -2266,9 +2267,9 @@ class SegmentedDetector(_AbstractRadialDetector):
         outer: Optional[float],
         rotation: float = 0.0,
         offset: tuple[float, float] = (0.0, 0.0),
-        sensitivity: Optional[RadialSensitivity | Callable | tuple[Any, Any]] = None,
         to_cpu: bool = True,
         url: Optional[str] = None,
+        sensitivity: Optional[RadialSensitivity | Callable | tuple[Any, Any]] = None,
     ):
         self._nbins_radial = nbins_radial
         self._nbins_azimuthal = nbins_azimuthal
@@ -2313,6 +2314,58 @@ class SegmentedDetector(_AbstractRadialDetector):
         self._nbins_azimuthal = value
 
 
+def _crop_margin(waves: WavesType, margin: float | tuple[float, float]) -> WavesType:
+    """Crop `margin` [Å] off each side of `waves`, or return it unchanged if
+    `margin` is zero. Factored out of `Waves.window` so a detector can get the
+    post-margin shape (for `_out_base_shape` and friends) without also paying
+    for -- or needing -- the windowed array itself."""
+    if isinstance(margin, (int, float)):
+        margin = (float(margin), float(margin))
+
+    if margin[0] == 0.0 and margin[1] == 0.0:
+        return waves
+
+    from abtem.waves import Waves
+
+    if not isinstance(waves, Waves):
+        # A waves builder, asked for the output shape before any waves exist
+        # (e.g. to size a multislice batch): a copy on the grid that cropping
+        # its waves would give, the rounding as in `Waves.crop`.
+        from abtem.core.grid import Grid
+
+        gpts = tuple(
+            int(np.round(n * (e - 2 * m) / e))
+            for n, e, m in zip(waves.gpts, waves.extent, margin)
+        )
+        cropped = waves.copy()
+        cropped._grid = Grid(gpts=gpts, sampling=waves.sampling)
+        return cropped
+
+    return waves.crop(
+        extent=(waves.extent[0] - 2 * margin[0], waves.extent[1] - 2 * margin[1]),
+        centered=True,
+    )
+
+
+@lru_cache(maxsize=8)
+def _window_power_gain(window: str | tuple, shape: tuple[int, int]) -> float:
+    """`1 / mean(taper**2)` for the separable window `window` over `shape`.
+
+    A window function's mean squared value is below one almost everywhere, so
+    tapering a signal with one lowers its total power; multiplying detected
+    intensities by this factor undoes that loss, so windowed and unwindowed
+    detections stay on a comparable intensity scale. For a square Hann window
+    this reduces to the `(8/3)**2` constant the 3DED project's own analysis
+    tools apply by hand.
+    """
+    from scipy.signal import windows as scipy_windows
+
+    window_x = scipy_windows.get_window(window, shape[0])
+    window_y = scipy_windows.get_window(window, shape[1])
+    taper = window_x[:, None] * window_y[None, :]
+    return float(1.0 / np.mean(taper**2))
+
+
 class PixelatedDetector(BaseDetector):
     """
     The pixelated detector records the intensity of the Fourier-transformed exit wave
@@ -2322,8 +2375,8 @@ class PixelatedDetector(BaseDetector):
     Parameters
     ----------
     max_angle : float or {'cutoff', 'valid', 'full'}
-        The diffraction patterns will be detected up to this angle [mrad].
-        If str, it must be one of:
+        The diffraction patterns will be detected up to this angle [mrad], which must
+        be positive. If str, it must be one of:
 
         ``cutoff``
             The maximum scattering angle will be the cutoff of the antialiasing
@@ -2337,9 +2390,14 @@ class PixelatedDetector(BaseDetector):
         For waves with several energies, every energy is cropped to the same
         number of pixels, those of the highest energy, as
         `Waves.diffraction_patterns` crops such waves.
-    resample : str or False
+    resample : str, float, two floats or False
         If 'uniform', the diffraction patterns from rectangular cells will be
-        downsampled to a uniform angular sampling.
+        downsampled to a uniform angular sampling. A float or two floats resample
+        the diffraction patterns to that angular sampling [1 / Å], as
+        `DiffractionPatterns.interpolate` does. A sampling finer than that of the
+        waves adds pixels but no angular resolution: along each axis, the pattern has
+        the ratio of the sampling of the waves to the new sampling times as many
+        pixels as the cropped pattern, rounded up.
     reciprocal_space : bool, optional
         If True (default), the diffraction pattern intensities are detected, otherwise
         the probe intensities are
@@ -2391,6 +2449,22 @@ class PixelatedDetector(BaseDetector):
         intensities: in single precision it can be off by as much as the diffuse
         intensity itself, and even negative. Use ``reduction_dtype='float64'`` for
         a weak diffuse signal.
+    margin : float or tuple of float, optional
+        Margin cropped from each side of the exit wave [Å] before detecting, and
+        before applying `window_func` (default is 0.0, i.e. no cropping). Useful
+        for a finite, non-periodic structure (e.g. from :func:`abtem.atoms.cut_disk`
+        or :func:`abtem.atoms.cut_ball`), where the simulation cell is padded
+        beyond the structure itself. See :meth:`abtem.waves.Waves.crop`.
+    window_func : str or tuple, optional
+        Real-space window function applied before detecting, as accepted by
+        :func:`scipy.signal.windows.get_window` (default is `None`, i.e. no
+        windowing). Tapers the (optionally margin-cropped) exit wave to
+        (near-)zero at the edges, suppressing the truncation-rod streaks a
+        finite, non-periodic structure would otherwise produce in its
+        diffraction pattern. The detected intensity is automatically rescaled
+        by the window's power gain (`1 / mean(taper**2)`) so windowed and
+        unwindowed detections stay on a comparable scale. See
+        :meth:`abtem.waves.Waves.window`.
     """
 
     # Cropping and resampling work on pixels and 1/Å, the same for every energy
@@ -2408,8 +2482,15 @@ class PixelatedDetector(BaseDetector):
         components: Optional[str | Sequence[str]] = None,
         unbiased: bool = False,
         reduction_dtype: Optional[str | np.dtype] = None,
+        margin: float | tuple[float, float] = 0.0,
+        window_func: Optional[str | tuple] = None,
         _ensemble_gpts: Optional[tuple[int, int]] = None,
     ):
+        if isinstance(max_angle, numbers.Real) and max_angle <= 0:
+            raise ValueError(
+                "max_angle must be positive [mrad] or one of 'cutoff', 'valid' or "
+                f"'full', got {max_angle!r}."
+            )
         if not reciprocal_space and isinstance(resample, str):
             raise ValueError(
                 f"resample={resample!r} applies to diffraction patterns only; "
@@ -2440,6 +2521,8 @@ class PixelatedDetector(BaseDetector):
         self._resample = resample
         self._max_angle = max_angle
         self._reciprocal_space = reciprocal_space
+        self._margin = margin
+        self._window_func = window_func
         # The crop of a multi-energy ensemble before any resampling, set by
         # _match_ensemble and kept through the constructor so that lazy blocks
         # rebuild it.
@@ -2466,9 +2549,11 @@ class PixelatedDetector(BaseDetector):
         ):
             return self
 
-        # The highest energy of the axis decides.
+        # The highest energy of the axis decides. It is counted in pixels of the
+        # waves actually detected, i.e. after the margin crop, which changes the
+        # reciprocal sampling.
         matched = self.copy()
-        matched._ensemble_gpts = self._crop_gpts(waves)
+        matched._ensemble_gpts = self._crop_gpts(_crop_margin(waves, self.margin))
         return matched
 
     def _crop_gpts(self, waves: WavesType) -> tuple[int, int]:
@@ -2527,7 +2612,18 @@ class PixelatedDetector(BaseDetector):
             *(("intensity",) if both or "total" in names else ()),
         )
 
+    @property
+    def margin(self) -> float | tuple[float, float]:
+        """Margin cropped from each side of the exit wave [Å] before detecting."""
+        return self._margin
+
+    @property
+    def window_func(self) -> Optional[str | tuple]:
+        """Real-space window function applied before detecting."""
+        return self._window_func
+
     def angular_limits(self, waves: Waves) -> tuple[float, float]:
+        waves = _crop_margin(waves, self.margin)
         if isinstance(self.max_angle, str):
             if self.max_angle == "valid":
                 cutoff = waves.rectangle_cutoff_angles
@@ -2563,6 +2659,8 @@ class PixelatedDetector(BaseDetector):
         gpts : tuple[int, int]
             Number of grid points in each dimension for the detector output.
         """
+        waves = _crop_margin(waves, self.margin)
+
         if self.resample:
             sampling = waves.reciprocal_space_sampling
             gpts = self._crop_gpts(waves)
@@ -2574,11 +2672,6 @@ class PixelatedDetector(BaseDetector):
                 gpts=None,
                 adjust_sampling=False,
             )
-
-            if self.max_angle:
-                gpts = tuple(
-                    min(g, g_max) for g, g_max in zip(gpts, self._crop_gpts(waves))
-                )
         else:
             sampling = waves.reciprocal_space_sampling
             gpts = self._crop_gpts(waves)
@@ -2588,7 +2681,9 @@ class PixelatedDetector(BaseDetector):
     def _real_space_sampling_and_gpts(self, waves: WavesType):
         """The sampling [Å] and grid points of the intensity images detected in real
         space: the waves' own grid, or the grid `Images.interpolate` gives with
-        `resample` as its sampling."""
+        `resample` as its sampling. The grid is that of the margin-cropped waves,
+        which `_calculate_new_array` detects."""
+        waves = _crop_margin(waves, self.margin)
         sampling, gpts = waves._valid_sampling, waves._valid_gpts
         if self.resample:
             extent = tuple(d * n for d, n in zip(sampling, gpts))
@@ -2680,6 +2775,9 @@ class PixelatedDetector(BaseDetector):
                 kwargs["array"] = waves.array.astype(dtype)
                 waves = waves.__class__(**kwargs)
 
+        # After the cast, so a wider reduction_dtype windows in that precision.
+        waves = waves.window(window=self.window_func, margin=self.margin)
+
         if self._ensemble_gpts is not None:
             patterns = waves._diffraction_patterns(
                 self._ensemble_gpts, return_complex=True
@@ -2690,6 +2788,12 @@ class PixelatedDetector(BaseDetector):
             )
 
         amplitude = patterns.array
+        if self.window_func is not None:
+            # The amplitude carries the square root of the power gain, so that the
+            # intensity |ψ(k)|², and the elastic intensity |<ψ>|² formed from it,
+            # carry the gain itself, as in the detection of the intensity.
+            renorm = _window_power_gain(self.window_func, waves.base_shape) ** 0.5
+            amplitude = amplitude * renorm
         xp = get_array_module(amplitude)
         quantities = {
             "real": amplitude.real,
@@ -2723,6 +2827,8 @@ class PixelatedDetector(BaseDetector):
         if self.components is not None:
             return self._calculate_moments(waves)
 
+        waves = waves.window(window=self.window_func, margin=self.margin)
+
         if self.reciprocal_space and self._ensemble_gpts is not None:
             measurements = waves._diffraction_patterns(self._ensemble_gpts)
         elif self.reciprocal_space:
@@ -2739,7 +2845,13 @@ class PixelatedDetector(BaseDetector):
         if self.to_cpu:
             measurements = measurements.to_cpu()
 
-        return measurements._eager_array
+        array = measurements._eager_array
+
+        if self.window_func is not None:
+            renorm = _window_power_gain(self.window_func, waves.base_shape)
+            array = array * renorm  # a Python float keeps the dtype (NEP 50)
+
+        return array
 
     def detect(self, waves: WavesType) -> DiffractionPatterns | Images:
         """
@@ -2757,6 +2869,13 @@ class PixelatedDetector(BaseDetector):
         measurements = super().detect(waves)
         assert isinstance(measurements, (DiffractionPatterns, Images))
         return measurements
+
+
+class WindowedPixelatedDetector(PixelatedDetector):
+    """Alias for :class:`PixelatedDetector` with `margin`/`window_func`, kept so
+    code written against the 3DED project's py3DED package
+    (github.com/3DED/py3DED, `py3DED.detector.WindowedPixelatedDetector`) runs
+    unmodified against abTEM directly. New code should use `PixelatedDetector`."""
 
 
 class WavesDetector(BaseDetector):
@@ -2798,6 +2917,18 @@ class WavesDetector(BaseDetector):
        Precision of the wave functions that are averaged: with ``'float64'`` the
        detected waves are complex128 and so is their average. Only with
        `average_frozen_phonons`. Default is None, the precision of the waves.
+    margin : float or tuple of float, optional
+        Margin cropped from each side of the exit wave [Å] before detecting, and
+        before applying `window_func` (default is 0.0, i.e. no cropping). See
+        :meth:`abtem.waves.Waves.crop`.
+    window_func : str or tuple, optional
+        Real-space window function applied before detecting, as accepted by
+        :func:`scipy.signal.windows.get_window` (default is `None`, i.e. no
+        windowing). See :meth:`abtem.waves.Waves.window` and
+        :class:`PixelatedDetector`. The returned wave functions' amplitude is
+        automatically rescaled by the square root of the window's power gain
+        (`1 / mean(taper**2)`), so that their intensity (`abs(array)**2`)
+        stays on the same scale as an unwindowed detection would give.
     """
 
     # The wave functions do not depend on the wavelength once computed, so a
@@ -2811,6 +2942,8 @@ class WavesDetector(BaseDetector):
         url: Optional[str] = None,
         average_frozen_phonons: bool = False,
         reduction_dtype: Optional[str | np.dtype] = None,
+        margin: float | tuple[float, float] = 0.0,
+        window_func: Optional[str | tuple] = None,
     ):
         if not isinstance(average_frozen_phonons, (bool, np.bool_)):
             raise TypeError(
@@ -2823,6 +2956,8 @@ class WavesDetector(BaseDetector):
         self._gpts = gpts
         self._average_frozen_phonons = bool(average_frozen_phonons)
         self._reduction_dtype = reduction_dtype
+        self._margin = margin
+        self._window_func = window_func
         super().__init__(to_cpu=to_cpu, url=url)
 
     @property
@@ -2839,6 +2974,16 @@ class WavesDetector(BaseDetector):
     def gpts(self) -> Optional[tuple[int, int]]:
         """Number of grid points of the detected wave functions."""
         return self._gpts
+
+    @property
+    def margin(self) -> float | tuple[float, float]:
+        """Margin cropped from each side of the exit wave [Å] before detecting."""
+        return self._margin
+
+    @property
+    def window_func(self) -> Optional[str | tuple]:
+        """Real-space window function applied before detecting."""
+        return self._window_func
 
     def _out_dtype(self, waves: Waves) -> tuple[np.dtype]:
         if self.reduction_dtype is not None:
@@ -2862,23 +3007,23 @@ class WavesDetector(BaseDetector):
             # Read by `reduce_ensemble`, which averages the frozen phonons.
             metadata["frozen_phonon_average"] = True
         if self._gpts:
-            # as `Waves.downsample` records it: the resampled waves keep the
-            # band limit of the waves they were resampled from
-            metadata["adjusted_antialias_cutoff_gpts"] = waves.antialias_cutoff_gpts
+            # as `Waves.downsample` records it
+            metadata.update(waves._resampling_metadata(self._gpts))
         return (metadata,)
 
     def _out_base_shape(self, waves: WavesType) -> tuple[tuple[int, int]]:
         if self._gpts:
             return (tuple(self._gpts),)
-        return super()._out_base_shape(waves)
+        return (_crop_margin(waves, self.margin).base_shape,)
 
     def _out_base_axes_metadata(self, waves: WavesType) -> tuple[list[AxisMetadata]]:
         if not self._gpts:
+            # cropping the margin keeps the sampling of the waves
             return super()._out_base_axes_metadata(waves)
-        # `gpts` points over the extent of the waves, as `Waves.downsample` gives
-        sampling = tuple(
-            length / n for length, n in zip(waves._valid_extent, self._gpts)
-        )
+        # `gpts` points over the extent of the (margin-cropped) waves, as
+        # `Waves.downsample` gives
+        extent = _crop_margin(waves, self.margin)._valid_extent
+        sampling = tuple(length / n for length, n in zip(extent, self._gpts))
         return (
             [
                 RealSpaceAxis(
@@ -2892,17 +3037,26 @@ class WavesDetector(BaseDetector):
 
     def _calculate_new_array(self, waves: Waves) -> np.ndarray:
         waves = waves.ensure_real_space()
+        waves = waves.window(window=self.window_func, margin=self.margin)
 
         if self.to_cpu:
             waves = waves.to_cpu()
 
         if self._gpts:
-            array = fft_interpolate(waves._eager_array, new_shape=tuple(self._gpts))
+            array = fft_interpolate(
+                waves._eager_array,
+                new_shape=tuple(self._gpts),
+                normalization=waves._fft_resampling_normalization(waves.metadata),
+            )
         else:
             array = waves.array
 
         if self.reduction_dtype is not None:
             array = array.astype(self._out_dtype(waves)[0])
+
+        if self.window_func is not None:
+            renorm = _window_power_gain(self.window_func, waves.base_shape) ** 0.5
+            array = array * renorm  # a Python float keeps the dtype (NEP 50)
 
         return array
 

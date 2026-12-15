@@ -1,27 +1,16 @@
 # Changelog
 
-The changes of each release, newest first. The changes of the next release go under a
-heading `## Upcoming: <version>`, which is renamed to the version when it is released.
+The changes of each release, newest first.
 
-## Upcoming: 1.1.0
+## Upcoming: 1.2.0
 
-The `dev` branch is at version `1.1.0`. The entries below are merged into `dev` but not yet released.
-
-Fixes that were also released in 1.0.11 are listed under that version as well.
+EBSD is new on `dev`. The phonon-loss workflow and the magnetic potentials and fields from GPAW below are already in the 1.1.0 package; their entries were held back from the 1.1.0 changelog until the open work on them lands.
 
 Features:
 
-- Energy ensemble support across the codebase: `PlaneWave`, `Probe`, `SMatrix`, `BlochWaves` and `CTF`
-  accept a list of energies, and the resulting `EnergyAxis` propagates through indexing, angular sampling,
-  unit conversion and diffraction-spot indexing ([PR #257](https://github.com/abTEM/abTEM/pull/257))
-    - Bloch-wave rotation ensembles: `BlochWaves(..., energy=[...]).rotate(axis, angles)` with a
-      distribution of angles computes every energy. Diffraction patterns and exit waves get an `EnergyAxis`
-      after the rotation axes, the axis order of a multislice rotation series, and each energy and
-      orientation keeps its own beams within the union beam set
-      ([PR #521](https://github.com/abTEM/abTEM/pull/521))
-- C-PRISM: `SMatrix(upsample=True)` reduces every probe from the complete plane-wave expansion of the
-  aperture, so the interpolation factor only sets the number of multislice runs. Adds
-  `CompressedSMatrixArray` and `GridScan.commensurate` ([PR #318](https://github.com/abTEM/abTEM/pull/318))
+- EBSD patterns by multislice reciprocity in the new `abtem.ebsd` package: `EBSD`, `EBSDReferencePattern`,
+  `BackscatterDetector`, `EBSDPatternImages` and `ReferencePatternImages`, with a new `ebsd` extra (`h5py`,
+  `spglib`) that `all` includes ([PR #612](https://github.com/abTEM/abTEM/pull/612))
 - Phonon-loss (thermal diffuse scattering) energy-loss workflow: `EnergyResolvedAtomsEnsemble`,
   `phonon_loss_diffraction_patterns`, `momentum_resolved_spectrum` and `MomentumResolvedSpectrum`,
   the `SpectralAnnularDetector` and `SpectralSlitDetector`, and detailed-balance thermal weighting that
@@ -39,439 +28,167 @@ Features:
   at zero the whole signal is on the loss side. `momentum_resolved_spectrum` takes the diffuse component from a
   stacked result and raises a `ValueError` for the total or elastic component, which contain the Bragg
   intensity ([PR #484](https://github.com/abTEM/abTEM/pull/484))
-- Linear-scaling PRISM-EELS for core-loss simulations: `SMatrix.transition_potential_scan`, with
-  single- and double-channel scattering and an optional windowed inelastic crop
-  ([PR #289](https://github.com/abTEM/abTEM/pull/289))
-- In addition to the Gaussian (G) distribution, now also implemented Lorentzian (L), Voigtian (convolution L * G) and
-  pseudo-Voigtian (L + G) source-size distributions and filters ([PR #270](https://github.com/abTEM/abTEM/pull/270))
-- The exact free-space propagator is now the default for Fourier multislice,
-  `FourierMultislice(order="exact")`, replacing the paraxial approximation. Spatial frequencies beyond
-  `k > 1 / lambda` are treated as evanescent rather than propagating; the paraxial propagator remains
-  available as `order=1` ([PR #298](https://github.com/abTEM/abTEM/pull/298))
 - Magnetic potentials and fields from collinear GPAW calculations: `gpaw_magnetic_fields` builds the
   electrostatic potential, vector potential and magnetic field from the same calculator(s) in one call,
-  returning a `GPAWMagneticFields` bundle with `.tile()`, `.combined_potential()` and `.show()`;
-  `rotate_field` now defaults to `"auto"` ([PR #326](https://github.com/abTEM/abTEM/pull/326))
-- `GPAWParametrization` is now usable: it fits a Lobato-form IAM potential to the X-ray scattering factor
-  of an all-electron GPAW calculation, with working ionization support and a regularized fit
-  ([PR #329](https://github.com/abTEM/abTEM/pull/329))
-- `Potential(sampling="auto", slice_thickness="auto")` automatically finds a grid commensurate with the atomic
-  lattice — so translation-equivalent atoms discretize identically — near the usual default targets
-  ($0.05 \ \mathrm{Å}$, $1 \ \mathrm{Å}$), preferring FFT-fast grid sizes wherever that is compatible with
-  commensurability. New `grid.round-to-fast-fft` config key (`'auto'`/`True`/`False`), `Grid.round_to_fast_fft()`,
-  and `is_fast_fft_size`/`next_fast_fft_size` helpers in `abtem.core.fft`
-  ([PR #274](https://github.com/abTEM/abTEM/pull/274), [PR #347](https://github.com/abTEM/abTEM/pull/347))
-- Significant improvements on simulating large potentials on GPU, alongside minor performance improvements
-  ([PR #269](https://github.com/abTEM/abTEM/pull/269))
-    - The potential is now built in chunks of contiguous slices instead of all at once, keeping peak VRAM
-      bounded; new config key `potential.slice-chunk-size` (default `"auto"`)
-    - Opt-in multi-GPU via the new config key `dask.multi-gpu` (requires `dask-cuda`)
-    - `cupy.fft-cache-size`'s previous `0 MB` default silently disabled the cuFFT plan cache; changed to
-      `-1` (unlimited) here, then to the device-relative `auto` default below once unbounded retention
-      turned out to cost tens of GB on FFT-unfriendly grids
-- **Bloch waves default to the non-paraxial wave equation, `use_wave_eq="exact"`**, the counterpart of the
-  default exact multislice propagator, `FourierMultislice(order="exact")`
-  ([PR #447](https://github.com/abTEM/abTEM/pull/447), [PR #448](https://github.com/abTEM/abTEM/pull/448)).
-  `use_wave_eq=True` remains the paraxial counterpart of `order=1`, and `use_wave_eq=False` the standard
-  (textbook) Bloch-wave equation, which was the default before
-    - **Results computed with default arguments change.** For Si with `sg_max=0.5`, the R factor between the
-      old and new defaults stays below 1 % at 100–300 keV, but reaches 5 % at 20 keV on zone axis and 24 %
-      at 20 keV, 1000 Å thick and 7° off zone axis. Passing `use_wave_eq=False` does not restore the old
-      numbers exactly, because of the metric fix under Bugfixes
-    - `get_kinematical_diffraction_pattern` weights each reflection with the excitation error of the selected
-      form, so kinematical patterns also change slightly off zone axis. Beam selection (`sg_max`) and
-      diffraction-spot indexing keep the Ewald-sphere excitation error
-    - With `"exact"`, beams with $\lambda |g_\perp| \geq 1$ cannot propagate; `BlochWaves` excludes them with
-      a warning. This happens only at low energies with a large `g_max` (it needs
-      $|g| \approx \sqrt{2}/\lambda$, about $3.6 \ \mathrm{Å^{-1}}$ at 1 keV)
-- `BlochWaves.calculate_scattering_matrix(z, lazy=True)` returns a dask array; the method also no longer
-  fails on GPU ([PR #448](https://github.com/abTEM/abTEM/pull/448))
-- Bloch waves follow the `precision` setting like the rest of abTEM, so the default is now single
-  precision; set `precision="float64"` for the previous double-precision results ([PR #449](https://github.com/abTEM/abTEM/pull/449)).
-  Single precision is accurate to about $2 \times 10^{-4}$ relative for beams down to $10^{-3}$ of the
-  strongest, even at 10–20 kÅ, and any single-precision Bloch-wave propagation emits a
-  `BlochWavePrecisionWarning` recommending a double-precision check. The scattering matrix
-  (`calculate_scattering_matrix`) is always exponentiated in double precision internally, as scaling and
-  squaring breaks down in single precision for realistic beam counts
-- Multi-energy `BlochWaves`: `excitation_errors()` returns one row per energy over the union beam set,
-  `get_kinematical_diffraction_pattern()` returns patterns with an `EnergyAxis`, and the new
-  `select_energy(energy)` returns the single-energy Bloch waves; `calculate_structure_matrix` and
-  `calculate_scattering_matrix` still need a single energy and point to it ([PR #456](https://github.com/abTEM/abTEM/pull/456))
-- Convergent-beam electron diffraction from Bloch waves: `BlochWaves.calculate_cbed_patterns` solves each
-  plane wave of a probe and places its beams on the probe's grid. Without a scan it gives the
-  position-averaged (PACBED) pattern; with one, the plane waves add coherently at each position, so
-  overlapping discs interfere. Aberration, aperture and tilt series (precession included) and energy
-  ensembles are supported, and the calculation is lazy. `BlochwaveEnsemble` takes a fixed
-  `orientation_matrix` ([PR #254](https://github.com/abTEM/abTEM/pull/254))
-
-Performance:
-
-- The projection integrator is shared by reference across ensemble members instead of being deep-copied
-  (and re-uploaded to the GPU) for each ([PR #350](https://github.com/abTEM/abTEM/pull/350))
-- Removed a redundant potential rebuild on every scan chunk ([PR #340](https://github.com/abTEM/abTEM/pull/340))
-- `CrystalPotential` builds its unit once per simulation instead of once per ensemble member and lazy scan
-  block, unless every member reseeds its own frozen-phonon pool; a list of three `.gpw` files with six members
-  is read 3 times instead of 18 ([PR #524](https://github.com/abTEM/abTEM/pull/524))
-- The automatic batch sizes of PRISM count the exit planes: the plane waves per chunk of `SMatrix.build`
-  hold every exit plane within `dask.chunk-size`, and the positions per reduction batch of
-  `SMatrixArray.reduce`, `SMatrix.reduce` and `SMatrix.scan` hold the reduced waves of every exit plane
-  and ensemble member. The peak memory of an eager scan with 9 exit planes on a 128 x 128 grid falls from
-  9.2 GB to 1.3 GB; an integer `max_batch*`, and a potential with one exit plane and no ensemble, are
-  batched as before. Where a batch changes, values move by float32 rounding of the reduction only
-  ([PR #563](https://github.com/abTEM/abTEM/pull/563))
-- More automatic batch sizes stay within the configured chunk size. Where a batch changes, values move by
-  float32 rounding of the reduction only; an integer `max_batch` or `max_batch_reduction` is batched as before
-  ([PR #649](https://github.com/abTEM/abTEM/pull/649))
-    - `Probe.multislice`, `Probe.scan`, `Probe.transition_potential_scan` and `PlaneWave.multislice` size the
-      automatic `max_batch` for the output of a block, which holds one result per exit plane and detector for
-      each of its waves: a block of exit waves or diffraction patterns was that many times larger than
-      `dask.chunk-size` (18 times with 23 exit planes on a 128 x 128 grid). The batch is divided by the output
-      of the block in units of one wave when that exceeds one wave: detectors whose outputs together exceed
-      one wave per position also shrink the batch of a potential with a single exit plane, while for realistic
-      grid sizes and plane counts integrating detectors such as `AnnularDetector` and
-      `FlexibleAnnularDetector` are batched as before
-    - The automatic `max_batch_reduction` of `SMatrixArray.reduce`, `SMatrix.reduce`, `SMatrix.scan` and
-      `CompressedSMatrixArray.reduce` is sized with `dask.chunk-size-gpu` on a GPU, where it used
-      `dask.chunk-size` on every device
-    - The automatic `max_batch_reduction` of an interpolated PRISM reduction (a window smaller than the
-      S-matrix grid) also counts the box that the batch is contracted over, which spans the batch and one
-      window: the contracted array was 1.7 times the chunk size at `dask.chunk-size="1 MB"` and 5.8 times at
-      `"16 MB"` in a 44 x 44 scan, and is now below the chunk size
-- `BlochWaves.calculate_exit_waves` sums the plane-wave expansion as two matrix products, using that the
-  beams are separable in x, y and z, instead of forming and reducing the (thickness, beam, x, y) array of
-  plane waves. For 479 beams, 5 thicknesses and a 256 x 256 grid the synthesis takes 6 ms instead of
-  256 ms, and its peak memory 19 MB instead of 5 GB; values agree to float64 rounding
-  ([PR #630](https://github.com/abTEM/abTEM/pull/630))
-
-Dependencies:
-
-- The `core-loss` extra is merged into a single `gpaw = ["hankel", "sympy"]` extra, and a new `all` extra
-  installs every optional runtime dependency ([PR #329](https://github.com/abTEM/abTEM/pull/329))
+  returning a `GPAWMagneticFields` bundle with `.tile()`, `.combined_potential()` and `.show()`
+  ([PR #326](https://github.com/abTEM/abTEM/pull/326))
 
 Bugfixes:
 
-- Double-channel core-loss multislice (`double_channel=True`, the default) could use the transmission function of
-  another slice, so repeated runs differed, with or without frozen phonons
-  ([#578](https://github.com/abTEM/abTEM/pull/578)). Double-channel core-loss results computed with 1.0.10 or
-  1.0.11 should be recomputed.
-- Lazy waves and diffraction patterns whose dask array is split along the grid (several chunks along `x` or `y`, as
-  `chunks="auto"`, a Zarr file or `rechunk` can give) are rechunked to one chunk along the grid before any operation
-  that needs the whole grid. Each block was transformed on its own: `apply_ctf` and the other transfer functions,
-  `PixelatedDetector` without `max_angle`, `ensure_reciprocal_space`, `ensure_real_space`, `convolve`,
-  `FresnelPropagator.propagate`, `abtem.core.fft.fft2`/`ifft2`/`fftn` on dask arrays, `Waves.downsample` and
-  `DiffractionPatterns.crop` gave wrong values or a wrong shape without a warning, and `diffraction_patterns`,
-  `multislice`, the annular detectors, `PixelatedDetector` with a `max_angle` and `DiffractionPatterns.bandlimit`,
-  `block_direct`, `interpolate` and `index_diffraction_spots` raised. The ensemble
-  chunks of such an array are chosen again by dask, so that a block holds the whole grid of as many members as fit
-  dask's `array.chunk-size`. Arrays whose grid is in one chunk are unchanged
-  ([PR #651](https://github.com/abTEM/abTEM/pull/651))
-- `to_hyperspy` listed the axes of the signal in an order other than the data's: with `transpose=False` the `x` and
-  `y` axes carried each other's size and calibration, and with two or more ensemble axes (such as the scan axes of a
-  4D-STEM export) the ensemble axes did, for either value of `transpose`. The axes now follow the order of the
-  exported array; the exported data are unchanged ([PR #651](https://github.com/abTEM/abTEM/pull/651))
-- `PolarMeasurements.to_diffraction_patterns` returned float32 whatever the precision of the polar data, and
-  `DiffractionPatterns.interpolate` computed its interpolation weights in float32, which limited float64
-  interpolations to between $10^{-6}$ and $10^{-4}$ relative, growing with the pattern size. Both now keep the
-  precision of the data, and integer polar counts get the configured precision. Float32 results are unchanged ([PR #651](https://github.com/abTEM/abTEM/pull/651))
-- **Behaviour change:** `DiffractionPatterns.polar_binning` (and `radial_binning`) raises a `TypeError` for complex
-  diffraction patterns, for example from `Waves.diffraction_patterns(return_complex=True)`, instead of returning
-  complex polar measurements whose conversion to diffraction patterns kept only the real part. Bin the
-  `.intensity()` instead ([PR #651](https://github.com/abTEM/abTEM/pull/651))
-- PRISM handles a potential with several ensemble axes, such as an `EnergyResolvedAtomsEnsemble` (energy loss
-  x configuration): `SMatrix.build`, `reduce`, `scan` and `transition_potential_scan`, eager and lazy, match
-  multislice. The lazy build failed with "Chunks and shape must be of the same length/dimension", which also
-  stopped the elastic `reduce` and `scan` without `upsample`, eager and lazy. With `ensemble_mean=True`, the eager
-  `upsample=True` reduction and the eager `transition_potential_scan` raised an `IndexError`. Results with at
-  most one potential ensemble axis are unchanged ([PR #650](https://github.com/abTEM/abTEM/pull/650))
-- `RealSpaceMultislice` applies the tilt of the wave function, as `FourierMultislice` does at orders 1 and 2: the
-  beams are translated by `tan(tilt)` per unit depth. It ignored the tilt (of `Waves`, `Probe`, `PlaneWave` and tilt
-  ensembles) without any message, in both expansion scopes and in the core-loss multislice
-  ([Issue #627](https://github.com/abTEM/abTEM/issues/627), [PR #628](https://github.com/abTEM/abTEM/pull/628))
-- `FresnelPropagator(order="exact")`, the default of `FourierMultislice`, propagates tilted beams exactly: it applied
-  tilt as the first-order translation `tan(theta) * dz`, so the wave was propagated paraxially about the beam
-  direction (a phase error of 0.015 rad per 1 Å slice at 100 mrad and 200 eV, 0.09 rad at 300 mrad). Results for
-  tilted beams change, growing with the tilt; untilted beams and `order=1` and `2` are unchanged
-  ([PR #626](https://github.com/abTEM/abTEM/pull/626))
-- `block_direct=True` in `Waves.diffraction_patterns` blocked a fixed 1 mrad radius. It now blocks the
-  bright-field disk plus a margin for a probe with a semiangle cutoff, as `DiffractionPatterns.block_direct()`
-  does. For a plane wave, or a cutoff below half a pixel, it blocks the zero-frequency pixel only, now also
-  with `fftshift=False` ([PR #484](https://github.com/abTEM/abTEM/pull/484))
-- Lazy diffraction patterns of complex128 waves were declared float32, so later dask reductions
-  accumulated in float32; they now keep the precision of the waves
-  ([PR #484](https://github.com/abTEM/abTEM/pull/484))
-- `GPAWPotential` for the new-style GPAW calculator API (GPAW 26+), and `GPAWPotential.from_file` on
-  old-style restarted calculators ([PR #325](https://github.com/abTEM/abTEM/pull/325))
-- `GPAWPotential` single-calculator `frozen_phonons` ensemble building
-  ([PR #327](https://github.com/abTEM/abTEM/pull/327)), plus removal of dead and broken code from
-  `GPAWPotential` and `GPAWParametrization` ([PR #328](https://github.com/abTEM/abTEM/pull/328))
-- `FieldArray.tile()` for vector-valued fields, and unsupported `frozen_phonons`/`repetitions` on magnetic
-  fields now raise instead of being silently ignored ([PR #326](https://github.com/abTEM/abTEM/pull/326))
-- Silent corruption in eager multislice for potentials with two or more ensemble axes
-  ([PR #333](https://github.com/abTEM/abTEM/pull/333))
-- `numba` `TypingError` in quasi-dipole interpolation on some numba/numpy pairings
-  ([PR #332](https://github.com/abTEM/abTEM/pull/332))
-- Single-point `GridScan` failing when built lazily ([PR #342](https://github.com/abTEM/abTEM/pull/342))
-- `LinearAxis` losing its offset under dask ensemble chunk partitioning
-  ([PR #344](https://github.com/abTEM/abTEM/pull/344))
-- Nondeterministic atom loss in `orthogonalize_cell`, and a hardened Gram-Schmidt fallback
-  ([PR #345](https://github.com/abTEM/abTEM/pull/345))
-- Repeated axis labels and colorbar overlap in exploded spectrum panels, and silently returned zeros for
-  single-configuration TDS ([PR #351](https://github.com/abTEM/abTEM/pull/351))
-- Azimuthal convention in `prism_coefficients`, which reflected azimuthally dependent aberrations in a PRISM
-  reduction with a `CTF`, and exit planes not being remapped when slicing a `PotentialArray`
-  ([PR #318](https://github.com/abTEM/abTEM/pull/318))
-- `numpy` 2.5 test failures caused by an ASE deprecation warning
-  ([PR #343](https://github.com/abTEM/abTEM/pull/343))
-- `Probe.transition_potential_scan` raised for a scan split into more than one chunk (for example through
-  `max_batch`) unless the scattering sites were passed explicitly
-  ([PR #353](https://github.com/abTEM/abTEM/pull/353))
-- Colorbars did not span multi-row exploded plots, and neighbouring panels could abut closely enough for
-  their tick labels to collide ([PR #354](https://github.com/abTEM/abTEM/pull/354))
-- Multi-GPU hardening, and the configuration fix found while chasing it
-  ([PR #346](https://github.com/abTEM/abTEM/pull/346))
-    - **The client's configuration now reaches `distributed` workers.** *ab*TEM resolves configuration
-      inside each task, and worker processes start fresh and previously saw only the YAML defaults, so
-      any distributed computation with a non-default configuration silently used the defaults instead —
-      most consequentially `precision`, which meant `float64` runs were computed in `float32`.
-      Distributed results obtained with a non-default configuration are worth repeating. Applies to any
-      distributed client, CPU clusters included
-    - `to_zarr()` on a lazy result honours `dask.multi-gpu`; it previously ignored the flag and ran the
-      whole computation on a single device
-    - `cupy.fft-cache-size` defaults to `auto` — 25 % of each device's memory, resolved per device —
-      rather than unlimited. `-1` restores unlimited, `0 MB` disables the cache, and a size such as
-      `512 MB` sets a fixed bound. A single plan larger than the bound runs uncached with a warning
-      instead of raising
-    - New config keys `dask.multi-gpu-rmm-pool` and `dask.multi-gpu-devices`, for an RMM memory pool per
-      worker and for restricting the cluster to a subset of GPUs
-    - Automatically sized scan batches are halved on grid sizes that force cuFFT's Bluestein fallback,
-      which needs a much larger FFT workspace
-    - Warnings replace silent fallbacks: multi-GPU requested but declined (with the reason), a missing
-      `if __name__ == "__main__"` guard, and a grid size that forces the Bluestein fallback (naming the
-      next fast size)
-- Distribution weights (`gaussian`, `lorentzian`, `voigtian`, `pseudo_voigtian`, `from_values`) are now
-  applied as probabilities when an ensemble is reduced
-  ([PR #466](https://github.com/abTEM/abTEM/pull/466), [issue #305](https://github.com/abTEM/abTEM/issues/305)).
-  They previously multiplied the wave amplitude, which gave wrong partial-coherence results:
-    - **STEM probes ignored the weights.** Each ensemble member was normalized after weighting, so
-      `Probe(defocus=gaussian(σ))` averaged its samples equally, as if the distribution were a top-hat.
-      For a 200 kV, α = 25 mrad probe, the peak of the reduced intensity is 1.76× the old value at
-      σ = 2.5 nm (25 Å) and 2.21× at σ = 5 nm (50 Å). STEM results with a defocus distribution are
-      worth repeating
-    - **HRTEM spreads were too narrow.** Weights on the amplitude entered the intensity squared, so a
-      Gaussian of standard deviation σ acted as one of σ/√2, and Lorentzian and Voigt spreads gained
-      $x^{-4}$ tails
-    - The weights of tilt, energy and aperture distributions were ignored
-    - Each ensemble member is now the unweighted wave function for its parameter value, the ensemble axis
-      carries the weights, and `reduce_ensemble()` returns $\sum_i p_i I_i / \sum_i p_i$. Frozen-phonon
-      results are unchanged. `reduce_ensemble(axis=...)` reduces an axis kept with `ensemble_mean=False`,
-      and `.sum()`/`.mean()` over a weighted axis warn that they ignore the weights
-    - The `.weights` of the distributions now sum to one (previously their squares did), and
-      `normalize="intensity"`/`"amplitude"` are deprecated. A `gaussian(σ)` defocus spread corresponds to
-      the 1/e focal-spread width `focal_spread = √2·σ` of the temporal envelope
-- The Bloch-wave metric $M = \mathrm{diag}\big((1 + g_z/K)^{-1/2}\big)$ was applied inconsistently
-  ([PR #448](https://github.com/abTEM/abTEM/pull/448)):
-    - The eigendecomposition path (`calculate_diffraction_patterns`) and the matrix-exponential path
-      (`calculate_scattering_matrix`) disagreed off zone axis, by up to $1.4 \times 10^{-4}$ in amplitude
-      for Si 7° off [001] at 100 keV; they now agree to $10^{-13}$
-    - The wave-equation forms (`use_wave_eq=True` and `"exact"`) carried the metric of the standard form,
-      where it does not belong. Without it, `"exact"` agrees with the full Helmholtz equation to
-      R = 0.03–1 % (previously up to 33 %), and better with multislice off zone axis: R against exact
-      multislice drops from 6.7 % to 3.5 % for Si at 100 keV, 1000 Å, 7° off zone axis
-    - `use_wave_eq=False` now solves the textbook Bloch-wave equation exactly, which moves its results by
-      up to about 5 % R at 100 keV off zone axis. They move *away* from the full Helmholtz equation: the
-      old, inconsistent metric approximated the $\gamma^2$ term that the textbook equation drops. The
-      default `"exact"` form is the accurate choice
-- Multi-energy `BlochWaves` methods that answered silently for the first energy only, and multi-energy
-  `calculate_exit_waves(lazy=False)` / `calculate_diffraction_patterns(lazy=False)`, which returned a lazy
-  result or raised ([PR #456](https://github.com/abTEM/abTEM/pull/456))
-- `StructureFactor.get_projected_potential` ignored `sampling`, failed on an integer `gpts` and on a
-  sequence `slice_thickness` ([PR #456](https://github.com/abTEM/abTEM/pull/456)), and `StructureFactorArray.get_projected_potential` ignored its
-  `lazy` argument ([PR #487](https://github.com/abTEM/abTEM/pull/487))
-- `IndexedDiffractionPatterns.sort()` always raised, and `positions_dict` returned three entries
-  whatever the number of spots ([PR #456](https://github.com/abTEM/abTEM/pull/456))
-- `index_diffraction_spots` on an energy ensemble indexed every member with the highest energy; each
-  member now uses its own wavelength ([PR #446](https://github.com/abTEM/abTEM/pull/446))
-- `BlochwaveEnsemble` rotations failed with SciPy 1.18, and eager (`lazy=False`) ensemble results gave
-  every orientation the last orientation's pattern ([PR #450](https://github.com/abTEM/abTEM/pull/450))
-- A-, B- and C-centred cells crashed `StructureFactor`, and their detection used the wrong centring
-  vectors, which would have removed allowed reflections such as graphene's (100) ([PR #487](https://github.com/abTEM/abTEM/pull/487))
-- A `CrystalPotential` without `seeds` is one crystal per simulation: every lazy scan block, potential chunk
-  and backscattering pass sees the same mosaic of frozen-phonon configurations. The mosaic, and with
-  `num_frozen_phonons` the member seeds, follow from the seeds of the unit's `FrozenPhonons`, so a seeded unit
-  makes the crystal reproducible; two crystals made from one `FrozenPhonons` unit are the same crystal, and
-  independent crystals need different `seeds`. `seeds` also accepts an int or a list, as documented
-  ([PR #524](https://github.com/abTEM/abTEM/pull/524))
-- `TransmissionFunction` could not be run through multislice, sliced or loaded with `from_zarr`, and
-  `PotentialArray.transmission_function` dropped the potential's exit planes, ensemble axes and metadata
-  ([PR #524](https://github.com/abTEM/abTEM/pull/524))
-- Lazy results declare the dtype their blocks return, which is also the eager result's dtype. `Waves.dtype`
-  is the dtype of the array instead of the configured precision, and lazy FFTs, transforms, detectors and
-  measurements of 64-bit data under `float32` (or 32-bit data under `float64`) no longer declare, and
-  accumulate reductions in, the configured precision. `Waves.multislice` and
-  `Waves.transition_potential_multislice` cast waves in the other precision to the configured one before
-  propagating, so every path returns the configured precision ([PR #524](https://github.com/abTEM/abTEM/pull/524))
-- Backscattered and full-expansion real-space multislice, detector output declarations, and smaller fixes
-  ([PR #499](https://github.com/abTEM/abTEM/pull/499))
-    - Backscattered waves of an ensemble potential (frozen phonons, `CrystalPotential`) are now back-propagated
-      per configuration, through that configuration's own slices; before, any ensemble potential raised
-      `Wrong shapes`, or returned wrong backscattered waves when the number of configurations equalled the
-      number of exit planes. Backscattering now requires `potential.exit_planes` to start with the entrance
-      plane `-1`, and raises a `ValueError` otherwise (exit planes such as `(2, 5)` returned all zeros). The
-      back-propagation holds one summed slice per exit plane instead of every slice of the configuration
-    - The full-expansion multislice lost its correction term at every `potential_chunk_size` boundary, so
-      transmitted and backscattered waves depended on the chunk size (backscattered waves by about 100 % of
-      their maximum in the test case). It now gives the one-chunk result for every chunk size
-    - The full-expansion series raised `NotConvergedError` for a wave that is exactly zero (identical
-      consecutive slices, a slab followed by vacuum, an empty potential)
-    - `PixelatedDetector(reciprocal_space=False)` and `WavesDetector(gpts=...)` now declare the shape and
-      sampling of what they return, so scans, multislice, PRISM and lazy `detect` work with them;
-      `PixelatedDetector(reciprocal_space=False, resample="uniform")` raises a `ValueError`
-    - `SegmentedDetector(outer=None)` no longer crashes eagerly or integrates to a stale angle, and no radial
-      detector writes the automatic outer angle onto the detector it is given
-    - `build(first_slice, last_slice)` of a potential declares its own slice count and exit planes
-    - `DiffractionPatterns.block_direct()` no longer grows an array-valued `semiangle_cutoff` in place, and
-      GPAW's radial atom solvers no longer swap the process-wide `sys.stdout`
-    - **Behaviour change:** an `AnnularDetector` with an automatic outer angle (`outer=None`) now integrates to
-      `min(waves.cutoff_angles)` instead of its floor, the angle `show` draws and PRISM already used. Detected
-      values change by up to 1.2e-3 relative (WSe2, 100 keV, `inner=50`), so results computed earlier shift
-      slightly
-- Changed results of `integrate_gradient` and `block_direct()`, and fixes to lazy `Waves.normalize()`, eager
-  `SMatrix.build()`, `GPAWPotential` with a trajectory and arithmetic between CPU and GPU data
-  ([PR #556](https://github.com/abTEM/abTEM/pull/556))
-    - **Behaviour change:** `Images.integrate_gradient` shifts every image of an ensemble so that its own
-      minimum is 0. An eager ensemble previously shared one constant, the minimum over the whole ensemble, and
-      a lazy result was shifted by the minimum of each dask block, so it depended on the chunking. Only the
-      offset of an ensemble member differs; a single image gives the same result. This applies to
-      `DiffractionPatterns.integrated_center_of_mass` as well
-    - **Behaviour change:** `DiffractionPatterns.block_direct()` without a `semiangle_cutoff` in the metadata
-      blocks only the zero-angle pixel: the default radius is half the smaller angular sampling. It was the
-      larger angular sampling, which also zeroed the neighbouring pixels (four, for similar samplings); for the
-      pattern of a single unit cell those are the first-order reflections. Patterns with a `semiangle_cutoff`
-      and calls with an explicit `radius` are unchanged. With `margin=True` and no `radius`, the margin (the
-      larger angular sampling) is added to the new, smaller radius, so fewer pixels are blocked than before
-    - Lazy `Waves.normalize()` raised `AttributeError`; it now gives the eager result for any chunking,
-      whether the waves are stored in real or reciprocal space
-    - Under `float64` the eager `SMatrix.build()` stored `complex64` plane waves; it now follows the configured
-      precision, as the lazy build does. The eager S-matrix, on the device or on the host, is `complex128` and
-      takes twice the memory it did; `float32` is unchanged
-    - Eager `SMatrix.build()` with `store_on_host=True` raised `AttributeError` on the CPU device
-    - A `GPAWPotential` of a single calculator with an `AtomsEnsemble` or `EnergyResolvedAtomsEnsemble` as
-      `frozen_phonons` raises a `ValueError` at construction. It was accepted, and then raised `TypeError` in
-      every build and multislice. One calculator takes `FrozenPhonons`; for a trajectory, pass one calculator
-      per frame
-    - Arithmetic between CPU and GPU data (an array object with CuPy data and a dask array of NumPy chunks or
-      an array object with CPU data, or the reverse) gives the GPU result: the side on the host is moved to the
-      device, in either operand order, and a lazy one block by block at compute time. It raised CuPy's
-      `TypeError`, for two lazy operands only at compute time. NumPy scalars and Python numbers are handled as
-      before
-- Slice, grid and scan counts one too many when the step divides the extent exactly, precision-dependent and
-  overlapping `DiffractionPatterns.azimuthal_average()` bins, and the license file missing from the wheel
-  ([PR #564](https://github.com/abTEM/abTEM/pull/564))
-    - **Behaviour change:** a `slice_thickness` or `sampling` that divides the depth or extent exactly gives
-      exactly that many slices or grid points. Rounding noise in the quotient (`10.8 / 0.3` is
-      `36.00000000000001`) used to add one: 37 slices of 0.2919 Å instead of 36 of 0.3 Å, `gpts=(37, 19)`
-      instead of `(36, 18)`. This applies to `Potential`, `CrystalPotential`, `Grid`, `GridScan`,
-      `Images.interpolate`, the line-profile `interpolate`, the detectors' `resample`, the grid of
-      `Potential(sampling="auto")` and the target grid of `commensurate_gpts`. A quotient with a genuine
-      remainder still rounds up. A repeated `GPAWPotential` with a transformed cell now matches the tiled
-      one-cell potential, where its slices took one z sample more from the sixth slice on
-    - **Behaviour change:** `LineScan(sampling=...)` with `endpoint=True` (the default) spaces its positions
-      at or below the requested sampling, like `GridScan(endpoint=True)`: 10 Å at 0.3 Å gives 35 positions,
-      not 34 positions 0.303 Å apart
-    - A zero-length `LineScan` with a sampling, and an axis of zero extent in a `GridScan` with
-      `endpoint=False`, have one position and simulate it, where a scan raised an error.
-      `Images.interpolate_line` over a zero-length line gives the value at that point for `width=0` and
-      raises `ValueError` for `width > 0`
-    - **Behaviour change:** the step bins of `DiffractionPatterns.azimuthal_average()` are the half-open rings
-      `c - width / 2 <= r < c + width / 2`. The default bins no longer overlap: every pixel counts in exactly
-      one bin, and bin 0 is the direct beam alone. Each bin averages about half as many pixels as before.
-      `width` is the full width of the ring, so `width=1.5` gives a ring of full width 1.5, where it gave 3.
-      Which pixels a bin holds no longer depends on the precision or the pattern size, and a lazy result has
-      the shape of the eager one. The Gaussian weighting is unchanged. A lazy call with an unknown
-      `weighting_function` raises at the call, not at `compute()`
-    - The wheel ships the `LICENSE` file
-- PRISM with several exit planes, ensembles and single positions
-  ([PR #563](https://github.com/abTEM/abTEM/pull/563)):
-    - **Behaviour change:** PRISM `reduce` without a scan, and `reduce`/`scan` at a single `(x, y)`
-      position, return no position axis, as multislice does. Before, the result kept a length-1 position
-      axis, except for pixelated detectors on the default lazy path, so eager and lazy results disagreed;
-      code that indexed that axis must drop the index. `scan(scan=None)` is a full `GridScan` and is
-      unchanged
-    - Elastic PRISM with a potential that has more than one exit plane: `SMatrix.build`, `reduce` and
-      `scan` (eager and lazy) carry an exit-plane axis, placed after the potential ensemble axes as in
-      multislice, instead of raising a broadcast or axes-metadata error. `upsample=True` with more than
-      one exit plane raises `NotImplementedError`
-    - Eager PRISM scans with a `WavesDetector` over `FrozenPhonons(ensemble_mean=True)` keep the exit
-      waves of every configuration, as multislice and lazy PRISM do, instead of averaging them
-    - Lazy and eager `SMatrix.transition_potential_scan` with `upsample=True` no longer compute the
-      compressed S-matrix, so frozen phonons and several exit planes work; the dummy probes of an
-      upsampled elastic scan size a default `PixelatedDetector` and `FlexibleAnnularDetector` from the
-      downsampled grid on non-square grids
-- Exports of reciprocal-space `Waves` and of `DiffractionPatterns(fftshift=False)` on axes that match the data,
-  and the `to_quantem()` origin ([PR #572](https://github.com/abTEM/abTEM/pull/572))
-    - **Behaviour change:** `to_data_array()`, `to_hyperspy()` and `to_quantem()` of a `Waves` with
-      `reciprocal_space=True` give fftshifted data on `kx`/`ky` axes in 1/Å, where they gave the unshifted
-      coefficients on real-space `x`/`y` axes in Å. The `to_quantem` dataset name is `"DiffractionPatterns"`.
-      The waves' own `axes_metadata` and `to_zarr()` are unchanged
-    - **Behaviour change:** the same exports of a `DiffractionPatterns` with `fftshift=False` give a shifted
-      copy, so the data match the centred axes and the `DataArray` coordinates increase. Selection by
-      coordinate value is unchanged; positional indexing is not. Data that are already centred need
-      `fftshift=True`, or the exports shift them
-    - **Behaviour change:** `to_quantem()` writes each axis's offset as its quantem `origin`, where it wrote 0,
-      so a centred diffraction pattern has its zero frequency at k = 0, and scan axes, the radial and azimuthal
-      axes of `PolarMeasurements` and offset axes cropped away from index 0 keep their offsets
-    - `to_quantem()` of reciprocal-space `Waves` and of `DiffractionPatterns(fftshift=False)` leaves a lazy
-      object lazy
-- Core-loss PRISM detector outputs and frames
-  ([PR #573](https://github.com/abTEM/abTEM/pull/573)):
-    - **Behaviour change:** Core-loss PRISM at `interpolation=1` returns real-space outputs
-      (`WavesDetector`, `PixelatedDetector(reciprocal_space=False)`) in the cell frame, as core-loss
-      multislice and elastic PRISM do. Previously each position was rolled by half the window minus its
-      pixel, so the image of a position did not sit at that position. Outputs in reciprocal space are
-      unchanged, and so are those at `interpolation > 1`
-    - **Behaviour change:** The results of the eager core-loss PRISM scan over a static potential carry
-      `semiangle_cutoff` and `base_tilt_x`/`base_tilt_y` in their metadata, as the lazy and ensemble
-      results and core-loss multislice do. `block_direct()` of such a diffraction pattern blocks the
-      direct disk, where it blocked only the zero-angle pixel without them
-    - Core-loss PRISM (`SMatrix.transition_potential_scan`, eager and lazy) with a downsampled (the
-      default) or an upsampled S-matrix sizes the output of a `PixelatedDetector`, a
-      `FlexibleAnnularDetector` and a `WavesDetector` from the waves the reduction detects instead of
-      from the elastic probes. Eager scans over `FrozenPhonons` with a `PixelatedDetector` or
-      `FlexibleAnnularDetector` no longer fail to broadcast, the shape a lazy scan declares equals the
-      computed one, and a `WavesDetector` no longer raises `AttributeError: 'Waves' object has no
-      attribute 'reduce_ensemble'`
-- Monte Carlo plasmons: `MonteCarloPlasmons.draw_events` runs again, where it raised `TypeError` because
-  `PlasmonScatteringEvents` was abstract ([PR #617](https://github.com/abTEM/abTEM/pull/617))
-    - **Behaviour change:** the combined deflection of several plasmon excitations is the 2D vector sum of
-      the individual deflections, where the polar angles were summed and the sum was also used as the
-      azimuth
-    - The `CoreLoss.local_potential` docstring gives `max_angle` in mrad, not degrees
+- EBSD: the errors of a missing spglib or h5py carry the import error, and an EBSD reference pattern or an EMsoft
+  master pattern made without an importable spglib warns or raises that spglib "could not be imported", with the
+  cause, where it said spglib was not installed. An error of the symmetry search of an EBSD reference pattern other
+  than spglib finding no symmetry reaches the caller; the pattern was built with the symmetry unknown
+  ([PR #697](https://github.com/abTEM/abTEM/pull/697))
+- Magnetic fields: `FieldArray.tile()` works for vector-valued fields, and unsupported `frozen_phonons`/`repetitions`
+  on magnetic fields raise instead of being silently ignored ([PR #326](https://github.com/abTEM/abTEM/pull/326))
+- The potentials with several ensemble axes that PRISM handles include an `EnergyResolvedAtomsEnsemble` (energy
+  loss x configuration) ([PR #650](https://github.com/abTEM/abTEM/pull/650)), and a `GPAWPotential` of a single
+  calculator with an `EnergyResolvedAtomsEnsemble` as `frozen_phonons` raises a `ValueError` at construction, as
+  with an `AtomsEnsemble` ([PR #563](https://github.com/abTEM/abTEM/pull/563))
+- The spline interpolation fix of `interpolate_line` also applies to `momentum_resolved_spectrum` with a
+  `SpectralSlitDetector`, whose values change by 5e-6 to 4e-5 of the maximum for random data in the cases checked
+  ([PR #680](https://github.com/abTEM/abTEM/pull/680))
 
 Documentation:
 
-- `sampling="auto"`/`slice_thickness="auto"` documented in detail in the potentials walkthrough, including a
-  worked example of the commensurability artifact they remove; cross-referenced from the convergence appendix
-  (manual commensurate sampling) and the performance-tips appendix (fast FFT sizes)
 - New tutorial on phonon-loss spectroscopy: energy-resolved frozen phonons, the decomposition into total, elastic
   and diffuse intensity, the momentum-resolved spectrum $S(q, E)$, the spectral detectors and detailed-balance
   thermal weighting
-- Energy ensembles documented in the wave-function walkthrough, with an energy series added to the
-  multislice walkthrough
-- PRISM-EELS added to the core-loss tutorial, compared against the equivalent multislice scan
-- The exact free-space propagator is documented in the multislice walkthrough and the real-space multislice
-  tutorial, which now selects the paraxial propagator explicitly where it compares algorithms at equal order
-- The installation page documents the optional pip extras (`gpaw`, `extra`, `all`) and why the GPU packages
-  are not among them
-- The configuration reference is synchronized with the new and changed config keys
-- The multiple-GPUs section of the parallelization walkthrough is expanded to cover the multi-GPU
-  hardening fixes above, and the FFT plan-cache documentation is corrected to match the shipped `auto`
-  default (it previously described a stale `0 MB` default that was never shipped)
 
 Planned for this release (not yet merged):
 
 - Support for skewed pixels (non-orthogonal x,y,z cell axes) ([PR #282](https://github.com/abTEM/abTEM/pull/282))
-- Radially variable detector sensitivity ([PR #283](https://github.com/abTEM/abTEM/pull/283))
-- Plasmons: fast `PhaseScramblePlasmons` for multislice and PRISM, and `MonteCarloPlasmons` for Bloch wave
+- Plasmons: fast `PhaseScramblePlasmons` for multislice and PRISM, and `MonteCarloPlasmons` for Bloch waves
+  ([PR #385](https://github.com/abTEM/abTEM/pull/385))
+
+## 1.1.0
+
+A feature release on top of 1.0.12. It contains all fixes of 1.0.11 and 1.0.12. Several defaults change, so results computed with default arguments differ from 1.0.12: they are listed first.
+
+### Changed: defaults and results
+
+- Fourier multislice uses the exact free-space propagator by default, `FourierMultislice(order="exact")`; spatial frequencies beyond `k > 1 / λ` are evanescent, and tilted beams are propagated exactly. `order=1` is the paraxial propagator of earlier releases in multislice; PRISM has no `order` argument, and its results differ from 1.0.12 by a few 1e-4 relative. The propagator is exact for free-space propagation only; the coupling of the potential is the same approximation as before ([#298](https://github.com/abTEM/abTEM/pull/298), [#626](https://github.com/abTEM/abTEM/pull/626)).
+- `FresnelPropagator` is renamed `FreeSpacePropagator`, since its default exact order is the angular spectrum method, not the Fresnel approximation ([discussion #683](https://github.com/abTEM/abTEM/discussions/683)); the private `_fresnel_propagator_array` and its tilted variants are renamed to match. The old names still work in this release, with a `FutureWarning`. A `FreeSpacePropagator` pickled with 1.1.0 does not unpickle with an earlier abTEM, as on a dask worker of an older version ([#725](https://github.com/abTEM/abTEM/pull/725)).
+- Bloch waves default to the non-paraxial wave equation, `use_wave_eq="exact"`, the counterpart of the exact propagator ([#447](https://github.com/abTEM/abTEM/pull/447), [#448](https://github.com/abTEM/abTEM/pull/448)). For Si with `sg_max=0.5` the R factor to the 1.0.12 default stays below 1 % at 100–300 keV (at most 0.64 %), and is 0.3 to 1.8 % at 20 keV on the [001] zone axis with `g_max=2` (up to 4.4 % with `g_max=4`); it grows off the zone axis and with larger `g_max`. `use_wave_eq=False` is the textbook equation of earlier releases. Beams with λ|g⊥| ≥ 1 cannot propagate and are excluded with a warning.
+- Bloch waves follow the `precision` setting, so they run in single precision by default and emit a `BlochWavePrecisionWarning`; set `precision="float64"` for the double-precision results of earlier releases. On the CPU, which solves the eigenproblem in double precision, single precision is accurate to about 2e-4 relative for beams down to 1e-3 of the strongest; on a GPU everything runs in single precision and the error grows with thickness, to a few 1e-3 at several thousand Å ([#449](https://github.com/abTEM/abTEM/pull/449)).
+- `Potential` chooses its grid and slices commensurate with the atoms, so translation-equivalent atoms discretize identically ([#274](https://github.com/abTEM/abTEM/pull/274), [#347](https://github.com/abTEM/abTEM/pull/347)). `sampling` and `slice_thickness` are still the largest values accepted, also when given as numbers, but the grid is the coarsest commensurate one that meets the sampling (rounded up to a fast FFT size), and every atomic plane lies inside one slice, except a plane on a cell face, which the face cuts; some slices are empty. Existing scripts change: `Potential(si * (3, 3, 2), sampling=0.05, slice_thickness=1.0)` (cubic Si) has 336 × 336 grid points and 17 slices instead of 326 × 326 and 11, so a multislice runs up to twice as many slices. `commensurate=False` restores the plain grid; `gpts` and the new `num_slices` set the discretization explicitly. New config keys: `potential.sampling`, `potential.slice-thickness` and `grid.round-to-fast-fft`.
+- `CrystalPotential` corrects the surfaces of a finite-projection unit by default (`correct_surfaces=True`; it was off in 1.0.12): the first and last slices equal those of a slab plus the potential the slab puts outside its entrance and exit planes, where the periodic stack held the potential of images of the unit beyond the surfaces. For Si at 100 kV, with 4 slices per unit and 0.1 Å sampling, the diffraction intensity is closer to the slab's by a factor 2.9 for atoms on the plane and 7 at 0.3 Å from it (5.6 and 14 with 8 slices per unit). Atoms of the unit within 0.3 Å of the entrance or exit plane give a warning (centre them with `atoms.center(axis=2)`); pass `correct_surfaces=False` for the previous slices. A crystal that stacks an unbuilt corrected `CrystalPotential` along z raises; a built one (a `PotentialArray` from `build()`) is a slab and must not be stacked along z ([#648](https://github.com/abTEM/abTEM/pull/648)).
+- `OMP_NUM_THREADS` caps the threads of Numba's `parallel=True` kernels and of the interpolation pool of the finite-projection potential when `NUMBA_NUM_THREADS` is unset, where earlier releases used every usable CPU. `import abtem` then sets `NUMBA_NUM_THREADS` in the process environment, so child processes inherit the cap, and `numba.set_num_threads` above it raises. `NUMBA_NUM_THREADS` sizes the interpolation pool, and without either it has Numba's default, the number of usable CPUs, not `os.cpu_count()`. Potentials built with different thread counts differ in the last float32 bits ([#658](https://github.com/abTEM/abTEM/pull/658)).
+- PRISM records the band limit of downsampled waves in the metadata key `antialias_sampling` (`adjusted_antialias_cutoff_gpts` in 1.0.12), and it survives `Waves.tile`. `AnnularDetector` with an automatic outer angle works at a numeric `downsample`, where 1.0.12 raised.
+- `==` of objects with lazy content raises `LazyComparisonError` (a `TypeError`) where it guessed; lists, tuples and dicts of abTEM objects or numbers compare item by item, with the tolerance of `np.allclose` for numbers and exactly for integers ([#413](https://github.com/abTEM/abTEM/issues/413), [#715](https://github.com/abTEM/abTEM/pull/715)).
+- `to_data_array()`, `to_hyperspy()` and `to_quantem()` of reciprocal-space `Waves` give fftshifted data on `kx`/`ky` axes in 1/Å, and those of `DiffractionPatterns(fftshift=False)` a shifted copy ([#572](https://github.com/abTEM/abTEM/pull/572)).
+- `DiffractionPatterns.azimuthal_average` with step weighting bins in half-open rings, `c - width / 2 <= r < c + width / 2`: every pixel counts in exactly one bin, bin 0 is the direct beam alone, each bin averages about half as many pixels, and `width` is the full width of the ring (`width=1.5` gave 3). A 32 × 32 pattern at 0.1 Å sampling has 11 bins instead of 12, and bin averages of a radius ramp move by up to 0.29 of a pixel radius ([#564](https://github.com/abTEM/abTEM/pull/564)).
+- `LineScan(sampling=...)` with `endpoint=True` spaces its positions at or below the requested sampling, as `GridScan` does: 10 Å at 0.3 Å gives 35 positions, not 34 positions 0.303 Å apart. A line of zero length given a sampling, and an axis of zero extent of a `GridScan` with `endpoint=False`, have one position and are simulated, where 1.0.12 raised a `ValueError`; the default scan sampling is the Nyquist sampling instead of 0.99 of it ([#564](https://github.com/abTEM/abTEM/pull/564)).
+- Indexing a scan axis with a reversed slice (`dp[::-1]`) or a decreasing index array keeps the selected positions: the axis stays a scan axis with the first selected position as offset and a negative sampling, and reductions of a scan to images or line profiles return the positions in increasing order. An unevenly spaced index array on a scan axis (`im[[0, 1, 3]]`) gives a `NonLinearAxis` of the selected positions, where 1.0.12 kept a `ScanAxis` of the original sampling ([#696](https://github.com/abTEM/abTEM/pull/696)).
+- `generate_slices`, `generate_chunked_slices` and `build` of every potential raise a `ValueError` for a slice range outside `0 <= first_slice <= last_slice <= len(potential)`; `CrystalPotential.generate_slices(first_slice=-1)` returned every slice and a `last_slice` past the end was clamped ([#659](https://github.com/abTEM/abTEM/pull/659)).
+- `AnnularDetector` with `outer=None` integrates to `min(waves.cutoff_angles)` instead of its floor, the angle `show` draws; detected values move by up to 1.2e-3 relative (WSe2, 100 keV, `inner=50`) ([#499](https://github.com/abTEM/abTEM/pull/499)).
+- `GPAWMagneticField` and `GPAWVectorPotential` rotate the field by default (`rotate_field="auto"`; `None` gives the unrotated field of 1.0.12), and `MagneticField` and `VectorPotential` interpolate their tables along z and choose their grid and slices as `Potential` does; the transverse components of the first slice near an atom move by up to 5 % of the field's maximum ([#326](https://github.com/abTEM/abTEM/pull/326)).
+- `GPAWParametrization` values change with the Hankel step and the fit regularisation of [#329](https://github.com/abTEM/abTEM/pull/329): for Au the electron-scattering factor moves by −27 % at k = 0.06 1/Å and by −13 %, +11 % and −2.6 % at 0.12, 0.5 and 1.0 1/Å; for Si by under 0.5 %. A potential of a heavy element with this parametrization changes.
+- Importing `abtem` with a section of configuration keys set to a value (for example `ABTEM_DIAGNOSTICS=1`) warns once; the keys of the section kept their defaults before ([#697](https://github.com/abTEM/abTEM/pull/697)).
+- abTEM keys in dask configuration files (`~/.config/dask`, `$DASK_CONFIG`, `$DASK_ROOT_CONFIG`) are no longer read, and a `FutureWarning` at import names them; use a file in `~/.config/abtem` or `$ABTEM_CONFIG`, or the new `ABTEM_*` environment variables (`DASK_*` variables for abTEM keys still work, with a `FutureWarning`).
+- Removed: `abtem.reconstruct` (ptychographic reconstruction, [#359](https://github.com/abTEM/abTEM/pull/359)), `abtem.mtf`, `abtem.mcf` (which could not be imported in 1.0.12) and the private `abtem.potentials._poisson`.
+
+### Features
+
+- `CrystalPotential(..., mixing="phase_scramble")` sums the frozen-phonon configurations of the unit in every slice with independent random phases, following B.G. Mendis, Microsc. Microanal. 29 (2023) 1111. Its diffuse intensity is not equal to that of frozen phonons and depends on the pool size and the slicing; `mixing="random"` (the default) is the choice for quantitative results. One set of phases mixes the whole slice, so a unit with more than one configuration must span the lateral cell: `repetitions[:2]` other than `(1, 1)` raise a `ValueError` ([#703](https://github.com/abTEM/abTEM/pull/703), [#723](https://github.com/abTEM/abTEM/pull/723)).
+- Apple Metal: double precision (`device: mps` with `precision: float64`) in double-float arithmetic on the GPU, up to 16× faster than float64 on the CPU, with a `SlowFFTSizeWarning` where a grid is slow ([#620](https://github.com/abTEM/abTEM/pull/620)), and a double-precision band solver for Bloch waves on a Mac ([#700](https://github.com/abTEM/abTEM/pull/700), [#702](https://github.com/abTEM/abTEM/pull/702)).
+- Energy ensembles: `PlaneWave`, `Probe`, `SMatrix`, `BlochWaves` and `CTF` accept a list of energies and the `EnergyAxis` propagates through indexing, angular sampling and spot indexing ([#257](https://github.com/abTEM/abTEM/pull/257)); `BlochWaves` rotation ensembles over energy and orientation ([#521](https://github.com/abTEM/abTEM/pull/521)); multi-energy Bloch waves with `select_energy` ([#456](https://github.com/abTEM/abTEM/pull/456)).
+- C-PRISM: `SMatrix(upsample=True)` reduces every probe from the complete plane-wave expansion of the aperture ([#318](https://github.com/abTEM/abTEM/pull/318)). PRISM-EELS for core loss: `SMatrix.transition_potential_scan`, with single and double channel and BiP-PRISM beam partitioning ([#289](https://github.com/abTEM/abTEM/pull/289), [#338](https://github.com/abTEM/abTEM/pull/338)).
+- Convergent-beam electron diffraction from Bloch waves, `BlochWaves.calculate_cbed_patterns` ([#254](https://github.com/abTEM/abTEM/pull/254)), and `BlochWaves.calculate_scattering_matrix(z, lazy=True)`.
+- Lorentzian, Voigtian and pseudo-Voigtian source-size distributions and filters ([#270](https://github.com/abTEM/abTEM/pull/270)).
+- Radially variable detector sensitivity: `AnnularDetector`, `FlexibleAnnularDetector` and `SegmentedDetector` take `sensitivity=`, a `RadialSensitivity` given as a callable of the scattering angle in mrad or as a measured `(angles, values)` curve, with weights in `[0, 1]` measured from the detector centre; `show()` draws the efficiency ([#283](https://github.com/abTEM/abTEM/pull/283)).
+- Large potentials on GPU are built in chunks of contiguous slices with bounded VRAM (config key `potential.slice-chunk-size`), with opt-in multi-GPU builds ([#269](https://github.com/abTEM/abTEM/pull/269)).
+- New walkthrough sections and tutorials for energy ensembles, commensurate slicing, the exact propagator and PRISM-EELS; the installation page documents the pip extras.
+
+### Performance
+
+- Multislice of an ensemble of atoms (such as a 3DED rotation series) no longer rebuilds the potential for every scan chunk and shares the projection integrator between members ([#340](https://github.com/abTEM/abTEM/pull/340), [#350](https://github.com/abTEM/abTEM/pull/350)); an eager `SMatrix.build` of a reseeding `CrystalPotential` builds each pool once ([#666](https://github.com/abTEM/abTEM/pull/666)).
+- Bloch waves: the exit waves are summed as two matrix products ([#630](https://github.com/abTEM/abTEM/pull/630)), the structure matrix is gathered on the device ([#635](https://github.com/abTEM/abTEM/pull/635)), and a band solver (`bloch.solver: band`) is chosen automatically on a GPU where it is estimated to be faster, and on macOS from 500 beams for float64 matrices: a quartz rotation series of 1000 Å took 0.23 s a frame at 1299 beams instead of 0.69 s on an Apple M2 ([#642](https://github.com/abTEM/abTEM/pull/642), [#702](https://github.com/abTEM/abTEM/pull/702)).
+
+### Fixed
+
+- PRISM: C-PRISM with a window smaller than the downsampled grid, and with several detectors in one scan, gives every detector the value it has when scanned alone ([#664](https://github.com/abTEM/abTEM/issues/664), [#665](https://github.com/abTEM/abTEM/issues/665)); C-PRISM chooses its retained modes in double precision in single-precision runs; PRISM averages a `CTF` ensemble once and leaves the `CTF` it is given unchanged; PRISM handles potentials with several ensemble axes, such as energy and configuration ([#650](https://github.com/abTEM/abTEM/pull/650)).
+- Bloch waves no longer fail on macOS for complex structure matrices of about 2900 beams or more, run with a `g_max` above half the structure factor's ([#635](https://github.com/abTEM/abTEM/pull/635)), and run on ROCm GPUs ([#714](https://github.com/abTEM/abTEM/pull/714)); the band solver solves single-precision matrices on the CPU in double precision.
+- Metal: NumPy arrays work as operands of device arrays ([#691](https://github.com/abTEM/abTEM/pull/691)), lazy arrays can be indexed with lists and masks, and the truth value of an array follows NumPy.
+- Core-loss scans of frozen-phonon potentials ionise each configuration at its own displaced atoms, with `Potential` and with `CrystalPotential` (they used configuration 0's atoms and the equilibrium positions) ([#584](https://github.com/abTEM/abTEM/pull/584), [#585](https://github.com/abTEM/abTEM/pull/585)).
+- `plane="xz"`, `"yx"` and `"zy"` of every builder are rotations; they returned the mirror image, so chiral structures had the wrong handedness, and `MagneticField` and `VectorPotential` rotate the magnetic moments with the atoms ([#587](https://github.com/abTEM/abTEM/pull/587)).
+- `StructureFactorArray` and `SMatrixArray` round trips through zarr and lists keep their dtypes. An `SMatrixArray` zarr file written by 1.1 cannot be read by earlier versions; files of earlier versions read with float64 wave vectors.
+
+### Dependencies
+
+- Minimum versions: `numpy>=2.1.2` (1.0.12: `>=2.0.0`, without 2.1.0 and 2.1.1). `matplotlib>=3.8.4` and `dask>=2025.1.0` are as in 1.0.12. `numba` is as in 1.0.12: `>=0.63.1` off macOS, and below 0.63 on Intel Macs, the last version with wheels there.
+- The `core-loss` extra is replaced by `gpaw` (`hankel` and `sympy`), and a new `all` extra installs `extra` and `gpaw` together, without the GPU extras below ([#329](https://github.com/abTEM/abTEM/pull/329), [#269](https://github.com/abTEM/abTEM/pull/269)). New `cuda12` and `cuda13` extras install CuPy for NVIDIA GPUs together with the CUDA libraries as pip wheels, so only a recent NVIDIA driver is needed ([#717](https://github.com/abTEM/abTEM/pull/717)). New `mps` extra for the Metal backend (macOS on arm64, torch 2.14 or later).
+
+### Known issues
+
+- `RealSpaceMultislice(expansion_scope="full")` is not reliable yet. Its backscatter source is not linear in the incident wave, and unequal slice thicknesses add spurious reflections; the source is subtracted from the forward wave, so the transmitted wave is affected too, with or without `return_backscattered`. The backscattered waves (`return_backscattered=True`) are in addition back-propagated without their round-trip phase ([#685](https://github.com/abTEM/abTEM/pull/685), [#690](https://github.com/abTEM/abTEM/pull/690)). The fixes belong to a later release.
+- `SMatrix` and `Probe` order the energy and frozen-phonon axes differently with `ensemble_mean=False`.
+- A built `CrystalPotential` with corrected surfaces (a `PotentialArray` from `build()`) used as the unit of a crystal stacked along z is wrong at every junction between the repetitions, and is not refused; stack the unit itself (`CrystalPotential(unit, (1, 1, 4))`), or build the inner crystal with `correct_surfaces=False`.
+
+## 1.0.12
+
+A bugfix release on top of 1.0.11 with fixes ported from `dev`; no features, and no default changes beyond the fixes below. A few fixes add a keyword (`correct_surfaces`, `normalize`, `logscale`).
+It also includes fixes from before 1.0.11 that the 1.0.11 port missed, among them [#563](https://github.com/abTEM/abTEM/pull/563), [#524](https://github.com/abTEM/abTEM/pull/524) and [#460](https://github.com/abTEM/abTEM/pull/460).
+
+### Fixed: results that change
+
+Magnitudes are from small test systems and vary with the data.
+
+**PRISM**
+- Potentials with several exit planes work in scans and reductions, and results have multislice's shape and agree with it to float32 round-off ([#563](https://github.com/abTEM/abTEM/pull/563), fixes [#398](https://github.com/abTEM/abTEM/issues/398)). Eager frozen-phonon runs with a waves detector return every configuration.
+- The default band limit is that of the full grid, so patterns, radial bins and automatic outer angles match multislice (38×38 pixels instead of 26×22 in one example) ([#656](https://github.com/abTEM/abTEM/pull/656)).
+- Eager reductions honour `max_batch_multislice`, and automatic batch sizes count exit planes, detector outputs and the crop box; chunks were up to 6× the configured size ([#678](https://github.com/abTEM/abTEM/pull/678), [#649](https://github.com/abTEM/abTEM/pull/649)).
+
+**Potentials and multislice**
+- An unseeded `CrystalPotential` is one crystal per simulation instead of a new frozen-phonon mosaic for every chunk ([#524](https://github.com/abTEM/abTEM/pull/524)). Pass seeds for independent crystals.
+- Real-space multislice applies the beam tilt (tilted waves were propagated as untilted), and its series is correct from order 4 (order-6 error 4.7e-5 → 6.1e-8) ([#628](https://github.com/abTEM/abTEM/pull/628), [#678](https://github.com/abTEM/abTEM/pull/678)).
+- Double-channel core-loss scans of frozen-phonon potentials no longer use another slice's transmission function; runs differed by up to 11 % of the maximum ([#578](https://github.com/abTEM/abTEM/pull/578)).
+- Monte Carlo plasmon deflections add as 2D vectors ([#617](https://github.com/abTEM/abTEM/pull/617)).
+
+**Measurements**
+- Lazy waves and measurements chunked along the grid give the eager result instead of errors of order 1, a wrong shape or an exception ([#651](https://github.com/abTEM/abTEM/pull/651)).
+- Interpolation of diffraction patterns, resampling detectors and line profiles are accurate to the precision of the data: float32 was off by up to 1.4e-4 of the maximum, float64 by 8e-5, and on CuPy float32 data could jump to the wrong node by up to 0.9 of the maximum ([#651](https://github.com/abTEM/abTEM/pull/651), [#659](https://github.com/abTEM/abTEM/pull/659), [#680](https://github.com/abTEM/abTEM/pull/680)).
+- `azimuthal_average` with step weighting compares the radii with the bin centres in float64 on every array module. On CuPy before 14.0 the comparison ran in float32 and pixels on a bin edge fell into the neighbouring bin: half of the bins of a test pattern changed, by up to 4.4 % of the maximum. CPU results and results on CuPy from 14.0 do not change.
+- Indexing a linear ensemble axis gives the right offset and sampling; a strided scan reported half its sampling ([#696](https://github.com/abTEM/abTEM/pull/696)). A scan axis indexed out of order keeps the coordinates of its first members, as in 1.0.11.
+- The quantem export writes the offset of each axis as its origin (it wrote 0, which misplaced centred frequency axes and offset scans); unshifted diffraction patterns keep origin 0, as their data start at zero frequency, in the hyperspy export too.
+- The hyperspy export passes the axes in the order of the data, and conversion from polar measurements keeps float64 ([#651](https://github.com/abTEM/abTEM/pull/651)).
+- Plots with an overlaid axis ahead of an indexed one drew the wrong lines ([#624](https://github.com/abTEM/abTEM/pull/624)); a change of the lower colour limit updates the colorbar, and `compute()` refreshes derived state ([#669](https://github.com/abTEM/abTEM/pull/669)).
+- Slice and grid-point counts are rounded as intended when the step divides the depth or extent exactly: 10.8 Å at 0.3 Å gave 37 slices instead of 36 ([#564](https://github.com/abTEM/abTEM/pull/564)).
+- The quadrature integral tables are made for the sampling they are used at: a finite-projection potential rebuilt at another grid was up to 46 % of the maximum off ([#392](https://github.com/abTEM/abTEM/pull/392)).
+- Float64 PRISM builds its plane waves in double precision instead of carrying single-precision round-off ([#586](https://github.com/abTEM/abTEM/pull/586)).
+- Rotating Bloch waves that are already rotated continues the rotation instead of replacing it ([#695](https://github.com/abTEM/abTEM/pull/695)).
+- Poisson noise needs exactly one dose argument (it gave a NaN dose), and scan noise keeps labels and units ([#695](https://github.com/abTEM/abTEM/pull/695)).
+- Bloch waves honour site occupancy and select a beam whose excitation error equals the maximum ([#695](https://github.com/abTEM/abTEM/pull/695)).
+- Normalized and downsampled waves keep their normalization: diffraction patterns of a downsampled probe summed to (N_new/N_old)², for example 0.196 instead of 1 ([#695](https://github.com/abTEM/abTEM/pull/695)).
+
+### Fixed: errors
+
+- Detectors and apertures: hard apertures with a cutoff ensemble ([#647](https://github.com/abTEM/abTEM/pull/647)), plotting an annular detector ([#677](https://github.com/abTEM/abTEM/pull/677)), resampling finer than the waves ([#661](https://github.com/abTEM/abTEM/pull/661)).
+- Measurements: interpolation to a given grid or two samplings ([#659](https://github.com/abTEM/abTEM/pull/659)), domain colouring with NaN, now drawn transparent ([#659](https://github.com/abTEM/abTEM/pull/659)), integer patterns, out-of-order indexing of a linear ensemble axis other than a scan axis (the coordinates were those of the first members), and several smaller cases in `set_logscale`, depth profiles and rotated Bloch ensembles ([#695](https://github.com/abTEM/abTEM/pull/695)).
+- Plotting: `show(logscale=True, common_color_scale=True)` of images with a zero pixel or an all-zero member raised at draw time; the shared lower limit is now the smallest positive value of the ensemble, also after `set_logscale` or `set_value_limits` ([#711](https://github.com/abTEM/abTEM/pull/711)). 1D ensembles, log-scale line profiles (one margin rule, and a warning when nothing is positive), `show(units=...)` of line profiles now converts the axis (and raises for units that cannot be converted, such as `mrad` without an energy, where 1.0.11 ignored the argument), and a clear error for an invalid `show_atoms` plane.
+- `SMatrixArray.scan` raised for an unexpected keyword ([#318](https://github.com/abTEM/abTEM/pull/318)); the orientation matrices of `index_diffraction_spots` may again have leading axes of length 1 ([#696](https://github.com/abTEM/abTEM/pull/696)); NumPy integers work as `max_batch_multislice` ([#678](https://github.com/abTEM/abTEM/pull/678)); `LICENSE` is named correctly so the wheels contain it.
+- Spot indexing with one orientation matrix per member ([#660](https://github.com/abTEM/abTEM/pull/660)); charge-density and GPAW potentials from frozen phonons, also with repeated cells (sigmas given per atom included) and chunks of several configurations ([#460](https://github.com/abTEM/abTEM/pull/460), [#695](https://github.com/abTEM/abTEM/pull/695)); PRISM with a CTF ensemble, exit planes and frozen phonons together.
+- Transforms of lazy waves sliced to no scan positions (`waves[2:2]` followed by a detector or `apply_ctf`) raised `TypeError: ScanAxis does not support the negative or empty index`; they return an empty result. An FFTW transform of an empty array raised "Invalid input striding" in some runs, depending on whether the array happened to be aligned (the buffer is now copied unless its strides are those of a C-ordered buffer), and CuPy raised for an FFT of an empty array, which now returns an empty array ([#715](https://github.com/abTEM/abTEM/pull/715)).
+- Real-space multislice on a GPU failed to compile the Laplacian stencil with current numba and llvmlite (`NvvmError: Unsupported intrinsic: llvm.copysign.f64`); the stencil is now a CuPy kernel, as on `dev`, which also runs on ROCm ([#376](https://github.com/abTEM/abTEM/pull/376)). The CPU stencil is unchanged.
+- Real-space multislice on the CPU aborted the whole process on macOS (`Numba workqueue threading layer is terminating: Concurrent access has been detected`) as soon as dask ran its Laplacian stencil from several threads, with every numba installation that has neither TBB nor OpenMP; the launches of the stencil now take turns under that layer and stay concurrent under the others.
+- Python: `shrink_cell` under `python -O` ([#688](https://github.com/abTEM/abTEM/pull/688)), and `import abtem` with a broken `mkl_fft` or GPAW ([#697](https://github.com/abTEM/abTEM/pull/697)).
+- Docstrings of default slice thicknesses and the angular spread ([#695](https://github.com/abTEM/abTEM/pull/695), [#645](https://github.com/abTEM/abTEM/pull/645)).
+
+### Changed: behaviour
+
+- New errors instead of silently wrong results: non-positive maximum angles ([#678](https://github.com/abTEM/abTEM/pull/678)), stacking measurements with different axes ([#705](https://github.com/abTEM/abTEM/pull/705)), shrinking empty atoms or setting a misfitting ensemble axis ([#688](https://github.com/abTEM/abTEM/pull/688)), binning complex patterns ([#651](https://github.com/abTEM/abTEM/pull/651)).
+- PRISM at a single position returns no position axis, as multislice does ([#563](https://github.com/abTEM/abTEM/pull/563)).
+- The new keyword `correct_surfaces` of `CrystalPotential` computes the entrance and exit slices of a crystal of finite-projection potentials as in a slab; without it they are off by up to 50 % and 99 % in a periodic stack. It is off by default here, so results are unchanged, and on by default in 1.1; atoms near the entrance or exit plane give a warning ([#648](https://github.com/abTEM/abTEM/pull/648)).
+- A `LineScan` or `GridScan` with fewer than one position, also a line of zero length given a sampling, raises a `ValueError` where it was accepted and a scan failed later (`Images.interpolate_line(gpts=0)` returned an empty profile) ([#711](https://github.com/abTEM/abTEM/pull/711)).
+- `==` compares seeds and shapes exactly and no longer depends on operand order ([#670](https://github.com/abTEM/abTEM/pull/670)); it also tells different atoms apart (a potential with an atom moved by 1.2 Å compared equal).
+- The `normalization` arguments of `downsample` and `BlochWaves.calculate_exit_waves` are deprecated; the latter takes `normalize` (default `False`), as plane waves do ([#695](https://github.com/abTEM/abTEM/pull/695)).
+
+- The declared minimum versions of dependencies are raised to versions that work: `numpy` excludes 2.1.0 and 2.1.1, where lazy results computed in dask threads promote float32 arrays by value and differ from eager ones; `matplotlib>=3.8.4` and `dask>=2025.1.0`, since the declared minimums cannot be imported with NumPy 2 (matplotlib below 3.8.4 requires `numpy<2`; dask before 2025.1.0 does not defer to measurements as the right operand); `numba>=0.63.1` except on macOS, since 0.61.0 to 0.62.1 crash building a potential on a GPU (macOS has no CUDA); on Intel Macs numba is below 0.63, the last version with wheels there, so pip installs numba 0.62, llvmlite 0.45 and NumPy below 2.4.
+
+### Known issues
+
+- `RealSpaceMultislice(expansion_scope="full")` is not reliable yet. Its backscatter source is not linear in the incident wave, and unequal slice thicknesses add spurious reflections; the source is subtracted from the forward wave, so the transmitted wave is affected too, with or without `return_backscattered`. The backscattered waves (`return_backscattered=True`) are in addition back-propagated without their round-trip phase ([#685](https://github.com/abTEM/abTEM/pull/685), [#690](https://github.com/abTEM/abTEM/pull/690)). The fixes belong to a later release.
 
 ## 1.0.11
 

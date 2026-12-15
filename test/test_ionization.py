@@ -407,16 +407,15 @@ def test_transition_potential_scan_crystal_potential_matches_manual_tile(device)
 
     unit_atoms = ase.build.bulk("Si", cubic=True)  # 5.43 Å cubic
     reps = (2, 2, 3)
-    # Use slice_thickness equal to one unit-cell thickness so the manual
-    # tile and the CrystalPotential land on bit-identical slice boundaries.
-    slice_thickness = float(unit_atoms.cell[2, 2])
+    # One slice per unit cell, so the manual tile and the CrystalPotential land on
+    # bit-identical slice boundaries.
 
     manual_pot = abtem.Potential(
-        unit_atoms * reps, gpts=(64, 64), slice_thickness=slice_thickness,
+        unit_atoms * reps, gpts=(64, 64), num_slices=reps[2],
         device=device,
     )
     unit_pot = abtem.Potential(
-        unit_atoms, gpts=(32, 32), slice_thickness=slice_thickness,
+        unit_atoms, gpts=(32, 32), num_slices=1,
         device=device,
     )
     cryst_pot = abtem.CrystalPotential(unit_pot, repetitions=reps)
@@ -600,6 +599,65 @@ def test_prism_eels_beam_basis_matches_multislice_at_interp_1(device, double_cha
     np.testing.assert_allclose(
         arr_beam_basis, arr_multislice, rtol=1e-4, atol=1e-6 * scale
     )
+
+
+@devices
+@pytest.mark.parametrize("double_channel", [False, True])
+def test_prism_eels_beam_basis_handles_undersampled_scan(device, double_channel):
+    """A scan too coarse relative to ``interpolation`` can leave an ionization
+    site with NO scan position inside its PRISM window (extent /
+    interpolation, cropped to half that per axis) -- that site contributes
+    exactly zero and must be skipped rather than reaching the empty-batch FFT
+    that CuPy (unlike NumPy) rejects with 'Invalid number of FFT data points
+    (0)'. Regression test: this must not raise, must warn exactly once (not
+    once per site/slice), and must stay finite.
+    """
+    from abtem.inelastic.core_loss import prism_transition_potential_scan_beam_basis
+
+    unit_atoms = ase.build.bulk("Si", cubic=True)
+    atoms = unit_atoms * (2, 2, 2)
+    slice_thickness = float(unit_atoms.cell[2, 2])
+
+    potential = abtem.Potential(
+        atoms, gpts=(32, 32), slice_thickness=slice_thickness, device=device
+    )
+    energy = 100e3
+    tp = synthetic_transition_potential(
+        Z=14, gpts=(32, 32), extent=potential.extent, energy=energy
+    )
+    detector = abtem.FlexibleAnnularDetector(to_cpu=True)
+    # A 2x2 scan over the whole (2x2-tiled) cell is far coarser than the
+    # interpolation=4 PRISM window -- deliberately triggers the empty mask.
+    scan = abtem.GridScan(
+        start=(0, 0), end=potential.extent, gpts=(2, 2), endpoint=False
+    )
+    s_matrix = abtem.SMatrix(
+        potential=potential, energy=energy, semiangle_cutoff=20.0,
+        interpolation=4, downsample=False, device=device,
+    )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        res = prism_transition_potential_scan_beam_basis(
+            s_matrix,
+            transition_potentials=tp,
+            scan=scan,
+            detectors=detector,
+            sites=atoms,
+            double_channel=double_channel,
+        )
+        undersampled_warnings = [
+            w for w in caught
+            if issubclass(w.category, UserWarning)
+            and "no scan position within its PRISM window" in str(w.message)
+        ]
+
+    arr = np.asarray(res.array)
+    assert len(undersampled_warnings) == 1, (
+        f"expected exactly one undersampled-scan warning, got "
+        f"{len(undersampled_warnings)}"
+    )
+    assert np.all(np.isfinite(arr))
 
 
 @devices
@@ -1096,14 +1154,14 @@ def test_transition_potential_scan_crystal_double_channel_matches_manual(device)
 
     unit_atoms = ase.build.bulk("Si", cubic=True)
     reps = (2, 2, 3)
-    slice_thickness = float(unit_atoms.cell[2, 2])
+    # one slice per unit cell, as above
 
     manual_pot = abtem.Potential(
-        unit_atoms * reps, gpts=(64, 64), slice_thickness=slice_thickness,
+        unit_atoms * reps, gpts=(64, 64), num_slices=reps[2],
         device=device,
     )
     unit_pot = abtem.Potential(
-        unit_atoms, gpts=(32, 32), slice_thickness=slice_thickness,
+        unit_atoms, gpts=(32, 32), num_slices=1,
         device=device,
     )
     cryst_pot = abtem.CrystalPotential(unit_pot, repetitions=reps)
@@ -1279,7 +1337,7 @@ def test_double_channel_shares_the_transmissions_of_shared_slices(monkeypatch):
     from abtem.potentials.iam import PotentialArray
 
     atoms = ase.build.bulk("Si", cubic=True)
-    unit = abtem.Potential(atoms, gpts=(16, 16), slice_thickness=atoms.cell[2, 2] / 2)
+    unit = abtem.Potential(atoms, gpts=(16, 16), num_slices=2)
     crystal = abtem.CrystalPotential(unit, repetitions=(2, 2, 5))
 
     calls = []

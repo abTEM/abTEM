@@ -28,6 +28,7 @@ direction uses none of the antialias aperture.
 
 from __future__ import annotations
 
+import numbers
 import warnings
 from typing import Callable, Optional, Sequence
 
@@ -36,7 +37,7 @@ import numpy as np
 from ase import Atoms
 
 from abtem.antialias import AntialiasAperture, antialias_aperture
-from abtem.array import validate_lazy
+from abtem.array import _mark_device_work, validate_lazy
 from abtem.core.axes import (
     AxisMetadata,
     BackscatterEnergyAxis,
@@ -62,7 +63,7 @@ from abtem.ebsd.emission import EmissionSlices, configuration_atoms
 from abtem.ebsd.measurements import SphericalPattern
 from abtem.ebsd.sampling import AntialiasLossWarning, _warn_if_undersampled
 from abtem.measurements import DiffractionPatterns
-from abtem.multislice import FresnelPropagator, conventional_multislice_step
+from abtem.multislice import FreeSpacePropagator, conventional_multislice_step
 from abtem.potentials.iam import BasePotential, validate_potential
 from abtem.waves import Waves
 
@@ -408,8 +409,8 @@ def _envelope_propagator_array(
     return kernel
 
 
-class _EnvelopePropagator(FresnelPropagator):
-    """abTEM's Fresnel propagator with the kernel for periodic envelopes."""
+class _EnvelopePropagator(FreeSpacePropagator):
+    """abTEM's free-space propagator with the kernel for periodic envelopes."""
 
     def __init__(self, wave_vectors):
         super().__init__()
@@ -594,8 +595,8 @@ class EBSD(CopyMixin, EqualityMixin):
             raise RuntimeError("the potential has no grid")
 
         # each direction holds its wave and its own propagator kernel
-        if isinstance(max_batch, int):
-            max_batch = max_batch * 2 * int(np.prod(gpts))
+        if isinstance(max_batch, numbers.Integral):
+            max_batch = int(max_batch) * 2 * int(np.prod(gpts))
 
         chunks = validate_chunks(
             shape=(len(self._detector), 2) + tuple(gpts),
@@ -850,13 +851,13 @@ class EBSD(CopyMixin, EqualityMixin):
                     block = dask.delayed(_propagate_block_intensities, pure=True)(
                         self, prepared, block_arguments(i, start, stop)
                     )
-                    columns.append(
-                        da.from_delayed(
-                            block,
-                            shape=block_shape + (stop - start,),
-                            dtype=get_dtype(complex=False),
-                        )
+                    column = da.from_delayed(
+                        block,
+                        shape=block_shape + (stop - start,),
+                        dtype=get_dtype(complex=False),
                     )
+                    _mark_device_work(column, self._device)
+                    columns.append(column)
                 rows.append(da.concatenate(columns, axis=-1))
 
             stacked = configuration_weight * da.stack(rows, axis=0)
