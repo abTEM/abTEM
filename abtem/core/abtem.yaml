@@ -62,6 +62,18 @@ cupy:
   # larger through CuPy's own API is left alone. null or a non-positive value
   # leaves the entry count untouched entirely.
   fft-cache-entries: 64
+  # Emulated float64 matrix products on NVIDIA tensor cores (cuBLAS's Ozaki scheme,
+  # from CUDA 13.0 Update 2), as accurate as native float64. Consumer GPUs run
+  # float64 at 1/64 of the float32 rate; there the float64 PRISM scan becomes about
+  # four times faster and the Bloch band solver up to 1.7 times (from ~5000 beams).
+  # Only matrix products change: FFTs, elementwise work and eigendecompositions do
+  # not. An emulated product takes its workspace from the free GPU memory while it
+  # runs, and cuBLAS uses the native product where the workspace does not fit.
+  #   auto   on where cuBLAS has it; cuBLAS emulates a product where it expects that
+  #          to be faster than the native one
+  #   true   emulate every float64 matrix product; raise if cuBLAS cannot
+  #   false  native float64 matrix products
+  emulate-float64: auto
 torch:
   # Torch device the torch backend (device 'mps', 'metal' or 'torch') places its arrays on:
   # 'mps' (Apple-silicon Metal, the default) or 'cpu' (torch's CPU device, for running the

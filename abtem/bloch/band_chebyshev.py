@@ -35,6 +35,7 @@ import numpy as np
 import scipy.special  # type: ignore
 from numba import njit  # type: ignore
 
+from abtem.core._cublas_emulation import emulated_float64_products
 from abtem.core.backend import cp, get_array_module
 
 # The expansion is truncated where every coefficient falls below this fraction of the
@@ -524,6 +525,14 @@ def chebyshev_propagate(
     return result
 
 
+# From this many beams the reduction on a GPU emulates its float64 products whenever
+# cupy.emulate-float64 allows it (see abtem.core._cublas_emulation). Measured on an
+# RTX 5080 for quartz at 250 and 2000 Å, the band solver against the native products:
+# 1123 beams 0.13 against 0.10 s, 2713 beams 0.57 against 0.58 s, 5127 beams 1.47
+# against 1.96 s, 8811 beams 4.58 against 7.95 s, results the same to 5e-13.
+_EAGER_EMULATION_MIN_BEAMS = 2000
+
+
 def propagate_incident_beam(
     A: np.ndarray,
     scales: np.ndarray,
@@ -593,11 +602,17 @@ def propagate_incident_beam(
     if bandwidth is None:
         bandwidth = 32 if xp is np else 128
     bandwidth = max(0, min(bandwidth, n - 1))
-    factors = band_reduce(A, bandwidth) if bandwidth else []
+    # cuBLAS would leave the rank-`bandwidth` updates of the reduction native (a wider
+    # band, which it would emulate, makes the expansion dearer for thick samples than
+    # it makes the reduction cheaper), so large reductions ask for emulation
+    eager = n >= _EAGER_EMULATION_MIN_BEAMS
+    with emulated_float64_products(xp, eager=eager):
+        factors = band_reduce(A, bandwidth) if bandwidth else []
     band = lower_band(A, bandwidth)
     y = chebyshev_propagate(band, np.asarray(scales, dtype=float), bounds, fused)
     del band
-    y = apply_q(A, factors, bandwidth, y)
+    with emulated_float64_products(xp, eager=eager):
+        y = apply_q(A, factors, bandwidth, y)
     if direct:
         y[[0, direct]] = y[[direct, 0]]
     return y
