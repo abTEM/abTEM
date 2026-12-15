@@ -2135,6 +2135,16 @@ def test_images_interpolate_line_width_averages_over_exactly_the_width(
     np.testing.assert_allclose(_line_values(line), 1.0, rtol=0, atol=1e-5)
 
 
+def test_interpolate_line_rejects_a_negative_width():
+    images = Images(np.ones((20, 30)), sampling=(0.1, 0.1))
+    with pytest.raises(ValueError, match=r"width must be >= 0, got -0\.3"):
+        images.interpolate_line(start=(0.5, 0.5), end=(1.5, 0.5), gpts=5, width=-0.3)
+    with pytest.raises(ValueError, match=r"width must be >= 0, got -0\.3"):
+        images.interpolate_line_at_position(
+            center=(1.0, 1.0), angle=0.0, extent=1.0, gpts=5, width=-0.3
+        )
+
+
 @lazy_params
 @devices
 def test_images_default_interpolate_line_spans_the_y_extent(lazy, device):

@@ -253,6 +253,34 @@ def test_slit_spectrum_weight_of_a_single_pixel_row(
     assert weights.max() <= 1.05
 
 
+@pytest.mark.parametrize("q_sampling_pixels", [None, 3])
+@pytest.mark.parametrize("lazy", [False, True])
+@pytest.mark.parametrize("width_pixels", [0.5, 2.007, 5.352])
+def test_slit_spectrum_of_a_uniform_pattern_with_rectangular_pixels(
+    width_pixels, lazy, q_sampling_pixels
+):
+    """Pixels 1.5 times as long along ky as along kx, a slit at 30 degrees and
+    a uniform pattern of 1: each q cell holds width / (1.5 pixel) kx-pixel rows,
+    eager and lazy, and q_sampling = 3 pixels sums 3 cells into each bin.
+    Pinned to the CPU: the weights do not depend on the device."""
+    aspect = 1.5
+    dp = _slit_dp(np.ones((1, _SLIT_GPTS, _SLIT_GPTS)), "cpu", aspect=aspect)
+    if lazy:
+        dp = dp.ensure_lazy(chunks=(1, 41, 41))
+    q_sampling = None if q_sampling_pixels is None else q_sampling_pixels * _PIXEL_MRAD
+    detector = SpectralSlitDetector(
+        width=width_pixels * _PIXEL_MRAD,
+        q_max=_SLIT_Q_MAX_PIXELS * _PIXEL_MRAD,
+        angle=30.0,
+        q_sampling=q_sampling,
+    )
+    values = np.asarray(momentum_resolved_spectrum(dp, detector).array)[:, 0]
+    cells_per_bin = q_sampling_pixels or 1
+    expected = cells_per_bin * width_pixels / aspect
+    assert len(values) == (_SLIT_Q_MAX_PIXELS + 1) // cells_per_bin
+    np.testing.assert_allclose(values, expected, rtol=1e-5, atol=0)
+
+
 @devices
 def test_slit_of_width_zero_is_a_line_cut_of_one_pixel_row(device):
     """A slit of width 0, also through corners with equal ky edges, integrates

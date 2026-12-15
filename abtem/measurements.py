@@ -1605,6 +1605,9 @@ class _BaseMeasurement2D(BaseMeasurements):
             / self.sampling
         )
 
+        if width < 0:
+            raise ValueError(f"width must be >= 0, got {width}.")
+
         if width:
             direction = xp.array(scan.end) - xp.array(scan.start)
             length = xp.linalg.norm(direction)
