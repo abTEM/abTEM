@@ -11,7 +11,7 @@ import dask.array as da
 import numpy as np
 import pytest
 from ase.build import bulk, graphene, mx2
-from utils import gpu
+from utils import _METAL_KERNELS, _NO_KERNELS_REASON, gpu
 
 import abtem
 from abtem.core.axes import PhononParityAxis
@@ -155,10 +155,13 @@ def test_lazy_pipeline_matches_eager(equilibrium, device):
     through dask's own dtype bookkeeping rather than the eager arrays, and the
     complex128 upcast of the multi channel has to survive that on the
     accelerator too, not only on the host."""
+    overrides = {"device": device}
+    if _metal_needs_emulated_float64(device):
+        overrides["precision"] = "float64"
     snapshots = _make_snapshots(equilibrium, n_energies=2, n_configs=3)
     kwargs = dict(equilibrium_atoms=equilibrium, parity_projection=True)
 
-    with abtem.config.set({"device": device}):
+    with abtem.config.set(overrides):
         exit_waves_lazy = _run(
             equilibrium, snapshots, [0.02, 0.05], lazy=True, **kwargs
         )
@@ -210,6 +213,19 @@ def test_single_configuration_raises(equilibrium):
 # so the identities are worth re-checking where those differ: several slices,
 # a second species of very different mass, a genuinely 3D cell, and the
 # accelerator.
+
+
+def _metal_needs_emulated_float64(device):
+    """The multi-phonon channel is evaluated in complex128. Metal holds that
+    only through the emulated double precision of `precision: float64`, which
+    keeps a complex128 array as pairs of float32 -- and those are abTEM's own
+    Metal kernels, which CI's torch CPU stand-in cannot run. So on Metal
+    these tests need float64, and need the real device to provide it."""
+    if not str(device).startswith("mps"):
+        return False
+    if not _METAL_KERNELS:
+        pytest.skip(_NO_KERNELS_REASON)
+    return True
 
 
 def _system(name):
@@ -279,6 +295,7 @@ def test_channel_identities_across_systems_and_devices(system, device):
     TDS estimator over the full 2N parity set -- that one is a real claim
     about the method, and it has to hold whatever the cell, the number of
     slices or the backend."""
+    _metal_needs_emulated_float64(device)
     atoms, slice_thickness = _system(system)
     channels, independent_tds, n_slices = _parity_and_independent_tds(
         atoms, slice_thickness, device

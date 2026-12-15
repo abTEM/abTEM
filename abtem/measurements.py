@@ -8853,7 +8853,26 @@ def _phonon_loss_diffraction_patterns_parity_projection(
     ]
 
     # --- "multi": variance of psi_even = (real + twin) / 2, in complex128 ---
-    psi_even = ((waves_real.array + waves_twin.array) / 2).astype(np.complex128)
+    try:
+        psi_even = ((waves_real.array + waves_twin.array) / 2).astype(np.complex128)
+    except RuntimeError as error:
+        # A single-precision-only backend (Metal) cannot hold complex128 at
+        # all, and the error it raises names only the dtype. Say which
+        # channel needs it and why, so the limitation is attributable: the
+        # multi-phonon channel is an O(u^4) quantity recovered by cancelling
+        # O(1) Bragg intensities, which single precision cannot resolve, so
+        # there is no meaningful float32 fallback to offer.
+        raise RuntimeError(
+            "the multi-phonon channel of the parity projection is evaluated "
+            "in complex128, which this device cannot represent at the "
+            "configured precision: the channel is the variance of the even "
+            "part of the exit wave, an O(u^4) quantity left over from "
+            "cancelling O(1) Bragg intensities, which single precision "
+            "cannot resolve, so there is no float32 fallback to take. On "
+            "Metal set precision 'float64', whose emulated double precision "
+            "holds complex128 as pairs of float32; otherwise run on 'cpu' or "
+            f"'gpu'. Backend error: {error}"
+        ) from error
     waves_even = waves_real.__class__(psi_even, **wave_kwargs)
     # The intensities below are float64, eagerly and lazily: diffraction
     # patterns keep the precision of complex128 waves.
