@@ -2263,6 +2263,12 @@ class FieldArray(BaseField, ArrayObject):
         """
         Create a 2D array representing a projected image of the potential(s).
 
+        Each slice holds its quantity integrated through the slice, so the sum
+        over the slices is the integral through the whole thickness, which
+        does not depend on how it was sliced: V·Å for the potential, T·Å for
+        a magnetic field and T·Å² for a vector potential. For the latter two
+        the three components are an ensemble axis of the image.
+
         Returns
         -------
         images : Images

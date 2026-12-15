@@ -574,6 +574,22 @@ class QuasiDipoleVectorPotentialProjections(QuasiDipoleProjections):
 
 
 class BaseMagneticField(BaseField):
+    """
+    Magnetic field B as slices along z, with the components Bx, By, Bz.
+
+    Each slice holds the field integrated through the slice, in T·Å, not a
+    point sample, just as a `PotentialArray` holds the potential integrated
+    through each slice in V·Å. A slice's values therefore scale with its
+    thickness, while the sum over the slices, `.project()`, is the integral
+    of B along the beam through the whole sample, in T·Å, and does not
+    depend on how the sample was sliced. Divide it by the thickness for the
+    mean field along the beam. The in-plane components of `.project()` are
+    what deflects the beam: by an angle e·lambda·B_perp·t / h for a uniform
+    in-plane field B_perp through a thickness t.
+
+    The arrays have the shape (slice, 3, x, y).
+    """
+
     @property
     def base_shape(self):
         """Shape of the base axes of the potential."""
@@ -602,6 +618,20 @@ class BaseMagneticField(BaseField):
 
 
 class BaseVectorPotential(BaseField):
+    """
+    Magnetic vector potential A as slices along z, with the components
+    Ax, Ay, Az.
+
+    Each slice holds the vector potential integrated through the slice, in
+    T·Å², not a point sample. A slice's values therefore scale with its
+    thickness, while the sum over the slices, `.project()`, is the integral
+    of A along the beam through the whole sample, in T·Å², and does not
+    depend on how the sample was sliced; the projected potential
+    `adjust_coulomb_potential` subtracts A_z from is the same kind of sum.
+
+    The arrays have the shape (slice, 3, x, y).
+    """
+
     @property
     def base_shape(self):
         """Shape of the base axes of the potential."""

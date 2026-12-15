@@ -1314,6 +1314,16 @@ class SpinDensityMagneticField(MagnetizationMagneticField):
 
 
 class GPAWMagneticField(_GPAWMagnetics, BaseMagneticField):
+    """
+    Slices of the magnetic field of the magnetization of a GPAW calculation,
+    each integrated through its slice (T·Å; see `BaseMagneticField`).
+
+    Only the periodic part of the field is built, whose cell average is zero.
+    The uniform field of a ferromagnet, mu_0 M, is not in it; see
+    `calculate_constant_magnetic_field` and `gpaw_magnetic_fields`. It adds to
+    the deflection of a sample magnetized in the plane.
+    """
+
     def __init__(
         self,
         calculators: GPAW | list[GPAW] | list[str] | str,
@@ -1358,6 +1368,17 @@ class GPAWMagneticField(_GPAWMagnetics, BaseMagneticField):
 
 
 class GPAWVectorPotential(_GPAWMagnetics, BaseVectorPotential):
+    """
+    Slices of the magnetic vector potential of the magnetization of a GPAW
+    calculation, each integrated through its slice (T·Å²; see
+    `BaseVectorPotential`).
+
+    Only the periodic part is built; the non-periodic part that carries the
+    uniform field of a ferromagnet is not in it. See
+    `calculate_non_periodic_magnetic_vector_potential` and
+    `gpaw_magnetic_fields`.
+    """
+
     def __init__(
         self,
         calculators: GPAW | list[GPAW] | list[str] | str,
