@@ -89,31 +89,93 @@ def core_configuration(core_electrons: int) -> tuple[tuple[int, int, int], ...]:
     return tuple(configuration)
 
 
+#: Subshells in Madelung (n + l, then n) filling order.
+_MADELUNG_ORDER = tuple(
+    sorted(((n, l) for n in range(1, 8) for l in range(min(n, 4))), key=lambda nl: (sum(nl), nl[0]))
+)
+
+#: Ground-state configurations that deviate from Madelung filling, as the occupancies
+#: that replace it (atomic number: {(n, l): occupancy}).
+_MADELUNG_EXCEPTIONS = {
+    24: {(4, 0): 1, (3, 2): 5},  # Cr
+    29: {(4, 0): 1, (3, 2): 10},  # Cu
+    41: {(5, 0): 1, (4, 2): 4},  # Nb
+    42: {(5, 0): 1, (4, 2): 5},  # Mo
+    44: {(5, 0): 1, (4, 2): 7},  # Ru
+    45: {(5, 0): 1, (4, 2): 8},  # Rh
+    46: {(5, 0): 0, (4, 2): 10},  # Pd
+    47: {(5, 0): 1, (4, 2): 10},  # Ag
+    57: {(4, 3): 0, (5, 2): 1},  # La
+    58: {(4, 3): 1, (5, 2): 1},  # Ce
+    64: {(4, 3): 7, (5, 2): 1},  # Gd
+    78: {(6, 0): 1, (5, 2): 9},  # Pt
+    79: {(6, 0): 1, (5, 2): 10},  # Au
+    89: {(5, 3): 0, (6, 2): 1},  # Ac
+    90: {(5, 3): 0, (6, 2): 2},  # Th
+    91: {(5, 3): 2, (6, 2): 1},  # Pa
+    92: {(5, 3): 3, (6, 2): 1},  # U
+    93: {(5, 3): 4, (6, 2): 1},  # Np
+    96: {(5, 3): 7, (6, 2): 1},  # Cm
+    103: {(6, 2): 0, (7, 1): 1},  # Lr
+}
+
+
+@lru_cache(maxsize=None)
+def ground_state_configuration(number: int) -> tuple[tuple[int, int, int], ...]:
+    """
+    The ground-state electron configuration of the neutral atom with atomic number
+    `number` (up to 103): Madelung filling with the standard exceptions (Cr, Cu, Nb,
+    Mo, Ru, Rh, Pd, Ag, La, Ce, Gd, Pt, Au, Ac, Th, Pa, U, Np, Cm, Lr).
+
+    Returns
+    -------
+    configuration : tuple of (n, l, occupancy)
+        In shell order, by principal quantum number and then angular momentum.
+    """
+    if not 1 <= number <= 103:
+        raise ValueError(f"no ground-state configuration for Z = {number}")
+    occupancies, remaining = {}, int(number)
+    for n, l in _MADELUNG_ORDER:
+        occupancies[(n, l)] = min(2 * (2 * l + 1), remaining)
+        remaining -= occupancies[(n, l)]
+    occupancies.update(_MADELUNG_EXCEPTIONS.get(number, {}))
+    assert sum(occupancies.values()) == number, number
+    return tuple((n, l, o) for (n, l), o in sorted(occupancies.items()) if o > 0)
+
+
+def _slater_group(n: int, l: int) -> tuple[int, int]:
+    """Slater's groups, in order: (1s)(2s,2p)(3s,3p)(3d)(4s,4p)(4d)(4f)(5s,5p)..."""
+    return (n, 0 if l <= 1 else l)
+
+
 def _slater_exponent(number: int, configuration, index: int) -> float:
-    """Slater's rules screening constant for one subshell of `configuration`."""
+    """
+    The orbital exponent `(Z - S) / n*` of one subshell of `configuration`, with the
+    screening constant `S` of Slater's rules.
+
+    For an `ns` or `np` electron, every other electron of the same group
+    contributes 0.35 (0.30 in 1s), each electron of the shell `n - 1` 0.85 and each
+    electron of a lower shell 1.00; groups to the right of its own contribute
+    nothing, in particular the `nd` and `nf` electrons of the same shell. For an `nd`
+    or `nf` electron every electron of the same group contributes 0.35 and every
+    electron of a group to its left 1.00.
+    """
     n, l, _ = configuration[index]
+    group = _slater_group(n, l)
     screening = 0.0
     for other, (n_other, l_other, occupancy) in enumerate(configuration):
         count = occupancy - 1 if other == index else occupancy
-        if count <= 0:
+        group_other = _slater_group(n_other, l_other)
+        if count <= 0 or group_other > group:
             continue
-        if l <= 1:
-            if n_other == n and l_other <= 1:
-                screening += count * (0.30 if n == 1 else 0.35)
-            elif n_other == n - 1:
-                screening += count * 0.85
-            elif n_other < n - 1:
-                screening += count * 1.00
-            elif n_other == n and l_other >= 2:
-                screening += count * 1.00
+        if group_other == group:
+            screening += count * (0.30 if n == 1 else 0.35)
+        elif l >= 2:
+            screening += count * 1.00
+        elif n_other == n - 1:
+            screening += count * 0.85
         else:
-            # A d or f electron is screened fully by everything further in, and by
-            # 0.35 per electron in its own subshell. Electrons in OUTER subshells
-            # must contribute nothing -- including them over-screens the core.
-            if n_other == n and l_other == l:
-                screening += count * 0.35
-            elif n_other < n or (n_other == n and l_other < l):
-                screening += count * 1.00
+            screening += count * 1.00
     return max(number - screening, 0.3) / _N_STAR[n]
 
 
@@ -121,9 +183,10 @@ def _slater_exponent(number: int, configuration, index: int) -> float:
 def _radial_core_density(number: int, core_electrons: int):
     """`4 pi r^2 n(r)` for the frozen core, on a logarithmic grid in Ångström."""
     radius = np.geomspace(1e-5, 40.0, 5000)  # Bohr
-    whole_atom = core_configuration(number)
+    whole_atom = ground_state_configuration(number)
     density = np.zeros_like(radius)
     for n, l, occupancy in core_configuration(core_electrons):
+        # the screening is that of the whole neutral atom in its ground state
         index = next(
             i for i, (n_i, l_i, _) in enumerate(whole_atom) if (n_i, l_i) == (n, l)
         )
