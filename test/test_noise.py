@@ -342,6 +342,15 @@ class TestScanNoiseTransform:
         assert snt.max_frequency == 300 and snt.num_components == 50
         assert snt.samples == 1
 
+    @pytest.mark.parametrize("num_components", [0, -1])
+    def test_num_components_below_one_raises(self, num_components):
+        with pytest.raises(ValueError, match="num_components"):
+            ScanNoiseTransform(1.0, 1e-6, 1e-4, num_components=num_components)
+        with pytest.raises(ValueError, match="num_components"):
+            self._images().scan_noise(
+                1e-6, 1e-4, rms_power=1.0, num_components=num_components, seed=1
+            )
+
     def test_apply_returns_images_with_correct_shape(self):
         from abtem.measurements import Images
         snt = ScanNoiseTransform(1.0, 1e-6, 1e-4, num_components=10)
