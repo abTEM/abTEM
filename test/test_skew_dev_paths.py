@@ -39,17 +39,49 @@ def _skew_grid(gpts=(32, 32)):
     return grid, cell
 
 
-@pytest.mark.parametrize("device", ["cpu", gpu])
-def test_paraxial_tilt_translates_by_the_physical_frequency_on_a_skewed_grid(device):
-    grid, cell = _skew_grid()
-    tilt, thickness = (2.0, -3.0), 10.0
+UNEQUAL_CELL = np.array(
+    [[7.0, 0.0], [11.0 * np.cos(np.deg2rad(70)), 11.0 * np.sin(np.deg2rad(70))]]
+)
 
-    array = np.ones((1,) + grid.gpts, dtype=np.complex64)
-    actual = _apply_tilt_to_free_space_propagator_array(
-        array, grid.sampling, thickness, tilt, cell=cell
+
+def _numpy_k(gpts, cell):
+    """Cartesian frequencies [1/Å] of the pixels of a skewed grid in FFT order,
+    from the reciprocal basis b = inv(cell).T as h1 b1 + h2 b2 (plain NumPy)."""
+    b = np.linalg.inv(np.asarray(cell, dtype=float)).T
+    h1 = np.rint(gpts[0] * np.fft.fftfreq(gpts[0]))[:, None]
+    h2 = np.rint(gpts[1] * np.fft.fftfreq(gpts[1]))[None]
+    kx = h1 * b[0, 0] + h2 * b[1, 0]
+    ky = h1 * b[0, 1] + h2 * b[1, 1]
+    return kx, ky
+
+
+def _skewed_waves(device, gpts=(24, 20), cell=UNEQUAL_CELL):
+    array = np.ones(gpts, dtype=np.complex64)
+    if device != "cpu":
+        import cupy as cp
+
+        array = cp.asarray(array)
+    return abtem.Waves(
+        array, energy=100e3, extent=tuple(np.linalg.norm(cell, axis=1)), cell=cell
     )
 
-    kx, ky = grid.k_components(np)
+
+@pytest.mark.parametrize("device", ["cpu", gpu])
+def test_paraxial_tilt_translates_by_the_physical_frequency_on_a_skewed_grid(device):
+    cell, gpts = UNEQUAL_CELL, (24, 20)
+    sampling = tuple(np.linalg.norm(cell, axis=1) / np.array(gpts))
+    tilt, thickness = (2.0, -3.0), 10.0
+
+    array = np.ones((1,) + gpts, dtype=np.complex64)
+    if device != "cpu":
+        import cupy as cp
+
+        array = cp.asarray(array)
+    actual = _apply_tilt_to_free_space_propagator_array(
+        array, sampling, thickness, tilt, cell=cell
+    )
+
+    kx, ky = _numpy_k(gpts, cell)
     phase = -2 * np.pi * thickness * (
         kx * np.tan(tilt[0] / 1e3) + ky * np.tan(tilt[1] / 1e3)
     )
@@ -57,17 +89,21 @@ def test_paraxial_tilt_translates_by_the_physical_frequency_on_a_skewed_grid(dev
 
     # not the factor of the pixel axes
     orthogonal = _apply_tilt_to_free_space_propagator_array(
-        array, grid.sampling, thickness, tilt
+        array, sampling, thickness, tilt
     )
     assert np.abs(asnumpy(orthogonal)[0] - np.exp(1j * phase)).max() > 1e-3
 
 
-def test_exact_tilted_propagator_follows_the_reciprocal_metric_on_a_skewed_grid():
-    grid, cell = _skew_grid()
+@pytest.mark.parametrize("device", ["cpu", gpu])
+def test_exact_tilted_propagator_follows_the_reciprocal_metric_on_a_skewed_grid(
+    device,
+):
+    cell, gpts = UNEQUAL_CELL, (24, 20)
+    sampling = tuple(np.linalg.norm(cell, axis=1) / np.array(gpts))
     energy, thickness, tilt = 100e3, 5.0, np.array([[1.5, 0.5]])
 
     actual = _tilted_exact_free_space_propagator_array(
-        thickness, grid.gpts, grid.sampling, energy, tilt, "cpu", cell=cell
+        thickness, gpts, sampling, energy, tilt, device, cell=cell
     )[0]
 
     wavelength = energy2wavelength(energy)
@@ -75,10 +111,96 @@ def test_exact_tilted_propagator_follows_the_reciprocal_metric_on_a_skewed_grid(
     tan = np.tan(tilt[0] / 1e3)
     norm = np.sqrt(1 + (tan**2).sum())
     ktx, kty, kzt = K * tan[0] / norm, K * tan[1] / norm, K / norm
-    kx, ky = grid.k_components(np)
+    kx, ky = _numpy_k(gpts, cell)
     kz = np.sqrt(K**2 - (kx + ktx) ** 2 - (ky + kty) ** 2)
     expected = np.exp(2j * np.pi * thickness * (kz - kzt))
-    np.testing.assert_allclose(actual, expected, atol=2e-4)
+    np.testing.assert_allclose(asnumpy(actual), expected, atol=2e-4)
+
+
+def _numpy_antialias(gpts, sampling, cell):
+    """The antialiasing aperture: a raised-cosine taper in the physical |k|."""
+    cutoff = abtem.config.get("antialias.cutoff") / max(sampling) / 2
+    taper = abtem.config.get("antialias.taper") / max(sampling)
+    kx, ky = _numpy_k(gpts, cell)
+    r = np.sqrt(kx**2 + ky**2)
+    ramp = 0.5 * (1 + np.cos(np.pi * (r - cutoff + taper) / taper))
+    return np.where(r > cutoff, 0.0, np.where(r > cutoff - taper, ramp, 1.0))
+
+
+@pytest.mark.parametrize("device", ["cpu", gpu])
+def test_antialias_aperture_is_a_disk_in_the_physical_frequency(device):
+    from abtem.antialias import AntialiasAperture, antialias_aperture
+    from abtem.core.backend import get_array_module
+
+    waves = _skewed_waves(device)
+    gpts, sampling, cell = waves.gpts, waves.sampling, UNEQUAL_CELL
+    expected = _numpy_antialias(gpts, sampling, cell)
+    # the taper must reach both the pass and the stop band, or the test is blind
+    assert 0.1 < np.mean(expected) < 0.9
+    xp = get_array_module(device)
+
+    np.testing.assert_allclose(
+        asnumpy(antialias_aperture(gpts, sampling, xp, cell=cell)),
+        expected,
+        atol=1e-4,
+    )
+    # the object passes the cell of the waves on
+    np.testing.assert_allclose(
+        asnumpy(AntialiasAperture().get_array(waves)), expected, atol=1e-4
+    )
+    # and differs from the aperture of the pixel axes
+    pixel_axes = antialias_aperture(gpts, sampling, xp)
+    assert np.abs(asnumpy(pixel_axes) - expected).max() > 0.1
+
+
+@pytest.mark.parametrize("device", ["cpu", gpu])
+@pytest.mark.parametrize("order", [1, "exact"])
+def test_free_space_propagator_of_a_skewed_grid_matches_a_numpy_oracle(device, order):
+    from abtem.multislice import FreeSpacePropagator
+
+    waves = _skewed_waves(device)
+    thickness, energy = 5.0, 100e3
+    wavelength = energy2wavelength(energy)
+    kx, ky = _numpy_k(waves.gpts, UNEQUAL_CELL)
+    k2 = kx**2 + ky**2
+    if order == 1:
+        phase = -np.pi * wavelength * thickness * k2
+    else:
+        phase = 2 * np.pi * thickness * (np.sqrt(1 / wavelength**2 - k2) - 1 / wavelength)
+    expected = np.exp(1j * phase) * _numpy_antialias(
+        waves.gpts, waves.sampling, UNEQUAL_CELL
+    )
+
+    actual = FreeSpacePropagator._calculate_array(waves, thickness, order=order)
+    np.testing.assert_allclose(asnumpy(actual), expected, atol=1e-4)
+
+
+@pytest.mark.parametrize("device", ["cpu", gpu])
+def test_tilted_exact_propagator_of_waves_includes_the_skewed_antialias(device):
+    from abtem.multislice import FreeSpacePropagator
+
+    waves = _skewed_waves(device)
+    waves = abtem.Waves(
+        waves.array,
+        energy=100e3,
+        extent=waves.extent,
+        cell=UNEQUAL_CELL,
+        metadata={"base_tilt_x": 1.5, "base_tilt_y": 0.5},
+    )
+    thickness = 5.0
+    wavelength = energy2wavelength(100e3)
+    K = 1 / wavelength
+    tan = np.tan(np.array([1.5, 0.5]) / 1e3)
+    norm = np.sqrt(1 + (tan**2).sum())
+    ktx, kty, kzt = K * tan[0] / norm, K * tan[1] / norm, K / norm
+    kx, ky = _numpy_k(waves.gpts, UNEQUAL_CELL)
+    kz = np.sqrt(K**2 - (kx + ktx) ** 2 - (ky + kty) ** 2)
+    expected = np.exp(2j * np.pi * thickness * (kz - kzt)) * _numpy_antialias(
+        waves.gpts, waves.sampling, UNEQUAL_CELL
+    )
+
+    actual = FreeSpacePropagator._calculate_array(waves, thickness, order="exact")
+    np.testing.assert_allclose(asnumpy(actual), expected, atol=2e-4)
 
 
 def test_tilted_multislice_on_a_skewed_grid_is_not_the_orthogonal_one():
@@ -200,9 +322,6 @@ def test_bloch_cbed_refuses_a_skewed_probe_grid():
         bloch_waves.calculate_cbed_patterns(skewed, 10.0)
     # the orthogonal probe is not refused
     bloch_waves.calculate_cbed_patterns(probe, 10.0)
-
-
-UNEQUAL_CELL = np.array([[7.0, 0.0], [11.0 * np.cos(np.deg2rad(70)), 11.0 * np.sin(np.deg2rad(70))]])
 
 
 def _numpy_alpha(shape, cell, steps):
