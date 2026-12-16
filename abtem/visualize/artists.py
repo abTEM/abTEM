@@ -49,33 +49,7 @@ def _get_norm(vmin=None, vmax=None, power=1.0, logscale=False):
     return norm
 
 
-def _pad_limits(lo: float, hi: float, margin: float, logscale: bool = False) -> list:
-    """Pad a (lo, hi) range by a fractional margin, in log-space when
-    ``logscale`` (an additive margin can push ``lo`` to <= 0, invalid for a
-    log-scaled axis -- matplotlib then silently ignores the resulting
-    ``set_ylim`` call with a UserWarning)."""
-    if not margin:
-        return [lo, hi]
-
-    if logscale:
-        tiny = np.finfo(float).tiny
-        hi = hi if hi > 0 else tiny
-        lo = lo if lo > 0 else hi * 1e-3
-        lo = max(lo, tiny)
-        log_lo, log_hi = np.log10(lo), np.log10(hi)
-        pad = max(log_hi - log_lo, 1e-2) * margin
-        return [10 ** (log_lo - pad), 10 ** (log_hi + pad)]
-
-    pad = (hi - lo) * margin
-    return [lo - pad, hi + pad]
-
-
-def _get_value_limits(
-    array,
-    value_limits: tuple[float, float] = None,
-    margin=None,
-    logscale: bool = False,
-):
+def _get_value_limits(array, value_limits: tuple[float, float] = None, margin=None):
     if np.iscomplexobj(array):
         array = np.abs(array)
 
@@ -91,9 +65,9 @@ def _get_value_limits(
         value_limits[1] = float(np.nanmax(array))
 
     if margin:
-        value_limits = _pad_limits(
-            value_limits[0], value_limits[1], margin, logscale=logscale
-        )
+        margin = (value_limits[1] - value_limits[0]) * margin
+        value_limits[0] -= margin
+        value_limits[1] += margin
 
     return value_limits
 
