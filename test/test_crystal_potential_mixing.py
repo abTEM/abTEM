@@ -26,6 +26,7 @@ from abtem.core.utils import get_dtype
 from abtem.multislice import (
     MultisliceTransform,
     RealSpaceMultislice,
+    _rescale_total_intensity,
     transition_potential_multislice_and_detect,
 )
 
@@ -126,6 +127,18 @@ def test_mixing_keeps_the_incident_intensity(device):
     assert np.isclose(
         np.sum(np.abs(exit_wave) ** 2), np.sum(np.abs(incident) ** 2), rtol=1e-4
     )
+
+
+@devices
+def test_the_rescale_after_a_mixed_slice_keeps_the_wave_array(device):
+    """The waves are rescaled in place: a new array is not laid out for the FFTW
+    plans, and the next propagation would copy the whole batch, at every slice."""
+    waves = PlaneWave(energy=ENERGY, gpts=(48, 64), extent=(5.0, 6.0), device=device)
+    waves = waves.build(lazy=False)
+    array = waves._array
+    _rescale_total_intensity(waves, 4.0)
+    assert waves._array is array
+    assert np.isclose(np.sum(np.abs(asnumpy(waves.array)) ** 2), 4.0, rtol=1e-5)
 
 
 @_on_metal

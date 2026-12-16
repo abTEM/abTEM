@@ -1017,7 +1017,7 @@ def _rescale_total_intensity(waves: Waves, target) -> None:
     """
     xp = get_array_module(waves.device)
     total = xp.maximum(_total_intensity(waves), np.finfo(get_dtype()).tiny)
-    waves._array = waves._array * xp.sqrt(target / total)
+    waves._array *= xp.sqrt(target / total)
 
 
 def _require_no_phase_scramble_mixing(potential, method: str) -> None:
