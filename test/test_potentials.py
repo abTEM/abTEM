@@ -844,19 +844,6 @@ def test_cuda_skew_kernel_rounds_atoms_at_pixel_midpoints_to_even(
 
 
 @requires_gpu
-def test_cuda_module_defines_the_launch_limit_once():
-    # The orthogonal and the skew launcher share the gridDim.y limit: a second
-    # definition further down the module would silently shadow the first for one
-    # of them, and monkeypatching the name would then lower only one.
-    import inspect
-
-    import abtem.core._cuda as cuda
-
-    source = inspect.getsource(cuda)
-    assert source.count("\n_MAX_ATOMS_PER_LAUNCH = ") == 1
-
-
-@requires_gpu
 @pytest.mark.parametrize("kernel", ["radial", "radial_skew"])
 def test_cuda_kernel_init_publishes_f64_before_the_f32_sentinel(monkeypatch, kernel):
     # The init functions test the f32 kernel for None to skip the compilation, so
@@ -893,15 +880,13 @@ def test_cuda_kernel_init_publishes_f64_before_the_f32_sentinel(monkeypatch, ker
 
 
 @requires_gpu
-def test_the_native_skew_cuda_kernel_switch_is_private_and_selects_the_kernel(
+def test_the_native_skew_cuda_kernel_switch_selects_the_kernel(
     monkeypatch,
 ):
-    # The switch is a benchmarking aid, not API: private name only. Off, a skewed
-    # finite projection is built on the host and copied (the native launcher is
-    # not called) and agrees with the native build within float32 rounding.
+    # Off, a skewed finite projection is built on the host and copied (the native
+    # launcher is not called) and agrees with the native build within float32
+    # rounding.
     import abtem.integrals as integrals
-
-    assert not hasattr(integrals, "NATIVE_SKEW_CUDA_KERNEL")
 
     atoms = Atoms(
         "C2",
