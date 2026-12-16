@@ -50,6 +50,14 @@ Bugfixes:
   `SpectralSlitDetector`, whose values change by 5e-6 to 4e-5 of the maximum for random data in the cases checked
   ([PR #680](https://github.com/abTEM/abTEM/pull/680))
 
+Performance:
+
+- `ScanNoiseTransform` (`Images.scan_noise`) evaluates the raster-scan sinusoidal distortion as a blocked
+  matrix product using the separability of fast- and slow-axis pixel times, instead of broadcasting a
+  `(num_components, n_x, n_y)` array. For a 512 x 512 frame with 1000 components, peak allocation per axis
+  drops from ~4 GB to ~26 MB; values agree to float64 rounding
+  ([PR #731](https://github.com/abTEM/abTEM/pull/731))
+
 Documentation:
 
 - New tutorial on phonon-loss spectroscopy: energy-resolved frozen phonons, the decomposition into total, elastic
