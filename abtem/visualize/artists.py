@@ -49,33 +49,7 @@ def _get_norm(vmin=None, vmax=None, power=1.0, logscale=False):
     return norm
 
 
-def _pad_limits(lo: float, hi: float, margin: float, logscale: bool = False) -> list:
-    """Pad a (lo, hi) range by a fractional margin, in log-space when
-    ``logscale`` (an additive margin can push ``lo`` to <= 0, invalid for a
-    log-scaled axis -- matplotlib then silently ignores the resulting
-    ``set_ylim`` call with a UserWarning)."""
-    if not margin:
-        return [lo, hi]
-
-    if logscale:
-        tiny = np.finfo(float).tiny
-        hi = hi if hi > 0 else tiny
-        lo = lo if lo > 0 else hi * 1e-3
-        lo = max(lo, tiny)
-        log_lo, log_hi = np.log10(lo), np.log10(hi)
-        pad = max(log_hi - log_lo, 1e-2) * margin
-        return [10 ** (log_lo - pad), 10 ** (log_hi + pad)]
-
-    pad = (hi - lo) * margin
-    return [lo - pad, hi + pad]
-
-
-def _get_value_limits(
-    array,
-    value_limits: tuple[float, float] = None,
-    margin=None,
-    logscale: bool = False,
-):
+def _get_value_limits(array, value_limits: tuple[float, float] = None, margin=None):
     if np.iscomplexobj(array):
         array = np.abs(array)
 
@@ -91,9 +65,9 @@ def _get_value_limits(
         value_limits[1] = float(np.nanmax(array))
 
     if margin:
-        value_limits = _pad_limits(
-            value_limits[0], value_limits[1], margin, logscale=logscale
-        )
+        margin = (value_limits[1] - value_limits[0]) * margin
+        value_limits[0] -= margin
+        value_limits[1] += margin
 
     return value_limits
 
@@ -1211,30 +1185,54 @@ class DomainColoringArtist(Artist2D):
         abs_array = np.abs(measurement.array)
         alpha = _domain_coloring_alpha(norm, abs_array)
 
-        extent = get_extent(measurement, units=units)
-
         cmap = validate_cmap(cmap, measurement)
+        self._is_skew = _is_skew_cell(measurement)
+        interpolation = kwargs.pop("interpolation", "none")
 
-        self._phase_axes_image = ax.imshow(
-            np.angle(measurement.array).T,
-            origin="lower",
-            interpolation=kwargs.pop("interpolation", "none"),
-            alpha=alpha.T,
-            vmin=-np.pi,
-            vmax=np.pi,
-            cmap=cmap,
-            extent=extent,
-            **kwargs,
-        )
-        self._amplitude_axes_image = ax.imshow(
-            abs_array.T,
-            origin="lower",
-            interpolation=kwargs.pop("interpolation", "none"),
-            cmap="gray",
-            zorder=-1,
-            extent=extent,
-            **kwargs,
-        )
+        if self._is_skew:
+            # the pixels are parallelograms, drawn as in ImageArtist
+            X, Y = _build_skew_mesh(measurement, units=units)
+            self._phase_axes_image = ax.pcolormesh(
+                X,
+                Y,
+                np.angle(measurement.array).T,
+                alpha=alpha.T,
+                vmin=-np.pi,
+                vmax=np.pi,
+                cmap=cmap,
+                **kwargs,
+            )
+            self._amplitude_axes_image = ax.pcolormesh(
+                X,
+                Y,
+                abs_array.T,
+                cmap="gray",
+                zorder=-1,
+                **kwargs,
+            )
+            ax.set_aspect("equal")
+        else:
+            extent = get_extent(measurement, units=units)
+            self._phase_axes_image = ax.imshow(
+                np.angle(measurement.array).T,
+                origin="lower",
+                interpolation=interpolation,
+                alpha=alpha.T,
+                vmin=-np.pi,
+                vmax=np.pi,
+                cmap=cmap,
+                extent=extent,
+                **kwargs,
+            )
+            self._amplitude_axes_image = ax.imshow(
+                abs_array.T,
+                origin="lower",
+                interpolation=interpolation,
+                cmap="gray",
+                zorder=-1,
+                extent=extent,
+                **kwargs,
+            )
 
         self._amplitude_axes_image.set_norm(norm)
         self._amplitude_cbar = None
@@ -1261,9 +1259,13 @@ class DomainColoringArtist(Artist2D):
         return [array.min(), array.max()]
 
     def get_xlim(self):
+        if self._is_skew:
+            return self._ax.get_xlim()
         return self.amplitude_axes_image.get_extent()[:2]
 
     def get_ylim(self):
+        if self._is_skew:
+            return self._ax.get_ylim()
         return self.amplitude_axes_image.get_extent()[2:]
 
     @property
@@ -1318,16 +1320,21 @@ class DomainColoringArtist(Artist2D):
         self._update_alpha()
 
     def set_extent(self, extent):
-        self.phase_axes_image.set_extent(extent)
-        self.amplitude_axes_image.set_extent(extent)
+        if not self._is_skew:
+            self.phase_axes_image.set_extent(extent)
+            self.amplitude_axes_image.set_extent(extent)
 
     def set_data(self, data):
         abs_array = np.abs(data._array)
         alpha = _domain_coloring_alpha(self.amplitude_norm, abs_array)
 
         self.phase_axes_image.set_alpha(alpha.T)
-        self.phase_axes_image.set_data(np.angle(data._array).T)
-        self.amplitude_axes_image.set_data(abs_array.T)
+        if self._is_skew:
+            self.phase_axes_image.set_array(np.angle(data._array).T.ravel())
+            self.amplitude_axes_image.set_array(abs_array.T.ravel())
+        else:
+            self.phase_axes_image.set_data(np.angle(data._array).T)
+            self.amplitude_axes_image.set_data(abs_array.T)
 
     def set_cbars(self, caxes, label: str = None, **kwargs):
         if caxes is None:

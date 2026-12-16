@@ -491,7 +491,12 @@ class BaseField(Ensemble, HasGrid2DMixin, EqualityMixin, CopyMixin, metaclass=AB
             When `projected` is False, a depth coordinate may be added, `(x, y, z)`
             (default `z` is 0.).
         end : two or three float, Atom, optional
-            Ending position of the line [Å]. See `start`.
+            Ending position of the line [Å]. See `start`. Default is `(0, extent[1])`
+            in Cartesian coordinates (with `fractional`, `(0, 1)`): a line along y
+            across the whole potential. On a skewed cell Cartesian y is not along
+            the second lattice vector a2, so the default line is then not along a2
+            and may leave the cell; give `end` explicitly (or use
+            `fractional=True`, where `(0, 1)` is the end of a2).
         sampling : float, optional
             Sampling of grid points along the line [Å].
         gpts : int, optional
@@ -508,7 +513,8 @@ class BaseField(Ensemble, HasGrid2DMixin, EqualityMixin, CopyMixin, metaclass=AB
             Sets whether the ending position is included or not.
         fractional : bool
             If True, use fractional coordinates with respect to the lateral extent
-            (and, if `projected` is False, the thickness) of the potential.
+            (and, if `projected` is False, the thickness) of the potential. On a
+            skewed cell they are fractions of the lattice vectors a1 and a2.
         projected : bool, optional
             If True (default), interpolate the projected (thickness-summed)
             potential; `start` and `end` are lateral positions. If False, interpolate
@@ -1789,8 +1795,14 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
                 # Not wrap_and_snap_atoms: it snaps against `np.diag(cell)`,
                 # which is not the right boundary for a non-orthogonal cell.
                 # In place, for the same reason as above.
-                atoms.wrap(eps=0.0)
-                # wrap(eps=0.0) uses strict modulo: z positions that are tiny-negative
+                # Modulo on the fractional coordinates, not ``atoms.wrap``: that
+                # is a no-op along every axis with pbc=False (ASE's default) and
+                # would leave atoms outside the cell (see ``wrap_and_snap_atoms``).
+                # The build is periodic whatever pbc says.
+                cell_matrix = np.asarray(atoms.cell, dtype=float)
+                fractional = np.linalg.solve(cell_matrix.T, atoms.positions.T).T
+                atoms.positions = np.mod(fractional, 1.0) @ cell_matrix
+                # The modulo is strict: z positions that are tiny-negative
                 # (floating-point artifact from ASE surface builders) become z ≈ cell_z
                 # instead of z = 0.  The SliceIndexedAtoms bin edges are nudged down by
                 # 1e-12 to fix cumsum drift, so any atom in (cell_z-1e-12, cell_z) falls
@@ -2299,12 +2311,14 @@ class Potential(_FieldBuilderFromAtoms, BasePotential):
         determined by the user configuration file.
     non_orthogonal : bool, optional
         Whether to build the potential on a non-orthogonal (skewed) in-plane grid rather
-        than orthogonalising the cell into a supercell. The `z`-axis must be
-        perpendicular to the `xy`-plane (monoclinic-along-beam). If ``None`` (default)
-        this is detected automatically from the cell: a non-orthogonal but z-separable
-        cell (with ``plane='xy'`` and no explicit ``box``) builds a skewed grid, while an
-        orthogonal cell is unaffected. Pass ``False`` to force the legacy orthogonalising
-        behaviour, or ``True`` to require a skewed grid.
+        than orthogonalising the cell into a supercell. The lattice vectors `a` and
+        `b` must lie in the `xy`-plane; `c` may be tilted out of `z` (the atoms then
+        drift sideways with depth, and the slices are cut at `cell[2, 2]`). If ``None``
+        (default) this is detected automatically from the cell: a non-orthogonal cell
+        with `a` and `b` in the plane (with ``plane='xy'`` and no explicit ``box``)
+        builds a skewed grid, while an orthogonal cell is unaffected. Pass ``False``
+        to force the old orthogonalising behaviour, or ``True`` to require a skewed
+        grid.
     num_slices : int, optional
         Number of slices of equal thickness that the height of the potential is
         divided into, used exactly as given. Provide either `slice_thickness` or

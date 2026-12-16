@@ -30,6 +30,7 @@ from abtem.core.grid import disk_meshgrid, round_auto_derived_gpts
 from abtem.integrals import (
     GaussianProjectionIntegrals,
     QuadratureProjectionIntegrals,
+    _gaussian_smooth_slice,
     _threaded_interpolate_radial_functions,
     interpolate_radial_functions,
 )
@@ -37,6 +38,7 @@ from abtem.inelastic.phonons import FrozenPhonons
 from abtem.magnetism.gpaw import GPAWMagneticField, GPAWVectorPotential
 from abtem.magnetism.iam import MagneticField
 from abtem.potentials.charge_density import ChargeDensityPotential
+from abtem.parametrizations import LobatoParametrization
 from abtem.potentials.iam import CrystalPotential, Potential, PotentialArray
 from abtem.slicing import _validate_slice_thickness
 
@@ -589,43 +591,63 @@ def test_skew_potential_reduces_to_orthogonal():
     assert np.allclose(ortho.array, skew.array, atol=1e-4)
 
 
-def test_skew_potential_non_orthogonal_cell():
-    """A genuinely non-orthogonal (hexagonal) cell builds a skewed-grid potential."""
-    import numpy as np
-    from ase import Atoms
+def _assert_single_slice_structure_factors(potential, cell, positions, num=3):
+    """The Fourier coefficients of a one-slice, infinite-projection potential of
+    carbon, relative to the (0, 0) one, equal
+    f(|G|) / f(0) * mean_a exp(-2 pi i G . r_a) with G = h b1 + k b2 from the
+    reciprocal vectors b of the in-plane cell (NumPy oracle). Measured agreement
+    is 7e-5; the tolerance 1e-3 is far below the O(1) error of a misplaced atom
+    or a wrong metric."""
+    array = potential.build(lazy=False).compute().array
+    assert array.shape[0] == 1
+    coefficients = np.fft.fft2(asnumpy(array[0]).astype(np.float64))
+    reciprocal = np.linalg.inv(np.asarray(cell, dtype=float)[:2, :2]).T
+    scattering_factor = LobatoParametrization().projected_scattering_factor("C")
+    f0 = scattering_factor(np.array(0.0))
+    for h in range(-num, num + 1):
+        for k in range(-num, num + 1):
+            g = h * reciprocal[0] + k * reciprocal[1]
+            structure = np.mean(np.exp(-2j * np.pi * (positions[:, :2] @ g)))
+            expected = scattering_factor(np.array(g @ g)) / f0 * structure
+            assert abs(coefficients[h, k] / coefficients[0, 0] - expected) < 1e-3, (
+                h,
+                k,
+            )
 
+
+def test_skew_potential_non_orthogonal_cell():
+    """A genuinely non-orthogonal (hexagonal) cell builds a skewed-grid potential
+    whose Fourier coefficients are those of the atoms on the skewed lattice."""
     a, c = 2.46, 4.0
     b = a / (2 * np.sqrt(3))
     cell = np.array(
         [[a, 0, 0], [a * np.cos(np.deg2rad(60)), a * np.sin(np.deg2rad(60)), 0], [0, 0, c]]
     )
-    atoms = Atoms("C2", cell=cell, pbc=True, positions=[(0, 0, c / 2), (a / 2, b, c / 2)])
+    positions = np.array([(0, 0, c / 2), (a / 2, b, c / 2)])
+    atoms = Atoms("C2", cell=cell, pbc=True, positions=positions)
 
     pot = Potential(atoms, gpts=(60, 60), slice_thickness=c, non_orthogonal=True)
     assert not pot.grid.is_orthogonal
     assert pot.cell is not None
-    parr = pot.build(lazy=False).compute()
-    assert parr.array.shape == (1, 60, 60)
-    assert np.all(np.isfinite(parr.array))
+    _assert_single_slice_structure_factors(pot, cell, positions)
 
 
 def test_non_orthogonal_requires_ab_in_plane():
     """A tilted c-axis (with a, b in the xy-plane) is supported; an a- or b-axis with a
     z-component is rejected."""
-    import numpy as np
-    from ase import Atoms
-
-    # a, b in-plane (b skewed), c tilted out of z -> supported (full triclinic)
+    # a, b in-plane (b skewed), c tilted out of z -> supported (full triclinic).
+    # The potential is one slice, so the atoms project at their (x, y).
     cell = np.array([[4.0, 0, 0], [1.0, 4.0, 0], [0.5, 0.0, 6.0]])
-    atoms = Atoms("C", cell=cell, pbc=True, positions=[(0, 0, 0)])
-    pot = Potential(atoms, gpts=(40, 40), slice_thickness=6.0, non_orthogonal=True)
+    positions = np.array([(1.0, 0.5, 1.0), (3.0, 2.5, 4.0)])
+    atoms = Atoms("C2", cell=cell, pbc=True, positions=positions)
+    pot = Potential(atoms, gpts=(80, 80), slice_thickness=6.0, non_orthogonal=True)
     assert not pot.grid.is_orthogonal
-    assert np.all(np.isfinite(pot.build(lazy=False).compute().array))
+    _assert_single_slice_structure_factors(pot, cell, positions, num=2)
 
     # a-axis has a z-component -> not sliceable along the beam -> rejected
     bad = np.array([[4.0, 0, 0.5], [0.0, 4.0, 0], [0.0, 0.0, 6.0]])
     atoms_bad = Atoms("C", cell=bad, pbc=True, positions=[(0, 0, 0)])
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(NotImplementedError, match="a- and b-axes in the xy-plane"):
         Potential(atoms_bad, gpts=(40, 40), slice_thickness=6.0, non_orthogonal=True)
 
 
@@ -4398,3 +4420,160 @@ def test_order_2_multislice_runs_on_a_skewed_cell():
 
     assert np.all(np.isfinite(exit_waves[2]))
     assert error_2 < error_1
+
+
+@devices
+@pytest.mark.parametrize("projection", ["infinite", "finite"])
+@pytest.mark.parametrize("pbc", [False, [True, True, False], True])
+def test_skew_potential_is_invariant_to_lattice_translations_of_the_atoms(
+    pbc, projection, device
+):
+    """Atoms given a lattice translation away (here 2a - b + c) build the same
+    potential on a hexagonal cell whatever `pbc` says: `Atoms.wrap` is a no-op
+    along a non-periodic axis, so the wrap must be done by hand."""
+    a, c = 3.0, 2.0
+    cell = np.array([[a, 0, 0], [-a / 2, a * np.sqrt(3) / 2, 0], [0, 0, c]])
+    base = np.array([[0.3, 0.4, 0.5], [1.7, 1.1, 1.5]])
+    shift = 2 * cell[0] - cell[1] + cell[2]
+
+    arrays = []
+    for translation in (0 * shift, shift):
+        atoms = Atoms("C2", cell=cell, pbc=pbc, positions=base + translation)
+        potential = Potential(
+            atoms,
+            gpts=(40, 36),
+            slice_thickness=1.0,
+            projection=projection,
+            device=device,
+        )
+        assert not potential.grid.is_orthogonal
+        arrays.append(asnumpy(potential.build(lazy=False).compute().array))
+
+    # Without the fix the difference is ~0.9 of the peak; here it is rounding.
+    np.testing.assert_allclose(
+        arrays[1], arrays[0], atol=1e-5 * np.abs(arrays[0]).max()
+    )
+
+
+def _unequal_skew_cell():
+    """|a1| != |a2| at 70 degrees: neither an axis swap nor a 60/90 degree
+    symmetry can hide a metric error."""
+    a1, a2, angle = 3.0, 2.0, np.deg2rad(70.0)
+    return np.array(
+        [
+            [a1, 0.0, 0.0],
+            [a2 * np.cos(angle), a2 * np.sin(angle), 0.0],
+            [0.0, 0.0, 2.0],
+        ]
+    )
+
+
+@devices
+def test_skew_sigma_smoothing_is_isotropic(device):
+    """A delta smoothed with `sigma` has the Cartesian covariance sigma^2 * 1.
+
+    The oracle is the second moment of the result about the delta, in
+    Cartesian coordinates from the pixel offsets (NumPy). A per-axis pixel
+    Gaussian gives eigenvalues in the ratio 1.78 on this cell; the margin here
+    is 3 %.
+    """
+    cell = _unequal_skew_cell()
+    gpts, sigma = (96, 64), 0.12
+    delta = np.zeros(gpts, dtype=np.float64)
+    delta[0, 0] = 1.0
+    smoothed = asnumpy(
+        _gaussian_smooth_slice(
+            delta if device == "cpu" else _to_device(delta, device),
+            sigma,
+            (cell[0, 0] / gpts[0], cell[1, 1] / gpts[1]),
+            cell,
+        )
+    )
+
+    # signed pixel offsets from the delta, periodic
+    i = np.fft.fftfreq(gpts[0], 1 / gpts[0])
+    j = np.fft.fftfreq(gpts[1], 1 / gpts[1])
+    xy = (
+        i[:, None, None] * cell[0, :2] / gpts[0]
+        + j[None, :, None] * cell[1, :2] / gpts[1]
+    )
+    weights = smoothed / smoothed.sum()
+    covariance = np.einsum("ij,ijk,ijl->kl", weights, xy, xy)
+    np.testing.assert_allclose(covariance, sigma**2 * np.eye(2), atol=0.03 * sigma**2)
+
+
+def _to_device(array, device):
+    from abtem.core.backend import copy_to_device
+
+    return copy_to_device(array, device)
+
+
+@devices
+def test_skew_finite_projection_sigmas_multiply_the_structure_factor(device):
+    """Smoothing the finite projection by `sigmas` multiplies each Fourier
+    coefficient by exp(-2 pi^2 sigma^2 |G|^2), |G| from the reciprocal vectors
+    h1 b1 + h2 b2 (NumPy oracle) -- on a cell with |a1| != |a2|, where a pixel
+    Gaussian would not."""
+    cell = _unequal_skew_cell()
+    atoms = Atoms("C", cell=cell, pbc=True, positions=[(0.7, 0.4, 1.0)])
+    sigma = 0.15
+
+    def build(sigmas):
+        potential = Potential(
+            atoms,
+            gpts=(48, 40),
+            slice_thickness=2.0,
+            projection="finite",
+            parametrization=LobatoParametrization(sigmas={"C": sigmas}),
+            device=device,
+        )
+        assert not potential.grid.is_orthogonal
+        return asnumpy(potential.build(lazy=False).compute().array[0]).astype(float)
+
+    sharp, smooth = np.fft.fft2(build(0.0)), np.fft.fft2(build(sigma))
+
+    reciprocal = np.linalg.inv(cell[:2, :2]).T
+    h1 = np.fft.fftfreq(48, 1 / 48)
+    h2 = np.fft.fftfreq(40, 1 / 40)
+    k = h1[:, None, None] * reciprocal[0] + h2[None, :, None] * reciprocal[1]
+    expected = np.exp(-2 * np.pi**2 * sigma**2 * np.sum(k**2, axis=-1))
+
+    # float32 build: compare where the sharp coefficient is well above rounding
+    strong = np.abs(sharp) > 1e-3 * np.abs(sharp).max()
+    np.testing.assert_allclose(
+        (smooth / sharp)[strong].real, expected[strong], rtol=2e-3, atol=5e-4
+    )
+
+
+def test_gaussian_projection_integrals_refuse_a_skewed_cell_and_name_the_way_round():
+    atoms = graphene(vacuum=2.0)
+
+    with pytest.raises(NotImplementedError, match="skewed.*non_orthogonal=False"):
+        Potential(
+            atoms,
+            gpts=(24, 20),
+            slice_thickness=2.0,
+            integrator=GaussianProjectionIntegrals(),
+        ).build(lazy=False)
+
+    # the workaround it names builds the old orthogonalised potential
+    workaround = Potential(
+        atoms,
+        sampling=0.2,
+        slice_thickness=2.0,
+        integrator=GaussianProjectionIntegrals(),
+        non_orthogonal=False,
+    )
+    assert workaround.grid.is_orthogonal
+    assert np.all(np.isfinite(workaround.build(lazy=False).compute().array))
+
+
+def test_sliced_atoms_box_takes_z_from_the_cell_thickness_not_the_c_vector_length():
+    """c = (3, 0, 5) is 5.83 long but 5 thick: the slicing and `Potential.box`
+    use cell[2, 2]. In-plane the box is the lengths of a and b."""
+    from abtem.slicing import SliceIndexedAtoms
+
+    cell = np.array([[4.0, 0.0, 0.0], [1.0, 3.0, 0.0], [3.0, 0.0, 5.0]])
+    atoms = Atoms("C", cell=cell, pbc=True, positions=[(0.5, 0.5, 2.0)])
+    box = SliceIndexedAtoms(atoms, 1.0).box
+    assert box == pytest.approx((4.0, np.hypot(1.0, 3.0), 5.0), rel=1e-12)

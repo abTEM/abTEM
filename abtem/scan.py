@@ -925,11 +925,15 @@ class GridScan(HasGrid2DMixin, BaseScan):
     ----------
     start : two float or Atom, optional
         Start corner of the scan [Å]. May be given as fractional coordinate if
-        `fractional=True`. Default is (0., 0.).
+        `fractional=True`. Default is (0., 0.). On a skewed (non-orthogonal) cell, see `cell` of
+        :class:`.Probe`, the two values are distances along the lattice vectors a1 and a2.
     end : two float or Atom, optional
         End corner of the scan [Å]. May be given as fractional coordinate
         if `fractional=True`.
         Default is None, the scan end point will match the extent of the potential.
+        On a skewed cell the two values are distances along a1 and a2 (their
+        default is the lengths |a1|, |a2| of the cell), so the scan covers the
+        parallelogram `start + u a1/|a1| + v a2/|a2|`, not a Cartesian rectangle.
         An `end` equal to `start` is a scan of one position, a single point. Its
         `gpts` stay undefined, as for any scan without `gpts` or `sampling`, until
         a probe is matched (as when scanning), which gives (1, 1); more than one
@@ -941,6 +945,7 @@ class GridScan(HasGrid2DMixin, BaseScan):
         Sampling rate of scan positions [Å]. Provide one of gpts or sampling.
         If not provided the sampling will match the Nyquist sampling of the Probe
         in a multislice simulation, which requires a positive semiangle cutoff.
+        On a skewed cell this is the spacing along a1 and a2, not along `x` and `y`.
     endpoint : bool, optional
         If True, end is the last position. Otherwise, it is not included.
         Default is False.
