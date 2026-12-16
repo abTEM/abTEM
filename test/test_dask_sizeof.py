@@ -101,6 +101,19 @@ out["foo_array_sizeof"] = int(sizeof(foos))
 out["foo_wrapper_nbytes"] = int(foos.nbytes)
 out["foo_element_sizeof_sum"] = int(sum(sizeof(x) for x in foos))
 
+string = "x" * 10000
+out["string_sizeof"] = int(sizeof(string))
+out["broadcast_object_sizeof"] = int(
+    sizeof(np.broadcast_to(np.array([string], dtype=object), (1000,)))
+)
+repeated = np.empty((1000,), dtype=object)
+repeated.fill(string)
+out["repeated_object_sizeof"] = int(sizeof(repeated))
+distinct = np.empty((100,), dtype=object)
+for i in range(100):
+    distinct[i] = np.zeros(1000)
+out["distinct_object_sizeof"] = int(sizeof(distinct))
+
 # Last: reloading re-registers abtem's implementations.
 out["before_reload"] = int(sizeof(np.zeros(10)))
 importlib.reload(m)
@@ -155,6 +168,19 @@ def test_ase_atoms_sizeof_reflects_positions(cold):
     bytes regardless of atom count."""
     assert cold["atoms_sizeof"] >= cold["atoms_positions_nbytes"]
     assert cold["atoms_sizeof"] < cold["atoms_positions_nbytes"] * 1.5
+
+
+@pytest.mark.parametrize("key", ["broadcast_object_sizeof", "repeated_object_sizeof"])
+def test_object_array_repeating_one_reference_counts_it_once(cold, key):
+    """A broadcast view, or an array holding one object in every element, carries
+    that object once; counted per element, 1000 references to a 10 kB string
+    weighed 10 MB."""
+    assert cold["string_sizeof"] <= cold[key] < 2 * cold["string_sizeof"]
+
+
+def test_object_array_of_distinct_elements_is_scaled_from_its_sample(cold):
+    """More elements than the sample: distinct ones are still all counted."""
+    assert cold["distinct_object_sizeof"] == 100 * 8 + 100 * 1000 * 8
 
 
 def test_ordinary_ndarray_sizeof_unchanged(cold):

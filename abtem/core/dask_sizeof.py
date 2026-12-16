@@ -21,14 +21,15 @@ This module fixes both halves of that gap:
    payload directly, so weighing one of them (wrapped or not) reports the
    payload's size instead of ``sys.getsizeof``'s constant few dozen bytes.
 2. Wraps dask's own ``np.ndarray`` handler so that an **object-dtype**
-   array reports the summed ``sizeof`` of its elements -- recursing back
-   through ``sizeof``, so a registered abTEM/ase payload nested inside is
-   picked up by (1) -- instead of ``nbytes``, which for an object array is
-   just a pointer per slot. Every other dtype is delegated unchanged to
-   dask's own handler, which is captured once, below, before it is
-   overridden, so non-object arrays keep exactly the behaviour dask
-   already gives them (including its 0-in-strides broadcast-view special
-   case).
+   array reports the summed ``sizeof`` of its distinct elements --
+   recursing back through ``sizeof``, so a registered abTEM/ase payload
+   nested inside is picked up by (1) -- instead of ``nbytes``, which for an
+   object array is just a pointer per slot. An object referenced by several
+   elements, or by the repeated rows of a broadcast view, is counted once.
+   Every other dtype is delegated unchanged to dask's own handler, which is
+   captured once, below, before it is overridden, so non-object arrays keep
+   exactly the behaviour dask already gives them (including its
+   0-in-strides broadcast-view special case).
 
 Both registrations must happen at import time (module level, not lazily
 inside a function that might run later): ``dask.sizeof.sizeof`` is a
@@ -55,11 +56,15 @@ from dask.sizeof import sizeof
 def _sizeof_object_ndarray(x: np.ndarray) -> int:
     """Sum ``sizeof`` of an object-dtype array's elements.
 
-    Mirrors dask's own ``sizeof_python_collection`` (used for
-    ``list``/``tuple``/``set``): for more than a handful of elements, a
-    random sample is scaled up rather than visiting every element, since
-    an object array can carry thousands of scan positions or similar.
+    Follows dask's own handlers: a broadcast view is reduced to its base, as in
+    ``sizeof_numpy_ndarray``; for more than a handful of elements a random sample
+    stands for the array, as in ``sizeof_python_collection``, since an object array
+    can carry thousands of scan positions or similar; and an element referenced
+    more than once is counted once, as for the objects of a pandas column, with the
+    sample scaled up only when most of it is distinct.
     """
+    if 0 in x.strides:  # a broadcast view holds the references of its base only
+        x = x[tuple(slice(None) if s != 0 else slice(1) for s in x.strides)]
     flat = x.reshape(-1)
     n = flat.shape[0]
     if n == 0:
@@ -69,10 +74,14 @@ def _sizeof_object_ndarray(x: np.ndarray) -> int:
     if n > num_samples:
         import random
 
-        indices = random.sample(range(n), num_samples)
-        elements_size = int(n / num_samples * sum(sizeof(flat[i]) for i in indices))
+        samples = [flat[i] for i in random.sample(range(n), num_samples)]
     else:
-        elements_size = sum(sizeof(flat[i]) for i in range(n))
+        samples = list(flat)
+    unique = {id(element): element for element in samples}
+    elements_size = sum(sizeof(element) for element in unique.values())
+    if n > num_samples and len(unique) > num_samples // 2:
+        # mostly distinct: the sample stands for the whole array
+        elements_size = int(n / num_samples * elements_size)
 
     return int(x.nbytes) + elements_size
 
