@@ -654,3 +654,13 @@ def test_the_margin_of_block_direct_is_a_pixel_on_the_grid(convention):
         # beyond wavelength * |k| = 1 nothing is kept: the evanescent beams
         expected |= grid > 1e3
     np.testing.assert_array_equal(blocked[clear], expected[clear])
+
+
+def test_a_grid_limit_of_an_array_is_an_array():
+    # block_direct takes the radius from the metadata, which can be an array of one
+    # value: the limit keeps its shape, and a scalar stays a float
+    limit = to_scattering_angle_limit(np.array([500.0, 1200.0]), "exact")
+    np.testing.assert_allclose(limit, [1e3 * np.arcsin(0.5), 1e3 * np.pi / 2])
+    assert to_scattering_angle_limit(np.array([500.0]), "exact").shape == (1,)
+    assert isinstance(to_scattering_angle_limit(np.array(500.0), "exact"), float)
+    assert isinstance(to_scattering_angle_limit(500.0, "exact"), float)

@@ -282,19 +282,21 @@ def to_scattering_angle_limit(grid_angle, convention: Optional[str] = None):
 
     Parameters
     ----------
-    grid_angle : float
+    grid_angle : float or array
         Coordinate on the angular grid [mrad].
     convention : {"paraxial", "exact"}, optional
         The convention, if not the configured one.
 
     Returns
     -------
-    float
-        Angle [mrad] in the configured convention.
+    float or np.ndarray
+        Angle [mrad] in the configured convention: a float for a scalar (also a
+        0-d array), an array of the same shape for an array.
     """
     if (convention or angle_convention()) == "paraxial":
         return grid_angle
-    return float(1e3 * np.arcsin(np.clip(grid_angle / 1e3, -1.0, 1.0)))
+    angle = 1e3 * np.arcsin(np.clip(np.asarray(grid_angle) / 1e3, -1.0, 1.0))
+    return float(angle) if np.ndim(angle) == 0 else angle
 
 
 class EnergyUndefinedError(Exception):
