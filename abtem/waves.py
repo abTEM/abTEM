@@ -1162,6 +1162,9 @@ class Waves(BaseWaves, ArrayObject):
 
         kwargs = self._copy_kwargs(exclude=("array", "extent"))
         kwargs["array"] = array
+        if self.grid.cell is not None:
+            # each lattice vector spans as many tiles as its axis has repetitions
+            kwargs["cell"] = self.grid.cell * np.array(repetitions)[:, None]
 
         if renormalize:
             # A Python scalar, not a NumPy one and not a 0-d array: under NEP 50

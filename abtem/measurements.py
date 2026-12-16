@@ -2621,6 +2621,14 @@ class Images(_BaseMeasurement2D):
         cropped_images : Images
             The cropped images.
         """
+        if self._skew_cell() is not None:
+            raise NotImplementedError(
+                "crop is not supported on images of a non-orthogonal (skewed) cell: "
+                "a rectangle of the Cartesian extent is not a region of the "
+                "lattice-aligned pixels, and cropping the pixels leaves the cell "
+                "of the images inconsistent with their extent."
+            )
+
         if centered and offset == (0.0, 0.0):
             offset = (
                 self.extent[0] / 2 - extent[0] / 2,
@@ -2823,6 +2831,14 @@ class Images(_BaseMeasurement2D):
         kwargs["array"] = np.tile(
             self.array, (1,) * (len(self.array.shape) - 2) + repetitions
         )
+        cell = self.metadata.get("cell", None)
+        if cell is not None:
+            # each lattice vector spans as many tiles as its axis has repetitions
+            cell = np.asarray(cell, dtype=float) * np.array(repetitions)[:, None]
+            kwargs["metadata"] = {
+                **kwargs["metadata"],
+                "cell": tuple(tuple(float(x) for x in row) for row in cell),
+            }
         return self.__class__(**kwargs)
 
     def scan_noise(

@@ -251,3 +251,65 @@ def test_interpolate_rescales_the_cell_of_skewed_patterns(device, kwargs, steps)
     expected = np.sum(array * ((alpha_new >= inner) & (alpha_new < outer)))
     actual = new.integrate_radial(inner, outer).array
     np.testing.assert_allclose(asnumpy(actual), expected, rtol=1e-5)
+
+
+def _skewed_images(cell, gpts=(16, 12), complex_=False):
+    from abtem.measurements import Images
+
+    rng = np.random.default_rng(0)
+    array = rng.random(gpts).astype(np.float32)
+    if complex_:
+        array = array + 1j * rng.random(gpts).astype(np.float32)
+    extent = np.linalg.norm(cell, axis=1)
+    return Images(
+        array,
+        sampling=tuple(extent / np.array(gpts)),
+        metadata={"cell": tuple(map(tuple, cell))},
+    )
+
+
+def test_images_tile_scales_the_cell_rows_by_the_repetitions():
+    from abtem.core.grid import reciprocal_cell
+
+    images = _skewed_images(UNEQUAL_CELL)
+    tiled = images.tile((2, 3))
+    expected = UNEQUAL_CELL * np.array([[2], [3]])
+    np.testing.assert_allclose(tiled.metadata["cell"], expected, rtol=1e-12)
+    assert tiled.shape[-2:] == (32, 36)
+
+    # the diffractogram's pixel step is the reciprocal lattice of the tiled cell
+    diffractogram = tiled.diffractograms()
+    np.testing.assert_allclose(
+        reciprocal_cell(diffractogram.metadata["cell"]),
+        reciprocal_cell(UNEQUAL_CELL) / np.array([[2], [3]]),
+        rtol=1e-12,
+    )
+
+
+def test_images_crop_refuses_a_skewed_cell():
+    images = _skewed_images(UNEQUAL_CELL)
+    with pytest.raises(NotImplementedError, match="skewed"):
+        images.crop((3.0, 3.0))
+    # an orthogonal cell is cropped as before
+    orthogonal = _skewed_images(np.diag([7.0, 11.0]))
+    assert orthogonal.crop((3.5, 5.5)).shape[-2:] == (8, 6)
+
+
+@pytest.mark.parametrize("device", ["cpu", gpu])
+def test_waves_tile_tiles_the_cell_of_a_skewed_grid(device):
+    cell = UNEQUAL_CELL
+    extent = tuple(np.linalg.norm(cell, axis=1))
+    rng = np.random.default_rng(1)
+    array = (rng.random((16, 12)) + 1j * rng.random((16, 12))).astype(np.complex64)
+    if device != "cpu":
+        import cupy as cp
+
+        array = cp.asarray(array)
+    waves = abtem.Waves(array, energy=100e3, extent=extent, cell=cell)
+
+    tiled = waves.tile((2, 3))
+    np.testing.assert_allclose(tiled.grid.cell, cell * np.array([[2], [3]]))
+    np.testing.assert_allclose(tiled.sampling, waves.sampling)
+    np.testing.assert_array_equal(
+        asnumpy(tiled.array), np.tile(asnumpy(array), (2, 3))
+    )
