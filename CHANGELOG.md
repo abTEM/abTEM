@@ -11,9 +11,15 @@ Changed behaviour:
   limits and offsets, apertures and the probe's `semiangle_cutoff`, `max_angle` of crops and patterns, slit
   coordinates) is the scattering angle `arcsin(wavelength * k)`, not `wavelength * k`. Every result that depends on
   such an angle changes slightly: by 0.01 % at 25 mrad, 0.7 % at 200 mrad and 19 % at 1000 mrad. A detector without an
-  outer limit counts the propagating beams only, and the axes of patterns are labelled `λk`. Set
-  `abtem.config.set({"angles": "paraxial"})` to reproduce the results of earlier versions
-  ([PR #675](https://github.com/abTEM/abTEM/pull/675))
+  outer limit counts the propagating beams only. Set `abtem.config.set({"angles": "paraxial"})` to reproduce the results
+  of earlier versions ([PR #675](https://github.com/abTEM/abTEM/pull/675))
+- **Diffraction patterns in angles are drawn on their scattering angles.** With the exact convention, `show()` of a
+  pattern in angular units (`units="mrad"`, and the detectors' own `show`) draws every pixel at its scattering angle
+  from the centre, in the direction of its `wavelength * k`, so that the distance from the centre is the angle and
+  rings of constant angle are circles; the axes read "scattering angle". The pixels, uniform in `wavelength * k`, are
+  stretched towards 90 degrees, where the plot ends; evanescent beams are not drawn. Patterns in `1/Å` are images of
+  their grid as before, and 1-D profiles in angular units (azimuthal averages, CTF profiles) stay on their grid of
+  `wavelength * k`, labelled `k` ([PR #676](https://github.com/abTEM/abTEM/pull/676))
 
 Features:
 
@@ -48,9 +54,10 @@ Features:
   `wavelength * k`. With `"exact"`, detector limits and offsets, `PixelatedDetector(max_angle=...)`, `crop`,
   `downsample` and `diffraction_patterns` angles, aperture cutoffs (also of `Probe` and PRISM), the PRISM-EELS
   `collection_angle` and the radial bins of polar detectors, which are then uniform in the angle, are scattering
-  angles, and a detector without an outer limit counts the propagating beams only. The axes of patterns stay
-  uniform in `wavelength * k` and are labelled so; `DiffractionPatterns.scattering_angles()` returns the angle of every
-  pixel (NaN for evanescent beams). The CTF, its envelopes, the PRISM blend angle and core-loss momentum transfer
+  angles, and a detector without an outer limit counts the propagating beams only. Patterns stay on their grid,
+  uniform in `wavelength * k`, and in angular units are drawn on their scattering angles (see above);
+  `DiffractionPatterns.scattering_angles()` returns the angle of every pixel (NaN for evanescent beams). The CTF,
+  its envelopes, the PRISM blend angle and core-loss momentum transfer
   stay paraxial ([Issue #623](https://github.com/abTEM/abTEM/issues/623), [PR #625](https://github.com/abTEM/abTEM/pull/625))
 - With `abtem.config["angles"] = "exact"`, an offset detector (`offset` of the annular, segmented, flexible and spectral
   annular detectors) is centred on the direction at the angle `hypot(*offset)` from the optical axis, and its limits,
