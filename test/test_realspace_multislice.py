@@ -1,10 +1,25 @@
+import os
+from pathlib import Path
+
 import ase
 import ase.build
 import numpy as np
 import pytest
-from utils import devices, gpu, requires_gpu, to_host_array
+from utils import (
+    devices,
+    gpu,
+    requires_gpu,
+    skip_float64_on_single_precision_arrays,
+    to_host_array,
+)
 
 import abtem
+from abtem.core.energy import energy2wavelength
+from abtem.finite_difference import (
+    _series_prefactor,
+    full_series,
+    propagator_taylor_series,
+)
 from abtem.multislice import FourierMultislice, RealSpaceMultislice
 
 # Suppress Numba performance warnings during tests
@@ -160,8 +175,11 @@ class TestFourierMultislice:
         # - transpose=True is P then t, so P (t_n P ... t_1 P) = t_0 P (t_n P ...)
         #   with t_0 = 1: the transposed run with a trailing vacuum slice is the
         #   plain run.
-        # Measured: <= 2.4e-7 and 0 against the 1e-6 bound; ignoring the flag
-        # gives 4.1e-2 and 1.4e-3.
+        # Measured: the conjugate difference is <= 2.4e-7 on every device, against the
+        # 1e-6 bound. The transpose difference is 0 on the CPU, and on a GPU in float32
+        # at most 4.8e-7 (A100), 1.4e-6 (MI250X) and 1.4e-6 (Radeon 8050S), since the
+        # transposed run does one more FFT round trip than the plain run; its bound is
+        # 3e-6. Ignoring either flag gives 4.1e-2 and 1.4e-3.
         rng = np.random.default_rng(0)
         array = 10 * rng.random((3, 32, 28)).astype(np.float32)
         vacuum = np.zeros_like(array[:1])
@@ -192,7 +210,7 @@ class TestFourierMultislice:
                 run(np.concatenate([array, vacuum]), order=order, transpose=True),
                 plain,
                 rtol=0,
-                atol=1e-6,
+                atol=3e-6,
                 err_msg=f"transpose, order {order}",
             )
 
@@ -241,6 +259,99 @@ class TestRealSpaceMultislice:
         # the exponential series needs more than 3 terms
         with pytest.raises(NotConvergedError, match="in 3terms"):
             run(RealSpaceMultislice(max_terms=3))
+
+
+class TestOperatorSeries:
+    """The per-slice operator series on a plane-wave eigenstate.
+
+    The Laplacian of a plane wave is a number, so the series can be compared with
+    the exact forward wavenumber offset without a finite-difference stencil. The
+    functions are plain arithmetic on the arrays they are given, so the tests are
+    not parametrised over devices.
+    """
+
+    wavelength = energy2wavelength(30e3)
+    K = 2 * np.pi / wavelength
+    thickness = 0.2
+
+    def series_offset(self, function, order, laplacian, potential):
+        # per-slice phase rate (rad / Angstrom), the series divided by i * thickness
+        wave = np.ones(1, dtype=complex)
+        args = (wave, lambda w: laplacian * w, np.full(1, potential))
+        if function is full_series:
+            result = function(*args, order, self.wavelength, self.thickness)
+        else:
+            result = function(wave, order, *args[1:], self.wavelength, self.thickness)
+        return (result / (1j * self.thickness))[0].real
+
+    @pytest.mark.parametrize(
+        "function, sine_angle, potential",
+        [
+            (full_series, 0.3, 0.0),
+            (full_series, 0.3, 1.5),
+            (full_series, 0.0, 1.5),
+            (propagator_taylor_series, 0.3, 0.0),
+        ],
+    )
+    def test_error_falls_with_every_order_up_to_six(
+        self, function, sine_angle, potential
+    ):
+        # K (sqrt(1 + 2C / K) - 1) with C = Laplacian / (2K) + potential. The
+        # propagator scope expands only the Laplacian part. Measured relative
+        # errors for the 300 mrad vacuum case, orders 1 to 6: 2.2e-2, 9.9e-4,
+        # 5.4e-5, 3.3e-6, 2.2e-7, 1.5e-8; each order gains at least 14x, against
+        # the asserted 5x. Coefficients that are not the binomial ones stall the
+        # error, for example a geometric series at 1.2e-5 from order 4 on.
+        laplacian = -((self.K * np.sin(sine_angle)) ** 2)
+        c_laplacian = laplacian / (2 * self.K)
+        c_total = c_laplacian + potential
+        if function is full_series:
+            exact = self.K * (np.sqrt(1 + 2 * c_total / self.K) - 1)
+        else:
+            exact = self.K * (np.sqrt(1 + 2 * c_laplacian / self.K) - 1) + potential
+        errors = [
+            abs(self.series_offset(function, n, laplacian, potential) - exact)
+            for n in range(1, 7)
+        ]
+        for lower, higher in zip(errors[:-1], errors[1:]):
+            assert higher < lower / 5, errors
+        assert errors[-1] < 1e-7 * abs(exact), errors
+
+    @pytest.mark.parametrize("energy", [30e3, 200e3])
+    def test_coefficients_are_the_binomial_ones(self, energy):
+        # coefficient of C^i in K (sqrt(1 + 2C / K) - 1), times K^(i - 1)
+        wavelength = energy2wavelength(energy)
+        k = 2 * np.pi / wavelength
+        binomial = {2: -1 / 2, 3: 1 / 2, 4: -5 / 8, 5: 7 / 8, 6: -21 / 16}
+        for i, coefficient in binomial.items():
+            np.testing.assert_allclose(
+                _series_prefactor(i, wavelength) * k ** (i - 1),
+                coefficient,
+                rtol=1e-12,
+            )
+
+    @pytest.mark.parametrize(
+        "potential, offsets",
+        [
+            (0.0, (-3.931207462702469, -4.017037704469395, -4.020785576069488)),
+            (1.5, (-2.431207462702469, -2.464034557479313, -2.4649210455047244)),
+        ],
+    )
+    def test_orders_one_to_three_of_full_series_are_unchanged(self, potential, offsets):
+        # 300 mrad plane wave at 30 keV. The coefficients of orders 1 to 3 are
+        # 1, -1/(2K), 1/(2K^2), so these hard-coded values do not depend on the
+        # coefficients of the higher orders.
+        laplacian = -((self.K * np.sin(0.3)) ** 2)
+        for order, offset in enumerate(offsets, start=1):
+            result = self.series_offset(full_series, order, laplacian, potential)
+            np.testing.assert_allclose(result, offset, rtol=1e-13)
+
+    def test_orders_one_to_three_of_propagator_series_are_unchanged(self):
+        laplacian = -((self.K * np.sin(0.3)) ** 2)
+        offsets = (-2.431207462702469, -2.5170377044693955, -2.520785576069488)
+        for order, offset in enumerate(offsets, start=1):
+            result = self.series_offset(propagator_taylor_series, order, laplacian, 1.5)
+            np.testing.assert_allclose(result, offset, rtol=1e-13)
 
 
 class TestOutputShapes:
@@ -429,11 +540,24 @@ class TestBackscattering:
         # relative between the two routes; another detector or the backscattered
         # waves would differ by order 1.
         for detector, measurement in zip(detectors, measurements):
+            actual = to_host_array(measurement.array)
+            expected = to_host_array(detector.detect(transmitted).array)
+            atol = 1e-12
+            if test_system["device"] != "cpu":
+                # The two routes Fourier transform the exit wave separately, and
+                # float32 rounding of an FFT is an error relative to the
+                # strongest amplitude, not to each pixel: a pixel of intensity
+                # 1e-6 in a pattern reaching down to 1e-19 can differ by 1e-5
+                # relative (Metal, 3 of 31768 pixels). Its intensity error is at
+                # most 2 sqrt(I) * eps * sqrt(max I) <= 2 eps max I, so scale
+                # atol to the peak, with a margin of 10 for the FFT's error growth.
+                eps = np.finfo(np.float32).eps
+                atol = max(atol, 20 * eps * np.abs(expected).max())
             np.testing.assert_allclose(
-                to_host_array(measurement.array),
-                to_host_array(detector.detect(transmitted).array),
+                actual,
+                expected,
                 rtol=1e-5,
-                atol=1e-12,
+                atol=atol,
                 err_msg=type(detector).__name__,
             )
 
@@ -491,11 +615,7 @@ class TestBackscatteringEnsemble:
     def test_frozen_phonons(self, num_configs, slices_per_cell, scan, lazy, device):
         atoms = ase.build.bulk("Si", cubic=True)
         frozen_phonons = abtem.FrozenPhonons(atoms, num_configs, sigmas=0.1, seed=1)
-        kwargs = dict(
-            gpts=(24, 20),
-            slice_thickness=atoms.cell[2, 2] / slices_per_cell,
-            exit_planes=1,
-        )
+        kwargs = dict(gpts=(24, 20), num_slices=slices_per_cell, exit_planes=1)
 
         with abtem.config.set({"device": device}):
             members = [
@@ -694,10 +814,7 @@ class TestFullExpansionChunking:
         displaced = list(abtem.FrozenPhonons(atoms, 1, sigmas=0.1, seed=1))[0]
         with abtem.config.set({"device": device}):
             potential = abtem.Potential(
-                displaced * (1, 1, 3),
-                gpts=(24, 20),
-                slice_thickness=atoms.cell[2, 2],
-                exit_planes=1,
+                displaced * (1, 1, 3), gpts=(24, 20), num_slices=3, exit_planes=1
             )
             transmitted, backscattered = _multislice_arrays(potential, lazy)
             (alone,) = _multislice_arrays(potential, lazy, backscattered=False)
@@ -713,7 +830,7 @@ class TestFullExpansionChunking:
         slab.cell[2, 2] = 3 * atoms.cell[2, 2]
         with abtem.config.set({"device": device}):
             potential = abtem.Potential(
-                slab, gpts=(24, 20), slice_thickness=atoms.cell[2, 2] / 3, exit_planes=1
+                slab, gpts=(24, 20), num_slices=9, exit_planes=1
             )
             transmitted, backscattered = _multislice_arrays(potential, False)
             (alone,) = _multislice_arrays(potential, False, backscattered=False)
@@ -851,6 +968,26 @@ class TestStencilNumericalAccuracy:
             err_msg=f"Stencil mismatch at accuracy={accuracy} on {device}",
         )
 
+    @devices
+    @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+    def test_stencil_of_an_empty_batch_is_empty(self, device, dtype):
+        """Lazy waves sliced to no positions reach the stencil with a batch of 0,
+        for which a GPU launch would have a grid of depth 0."""
+        from abtem.core.backend import get_array_module
+        from abtem.finite_difference import _laplace_operator_stencil
+
+        if dtype == np.complex128:
+            skip_float64_on_single_precision_arrays(device)
+        xp = get_array_module(device)
+        stencil = _laplace_operator_stencil(
+            4, 1.0, mode="wrap", dtype=dtype, device=device
+        )
+
+        result = stencil(xp.zeros((0, 2, 36, 28), dtype=dtype))
+
+        assert result.shape == (0, 2, 36, 28)
+        assert result.dtype == dtype
+
     @requires_gpu
     def test_gpu_stencil_rejects_non_complex_dtype(self):
         """The raw GPU kernel only ships complex specializations; a real array
@@ -870,6 +1007,64 @@ class TestStencilNumericalAccuracy:
         with pytest.raises(TypeError, match="complex64 or complex128"):
             stencil(cp.ones((8, 8), dtype=cp.float32))
 
+    def test_cpu_stencil_survives_concurrent_launches_from_threads(self):
+        """dask's threaded scheduler calls the stencil from several threads at once.
+        Numba's workqueue threading layer, the only one on many macOS installations,
+        aborts the process on concurrent launches of a parallel kernel, so the
+        launches take turns."""
+        import subprocess
+        import sys
+
+        code = (
+            "import threading\n"
+            "import numpy as np\n"
+            "from abtem.finite_difference import _laplace_operator_stencil\n"
+            "stencil = _laplace_operator_stencil(\n"
+            "    4, 1.0 + 0.5j, mode='wrap', dtype=np.complex64\n"
+            ")\n"
+            "a = np.ones((4, 128, 128), np.complex64)\n"
+            "stencil(a)\n"
+            "barrier = threading.Barrier(8)\n"
+            "def work():\n"
+            "    barrier.wait()\n"
+            "    for _ in range(40):\n"
+            "        stencil(a)\n"
+            "threads = [threading.Thread(target=work) for _ in range(8)]\n"
+            "[t.start() for t in threads]\n"
+            "[t.join() for t in threads]\n"
+        )
+        env = {**os.environ, "NUMBA_THREADING_LAYER": "workqueue"}
+        env["PYTHONPATH"] = os.pathsep.join(
+            [str(Path(abtem.__file__).parents[1])]
+            + [p for p in [env.get("PYTHONPATH")] if p]
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        assert result.returncode == 0, result.stderr[-1000:]
+
+    @pytest.mark.parametrize(
+        "layer, needs_lock", [("workqueue", True), ("omp", False), ("tbb", False)]
+    )
+    def test_cpu_stencil_takes_turns_only_under_the_workqueue_layer(
+        self, layer, needs_lock, monkeypatch
+    ):
+        """The threadsafe layers keep their concurrent launches."""
+        import numba
+
+        import abtem.finite_difference as finite_difference
+
+        monkeypatch.setattr(finite_difference, "_cpu_stencil_needs_lock", None)
+        monkeypatch.setattr(numba, "threading_layer", lambda: layer)
+        stencil = finite_difference._laplace_operator_stencil(
+            4, 1.0, mode="wrap", dtype=np.complex64
+        )
+        stencil(np.ones((2, 16, 16), np.complex64))
+        assert finite_difference._cpu_stencil_needs_lock is needs_lock
 
 def test_realspace_multislice_non_orthogonal():
     """The real-space (finite-difference) multislice on a non-orthogonal grid must

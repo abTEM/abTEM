@@ -1,0 +1,183 @@
+"""Code paths added to dev that a skewed (non-orthogonal) in-plane cell can reach:
+each is either skew-aware or refuses the cell with a NotImplementedError, never
+silently computing on the Cartesian axes."""
+
+import numpy as np
+import pytest
+from ase import Atoms
+
+import abtem
+from abtem.core.backend import asnumpy
+from abtem.core.energy import energy2wavelength
+from abtem.core.grid import Grid
+from abtem.inelastic.core_loss import SubshellTransitions
+from abtem.multislice import (
+    _apply_tilt_to_free_space_propagator_array,
+    _tilted_exact_free_space_propagator_array,
+)
+
+from utils import gpu
+
+A, C = 2.46, 3.0
+CELL_2D = np.array(
+    [[A, 0.0], [A * np.cos(np.deg2rad(60)), A * np.sin(np.deg2rad(60))]]
+)
+
+
+def _hexagonal_potential(gpts=(32, 32), **kwargs):
+    cell = np.zeros((3, 3))
+    cell[:2, :2] = CELL_2D
+    cell[2, 2] = C
+    atoms = Atoms("C", cell=cell, pbc=True, positions=[(0.3, 0.2, 1.0)]) * (3, 3, 1)
+    return abtem.Potential(atoms, gpts=gpts, slice_thickness=C, **kwargs)
+
+
+def _skew_grid(gpts=(32, 32)):
+    cell = CELL_2D * 3
+    grid = Grid(gpts=gpts, extent=tuple(np.linalg.norm(cell, axis=1)), cell=cell)
+    assert not grid.is_orthogonal
+    return grid, cell
+
+
+@pytest.mark.parametrize("device", ["cpu", gpu])
+def test_paraxial_tilt_translates_by_the_physical_frequency_on_a_skewed_grid(device):
+    grid, cell = _skew_grid()
+    tilt, thickness = (2.0, -3.0), 10.0
+
+    array = np.ones((1,) + grid.gpts, dtype=np.complex64)
+    actual = _apply_tilt_to_free_space_propagator_array(
+        array, grid.sampling, thickness, tilt, cell=cell
+    )
+
+    kx, ky = grid.k_components(np)
+    phase = -2 * np.pi * thickness * (
+        kx * np.tan(tilt[0] / 1e3) + ky * np.tan(tilt[1] / 1e3)
+    )
+    np.testing.assert_allclose(asnumpy(actual)[0], np.exp(1j * phase), atol=1e-5)
+
+    # not the factor of the pixel axes
+    orthogonal = _apply_tilt_to_free_space_propagator_array(
+        array, grid.sampling, thickness, tilt
+    )
+    assert np.abs(asnumpy(orthogonal)[0] - np.exp(1j * phase)).max() > 1e-3
+
+
+def test_exact_tilted_propagator_follows_the_reciprocal_metric_on_a_skewed_grid():
+    grid, cell = _skew_grid()
+    energy, thickness, tilt = 100e3, 5.0, np.array([[1.5, 0.5]])
+
+    actual = _tilted_exact_free_space_propagator_array(
+        thickness, grid.gpts, grid.sampling, energy, tilt, "cpu", cell=cell
+    )[0]
+
+    wavelength = energy2wavelength(energy)
+    K = 1 / wavelength
+    tan = np.tan(tilt[0] / 1e3)
+    norm = np.sqrt(1 + (tan**2).sum())
+    ktx, kty, kzt = K * tan[0] / norm, K * tan[1] / norm, K / norm
+    kx, ky = grid.k_components(np)
+    kz = np.sqrt(K**2 - (kx + ktx) ** 2 - (ky + kty) ** 2)
+    expected = np.exp(2j * np.pi * thickness * (kz - kzt))
+    np.testing.assert_allclose(actual, expected, atol=2e-4)
+
+
+def test_tilted_multislice_on_a_skewed_grid_is_not_the_orthogonal_one():
+    potential = _hexagonal_potential().build(lazy=False)
+    assert not potential.grid.is_orthogonal
+    waves = {}
+    for tilt in [(0.0, 0.0), (10.0, 6.0)]:
+        wave = abtem.PlaneWave(energy=100e3, tilt=tilt).multislice(potential)
+        waves[tilt] = asnumpy(wave.compute().array)
+    # tilting changes the exit wave (a tilt that was dropped would not)
+    assert np.abs(waves[(10.0, 6.0)] - waves[(0.0, 0.0)]).max() > 1e-3
+
+
+def test_crop_refuses_a_skewed_grid():
+    potential = _hexagonal_potential().build(lazy=False)
+    waves = abtem.PlaneWave(energy=100e3).multislice(potential).compute()
+    assert waves.grid.cell is not None
+
+    with pytest.raises(NotImplementedError, match="skewed"):
+        waves.crop((5.0, 5.0), centered=True)
+    with pytest.raises(NotImplementedError, match="skewed"):
+        waves.window("hann", margin=1.0)
+    # a window without a margin is a taper along the lattice axes
+    assert waves.window("hann").array.shape == waves.array.shape
+
+
+def test_core_loss_refuses_a_skewed_grid():
+    potential = _hexagonal_potential()
+    probe = abtem.Probe(energy=100e3, semiangle_cutoff=20)
+    transition_potential = SubshellTransitions(
+        Z=6, n=1, l=0, xc="PBE", order=1, epsilon=10
+    )
+    with pytest.raises(NotImplementedError, match="skewed"):
+        probe.transition_potential_scan(potential, transition_potential)
+
+
+def test_compressed_prism_refuses_a_skewed_grid():
+    potential = _hexagonal_potential()
+    s_matrix = abtem.SMatrix(
+        energy=100e3,
+        semiangle_cutoff=20,
+        potential=potential,
+        interpolation=2,
+        downsample=False,
+        upsample=True,
+    )
+    with pytest.raises(NotImplementedError, match="skewed"):
+        s_matrix.reduce(scan=(0.0, 0.0))
+    with pytest.raises(NotImplementedError, match="skewed"):
+        s_matrix.build()
+
+
+def _gaussian_patterns(cell):
+    """Diffraction patterns of a skewed cell holding one centred Gaussian blob."""
+    gpts = (48, 48)
+    extent = tuple(np.linalg.norm(cell, axis=1))
+    grid = Grid(gpts=gpts, extent=extent, cell=cell)
+    kx, ky = grid.k_components(np)
+    wavelength = energy2wavelength(100e3)
+    alpha = np.sqrt(kx**2 + ky**2) * wavelength * 1e3
+    array = np.exp(-((alpha / 25.0) ** 2)).astype(np.float32)
+    dp = abtem.measurements.DiffractionPatterns(
+        array,
+        sampling=grid.sampling,
+        fftshift=False,
+        metadata={"energy": 100e3, "cell": tuple(map(tuple, cell))},
+    )
+    return dp, alpha
+
+
+def sensitivity(alpha):
+    return 0.2 + 0.8 * np.clip(alpha / 60.0, 0.0, 1.0)
+
+
+def test_detector_sensitivity_uses_the_physical_angle_on_a_skewed_grid():
+    cell = CELL_2D * 3
+    dp, alpha = _gaussian_patterns(cell)
+    inner, outer = 10.0, 50.0
+
+    inside = (alpha >= inner) & (alpha < outer)
+    expected = np.sum(dp.array * np.where(inside, sensitivity(alpha), 0.0))
+
+    actual = dp.integrate_radial(inner, outer, sensitivity=sensitivity).array
+    np.testing.assert_allclose(actual, expected, rtol=2e-5)
+
+    binned = dp.polar_binning(2, 1, inner, outer, sensitivity=sensitivity)
+    edges = np.linspace(inner, outer, 3)
+    expected_bins = [
+        np.sum(
+            dp.array
+            * np.where((alpha >= lo) & (alpha < hi), sensitivity(alpha), 0.0)
+        )
+        for lo, hi in zip(edges[:-1], edges[1:])
+    ]
+    np.testing.assert_allclose(
+        np.ravel(binned.array), expected_bins, rtol=2e-5
+    )
+
+    # the region of the detector is its efficiency [%]
+    detector = abtem.AnnularDetector(inner, outer, sensitivity=sensitivity)
+    region = detector.get_detector_region(dp, fftshift=False).array / 100.0
+    np.testing.assert_allclose(np.sum(dp.array * region), expected, rtol=2e-5)
