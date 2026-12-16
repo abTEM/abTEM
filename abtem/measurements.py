@@ -1697,8 +1697,12 @@ class _BaseMeasurement2D(BaseMeasurements):
             atom). Default is (0, 0).
         end : two float, Atom, optional
             Ending position of the line [Å] (alternatively taken from a selected atom).
-            Default is (0, y extent): the default line runs along y across the
-            whole image.
+            Default is (0, y extent) in Cartesian coordinates (with `fractional`,
+            (0, 1) in fractional coordinates): the default line runs along y across
+            the whole image. On a skewed cell Cartesian y is not along the second
+            lattice vector a2, so the default line is then not along a2 and may
+            leave the cell; give `end` explicitly (or use `fractional=True`, where
+            (0, 1) is the end of a2) for a line along a lattice direction.
         sampling : float
             Sampling of grid points along the line [1 / Å].
         gpts : int
@@ -1716,7 +1720,8 @@ class _BaseMeasurement2D(BaseMeasurements):
             Sets whether the ending position is included or not.
         fractional : bool
             If True, use fractional coordinates with respect to the extent of the
-            measurement.
+            measurement. On a skewed cell, the coordinates are fractions of the
+            lattice vectors a1 and a2, i.e. Cartesian = u * a1 + v * a2.
 
         Returns
         -------
@@ -3069,9 +3074,10 @@ class _BaseMeasurement1D(BaseMeasurements):
 
         Returns
         -------
-        artist : matplotlib.lines.Line2D or matplotlib.patches.Rectangle
+        artist : matplotlib.lines.Line2D or matplotlib.patches.Rectangle or None
             The plotted line, or, if `width` is nonzero, the rectangle indicating the
-            averaging width.
+            averaging width. None if `ax` is a Visualization: the line is then added
+            to its panels and no single artist is returned.
         """
         if not all(key in self.metadata for key in ("start", "end")):
             raise RuntimeError(

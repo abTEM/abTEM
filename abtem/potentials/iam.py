@@ -491,7 +491,12 @@ class BaseField(Ensemble, HasGrid2DMixin, EqualityMixin, CopyMixin, metaclass=AB
             When `projected` is False, a depth coordinate may be added, `(x, y, z)`
             (default `z` is 0.).
         end : two or three float, Atom, optional
-            Ending position of the line [Å]. See `start`.
+            Ending position of the line [Å]. See `start`. Default is `(0, extent[1])`
+            in Cartesian coordinates (with `fractional`, `(0, 1)`): a line along y
+            across the whole potential. On a skewed cell Cartesian y is not along
+            the second lattice vector a2, so the default line is then not along a2
+            and may leave the cell; give `end` explicitly (or use
+            `fractional=True`, where `(0, 1)` is the end of a2).
         sampling : float, optional
             Sampling of grid points along the line [Å].
         gpts : int, optional
@@ -508,7 +513,8 @@ class BaseField(Ensemble, HasGrid2DMixin, EqualityMixin, CopyMixin, metaclass=AB
             Sets whether the ending position is included or not.
         fractional : bool
             If True, use fractional coordinates with respect to the lateral extent
-            (and, if `projected` is False, the thickness) of the potential.
+            (and, if `projected` is False, the thickness) of the potential. On a
+            skewed cell they are fractions of the lattice vectors a1 and a2.
         projected : bool, optional
             If True (default), interpolate the projected (thickness-summed)
             potential; `start` and `end` are lateral positions. If False, interpolate
