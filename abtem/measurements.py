@@ -5002,6 +5002,19 @@ class DiffractionPatterns(_BaseMeasurement2D):
         kwargs = self._copy_kwargs(exclude=("array",))
         kwargs["sampling"] = sampling
         kwargs["array"] = array
+        cell = self.metadata.get("cell", None)
+        if cell is not None:
+            # The pixel step of a skewed pattern is the reciprocal lattice vector
+            # b_i of its cell, so scaling it by s'_i / s_i scales the cell row a_i
+            # by the inverse.
+            factors = np.array(self.sampling, dtype=float) / np.array(
+                sampling, dtype=float
+            )
+            cell = np.asarray(cell, dtype=float) * factors[:, None]
+            kwargs["metadata"] = {
+                **kwargs["metadata"],
+                "cell": tuple(tuple(float(x) for x in row) for row in cell),
+            }
         return self.__class__(**kwargs)
 
     def _check_integration_limits(self, inner: float, outer: float):

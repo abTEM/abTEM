@@ -200,3 +200,54 @@ def test_bloch_cbed_refuses_a_skewed_probe_grid():
         bloch_waves.calculate_cbed_patterns(skewed, 10.0)
     # the orthogonal probe is not refused
     bloch_waves.calculate_cbed_patterns(probe, 10.0)
+
+
+UNEQUAL_CELL = np.array([[7.0, 0.0], [11.0 * np.cos(np.deg2rad(70)), 11.0 * np.sin(np.deg2rad(70))]])
+
+
+def _numpy_alpha(shape, cell, steps):
+    """Scattering angle [mrad] of each fftshifted pixel from h1 b1 + h2 b2, the
+    pixel step being `steps` times the reciprocal vectors of `cell`."""
+    b = np.linalg.inv(cell).T * np.asarray(steps)[:, None]
+    h1 = np.fft.fftshift(np.fft.fftfreq(shape[0], 1 / shape[0]))
+    h2 = np.fft.fftshift(np.fft.fftfreq(shape[1], 1 / shape[1]))
+    k = h1[:, None, None] * b[0] + h2[None, :, None] * b[1]
+    return np.linalg.norm(k, axis=-1) * energy2wavelength(100e3) * 1e3
+
+
+@pytest.mark.parametrize("device", ["cpu", gpu])
+@pytest.mark.parametrize(
+    "kwargs, steps",
+    [({"gpts": (96, 72)}, (0.5, 2 / 3)), ({"sampling": (0.02, 0.05)}, None)],
+)
+def test_interpolate_rescales_the_cell_of_skewed_patterns(device, kwargs, steps):
+    cell = UNEQUAL_CELL
+    assert abs(np.linalg.norm(cell[0]) - np.linalg.norm(cell[1])) > 1
+    grid = Grid(gpts=(48, 48), extent=tuple(np.linalg.norm(cell, axis=1)), cell=cell)
+    kx, ky = grid.k_components(np)
+    wavelength = energy2wavelength(100e3)
+    alpha = np.sqrt(kx**2 + ky**2) * wavelength * 1e3
+    dp = abtem.measurements.DiffractionPatterns(
+        np.exp(-((alpha / 25.0) ** 2)).astype(np.float32),
+        sampling=grid.sampling,
+        fftshift=False,
+        metadata={"energy": 100e3, "cell": tuple(map(tuple, cell))},
+    )
+    if device != "cpu":
+        dp = dp.to_gpu()
+
+    new = dp.interpolate(**kwargs)
+    if steps is None:
+        steps = np.array(new.sampling) / np.array(dp.sampling)
+    expected_cell = cell / np.asarray(steps)[:, None]
+    np.testing.assert_allclose(new.metadata["cell"], expected_cell, rtol=1e-12)
+
+    # the radial integral uses the physical angle of every pixel
+    inner, outer = 10.0, 40.0
+    alpha_new = _numpy_alpha(new.shape[-2:], cell, steps)
+    array = asnumpy(new.to_cpu().array)
+    if not new.fftshift:
+        array = np.fft.fftshift(array, axes=(-2, -1))
+    expected = np.sum(array * ((alpha_new >= inner) & (alpha_new < outer)))
+    actual = new.integrate_radial(inner, outer).array
+    np.testing.assert_allclose(asnumpy(actual), expected, rtol=1e-5)
