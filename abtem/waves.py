@@ -231,6 +231,20 @@ def _prebuild_reused_potential(
     return potential
 
 
+def _refuse_skewed_core_loss(*objects) -> None:
+    """The transition potentials, the sites and the scattered waves of the core-loss
+    algorithms are built on the Cartesian axes; refuse a skewed grid rather than
+    compute on an orthogonal one."""
+    for obj in objects:
+        grid = getattr(obj, "grid", None)
+        if grid is not None and grid.cell is not None:
+            raise NotImplementedError(
+                "Core-loss (transition potential) calculations are not supported "
+                "on a non-orthogonal (skewed) grid. Build the potential with "
+                "non_orthogonal=False to use an orthogonalised supercell."
+            )
+
+
 def _refuse_unsupported_core_loss_options(multislice_func_kwargs: dict):
     # Refused before any wave function is built or a graph is made: a check in the
     # per-chunk driver alone would fail only at compute time, inside a dask
@@ -352,7 +366,14 @@ class BaseWaves(HasGrid2DMixin, HasAcceleratorMixin):
     def antialias_valid_gpts(self) -> tuple[int, int]:
         """The number of grid points along the x and y direction in the simulation grid
         for the largest rectangle that fits within antialiasing cutoff scattering
-        angle."""
+        angle.
+
+        On a skewed grid (see `cell`) the grid points span a parallelogram in
+        reciprocal space, not a rectangle, so this count is that of the pixel axes
+        scaled to fit the cutoff circle in each of them separately: the corners of
+        the region can lie beyond the cutoff circle, where the antialiasing
+        aperture is zero. Use `antialias_cutoff_gpts` or the radial cutoff
+        angle for an isotropic limit there."""
         cutoff_gpts = self.antialias_cutoff_gpts
         valid_gpts = (
             safe_floor_int(cutoff_gpts[0] / np.sqrt(2)),
@@ -404,7 +425,10 @@ class BaseWaves(HasGrid2DMixin, HasAcceleratorMixin):
     @property
     def rectangle_cutoff_angles(self) -> tuple[float, float]:
         """Scattering angles corresponding to the sides of the largest rectangle within
-        the antialias cutoff [mrad]."""
+        the antialias cutoff [mrad].
+
+        On a skewed grid these are the angles of the pixel axes of the region of
+        `antialias_valid_gpts`, whose corners can exceed the cutoff circle."""
         return (
             self.antialias_valid_gpts[0] // 2 * self.angular_sampling[0],
             self.antialias_valid_gpts[1] // 2 * self.angular_sampling[1],
@@ -701,6 +725,16 @@ def _window_taper(window, shape, array):
     return taper
 
 
+def _extent_from_cell(extent, gpts, sampling, cell):
+    """The extent of a grid given by its skewed `cell`: the lattice vector lengths,
+    unless an extent or a sampling is given. Without `gpts` the grid is left
+    undefined, to be matched to another one."""
+    if cell is None or extent is not None or sampling is not None or gpts is None:
+        return extent
+    lengths = np.linalg.norm(np.asarray(cell, dtype=float), axis=1)
+    return (float(lengths[0]), float(lengths[1]))
+
+
 class Waves(BaseWaves, ArrayObject):
     """Waves define a batch of arbitrary 2D wave functions defined by a complex array.
 
@@ -727,6 +761,16 @@ class Waves(BaseWaves, ArrayObject):
     metadata : dict
         A dictionary defining wave function metadata. All items will be added to the
         metadata of measurements derived from the waves.
+    cell : array_like of shape (2, 2), optional
+        Real-space in-plane cell [Å] of a non-orthogonal (skewed) grid, the rows
+        being the lattice vectors a1 and a2. Pixel (i, j) sits at
+        i a1 / n1 + j a2 / n2, so the pixel axes follow the lattice vectors and
+        `extent` is their lengths (|a1|, |a2|), which it takes by default when
+        neither `extent` nor `sampling` is given. Frequencies and scattering
+        angles follow the reciprocal lattice, h1 b1 + h2 b2. Default is None, an
+        orthogonal grid. Waves of a skewed grid cannot be cropped (`crop`,
+        windows with a margin) and have no compressed PRISM, core-loss or
+        PRISM-EELS simulation.
     """
 
     _base_dims = 2
@@ -744,6 +788,7 @@ class Waves(BaseWaves, ArrayObject):
         reciprocal_space: bool = False,
         ensemble_axes_metadata: Optional[list[AxisMetadata]] = None,
         metadata: Optional[dict] = None,
+        cell: Optional[np.ndarray] = None,
     ):
         from abtem.core.axes import EnergyAxis
 
@@ -760,11 +805,17 @@ class Waves(BaseWaves, ArrayObject):
             ensemble_axes_metadata = [energy_axis] + list(ensemble_axes_metadata)
             energy = None  # energy stored in ensemble axis, not accelerator
 
+        extent = _extent_from_cell(extent, array.shape[-2:], sampling, cell)
+
         if sampling is not None and extent is not None:
             extent = None
 
         self._grid = Grid(
-            extent=extent, gpts=array.shape[-2:], sampling=sampling, lock_gpts=True
+            extent=extent,
+            gpts=array.shape[-2:],
+            sampling=sampling,
+            lock_gpts=True,
+            cell=cell,
         )
         self._accelerator = Accelerator(energy=energy)
         self._reciprocal_space = reciprocal_space
@@ -855,6 +906,13 @@ class Waves(BaseWaves, ArrayObject):
         if self.energy is not None:
             self._metadata["energy"] = self.energy
         self._metadata["reciprocal_space"] = self.reciprocal_space
+        cell = self.grid.cell
+        if cell is not None:
+            # the grid cell takes precedence so a non-orthogonal cell stays consistent
+            # with the grid (and overrides any stale cell carried in the metadata)
+            self._metadata["cell"] = tuple(map(tuple, cell.tolist()))
+        else:
+            self._metadata.pop("cell", None)
         return self._metadata
 
     @property
@@ -948,6 +1006,7 @@ class Waves(BaseWaves, ArrayObject):
 
         energy = metadata.get("energy")
         reciprocal_space = metadata.get("reciprocal_space", False)
+        cell = metadata.get("cell", None)
 
         x_axis, y_axis = axes_metadata[-2], axes_metadata[-1]
 
@@ -963,6 +1022,7 @@ class Waves(BaseWaves, ArrayObject):
             reciprocal_space=reciprocal_space,
             ensemble_axes_metadata=axes_metadata[:-2],
             metadata=metadata,
+            cell=None if cell is None else np.array(cell, dtype=float),
         )
 
     def _as_diffraction_patterns(self) -> DiffractionPatterns:
@@ -1134,6 +1194,9 @@ class Waves(BaseWaves, ArrayObject):
 
         kwargs = self._copy_kwargs(exclude=("array", "extent"))
         kwargs["array"] = array
+        if self.grid.cell is not None:
+            # each lattice vector spans as many tiles as its axis has repetitions
+            kwargs["cell"] = self.grid.cell * np.array(repetitions)[:, None]
 
         if renormalize:
             # A Python scalar, not a NumPy one and not a 0-d array: under NEP 50
@@ -1173,6 +1236,14 @@ class Waves(BaseWaves, ArrayObject):
         """
         if self.reciprocal_space:
             raise NotImplementedError("crop can only be applied in real space")
+
+        if self.grid.cell is not None:
+            raise NotImplementedError(
+                "crop is not supported on a non-orthogonal (skewed) grid: a "
+                "rectangle of the Cartesian extent is not a region of the "
+                "lattice-aligned pixels, and cropping the pixels leaves the "
+                "cell of the waves inconsistent with their extent."
+            )
 
         if centered and offset != (0.0, 0.0):
             raise ValueError("offset is not used when centered is True")
@@ -2144,6 +2215,7 @@ class Waves(BaseWaves, ArrayObject):
         _refuse_unsupported_core_loss_options(multislice_func_kwargs)
 
         potential = validate_potential(potential, self)
+        _refuse_skewed_core_loss(self, potential)
 
         # Resolve sites from the potential's atoms before it is potentially
         # pre-built into a bare PotentialArray below, which carries no atoms
@@ -2713,6 +2785,7 @@ class WavesBuilder(BaseWaves, Ensemble, CopyMixin, EqualityMixin):
             reciprocal_space=False,
             metadata=self.metadata,
             ensemble_axes_metadata=self.ensemble_axes_metadata,
+            cell=self.cell,
         )
 
         waves = reduce_ensemble(waves)
@@ -2748,6 +2821,16 @@ class PlaneWave(WavesBuilder):
     device : str, optional
         The wave functions are stored on this device ('cpu' or 'gpu'). The default is
         determined by the user configuration.
+    cell : array_like of shape (2, 2), optional
+        Real-space in-plane cell [Å] of a non-orthogonal (skewed) grid, the rows
+        being the lattice vectors a1 and a2. Pixel (i, j) sits at
+        i a1 / n1 + j a2 / n2, so the pixel axes follow the lattice vectors and
+        `extent` is their lengths (|a1|, |a2|), which it takes by default when
+        neither `extent` nor `sampling` is given. Frequencies and scattering
+        angles follow the reciprocal lattice, h1 b1 + h2 b2. Default is None, an
+        orthogonal grid. Waves of a skewed grid cannot be cropped (`crop`,
+        windows with a margin) and have no compressed PRISM, core-loss or
+        PRISM-EELS simulation.
     """
 
     def __init__(
@@ -2759,8 +2842,10 @@ class PlaneWave(WavesBuilder):
         normalize: bool = False,
         tilt: tuple[float, float] = (0.0, 0.0),
         device: Optional[str] = None,
+        cell: Optional[np.ndarray] = None,
     ):
-        self._grid = Grid(extent=extent, gpts=gpts, sampling=sampling)
+        extent = _extent_from_cell(extent, gpts, sampling, cell)
+        self._grid = Grid(extent=extent, gpts=gpts, sampling=sampling, cell=cell)
         self._energy = validate_energy(energy)
         _e = self._energy.energy
         self._accelerator = Accelerator(energy=_e if not isinstance(_e, BaseDistribution) else None)
@@ -2837,6 +2922,7 @@ class PlaneWave(WavesBuilder):
                     extent=waves_builder.extent,
                     metadata={**waves_builder.metadata, "energy": e_float},
                     reciprocal_space=False,
+                    cell=waves_builder.cell,
                 )
                 single_waves = waves_builder.tilt.apply(single_waves)
                 arrays.append(single_waves._eager_array)
@@ -2863,6 +2949,7 @@ class PlaneWave(WavesBuilder):
             extent=waves_builder.extent,
             metadata=waves_builder.metadata,
             reciprocal_space=False,
+            cell=waves_builder.cell,
         )
 
         waves = waves_builder.tilt.apply(waves)
@@ -3010,6 +3097,16 @@ class Probe(WavesBuilder):
     transforms : list of :class:`.WaveTransform`
         A list of additional wave function transforms which will be applied after
         creation of the probe wave functions.
+    cell : array_like of shape (2, 2), optional
+        Real-space in-plane cell [Å] of a non-orthogonal (skewed) grid, the rows
+        being the lattice vectors a1 and a2. Pixel (i, j) sits at
+        i a1 / n1 + j a2 / n2, so the pixel axes follow the lattice vectors and
+        `extent` is their lengths (|a1|, |a2|), which it takes by default when
+        neither `extent` nor `sampling` is given. Frequencies and scattering
+        angles follow the reciprocal lattice, h1 b1 + h2 b2. Default is None, an
+        orthogonal grid. Waves of a skewed grid cannot be cropped (`crop`,
+        windows with a margin) and have no compressed PRISM, core-loss or
+        PRISM-EELS simulation.
     kwargs :
         Provide the aberrations as keyword arguments, forwarded to the
         :class:`.Aberrations`.
@@ -3029,6 +3126,7 @@ class Probe(WavesBuilder):
         aberrations: Optional[Aberrations | dict] = None,
         scan_positions: Optional[BaseScan] = None,
         metadata: Optional[dict] = None,
+        cell: Optional[np.ndarray] = None,
         **kwargs,
     ):
         self._energy = validate_energy(energy)
@@ -3058,7 +3156,8 @@ class Probe(WavesBuilder):
             aberrations = Aberrations(energy=_e if not isinstance(_e, BaseDistribution) else None, **aberrations, **kwargs)
 
         aberrations._accelerator = self._accelerator
-        self._grid = Grid(extent=extent, gpts=gpts, sampling=sampling)
+        extent = _extent_from_cell(extent, gpts, sampling, cell)
+        self._grid = Grid(extent=extent, gpts=gpts, sampling=sampling, cell=cell)
 
         self._aperture = aperture
         self._aberrations = aberrations
@@ -3162,12 +3261,20 @@ class Probe(WavesBuilder):
     @property
     def metadata(self) -> dict:
         """Metadata describing the probe wave functions."""
-        return {
+        metadata = {
             **self._metadata,
             "energy": self.accelerator.energy,
             **self.aperture.metadata,
             **self._tilt.metadata,
         }
+        cell = self.grid.cell
+        if cell is not None:
+            # the grid cell takes precedence so a non-orthogonal cell stays consistent
+            # with the grid (and overrides any stale cell carried in the metadata)
+            metadata["cell"] = tuple(map(tuple, cell.tolist()))
+        else:
+            metadata.pop("cell", None)
+        return metadata
 
     @staticmethod
     def _calculate_array(waves_builder) -> np.ndarray:
@@ -3199,6 +3306,7 @@ class Probe(WavesBuilder):
                         metadata={**waves_builder.metadata, "energy": e_float},
                         reciprocal_space=True,
                         ensemble_axes_metadata=waves_builder.scan_positions.ensemble_axes_metadata,
+                        cell=waves_builder.cell,
                     )
                     single_waves = waves_builder.aperture.apply(single_waves)
                     single_waves = waves_builder.tilt.apply(single_waves)
@@ -3221,6 +3329,7 @@ class Probe(WavesBuilder):
             metadata=waves_builder.metadata,
             reciprocal_space=True,
             ensemble_axes_metadata=waves_builder.scan_positions.ensemble_axes_metadata,
+            cell=waves_builder.cell,
         )
 
         waves = waves_builder.aperture.apply(waves)
@@ -3411,6 +3520,7 @@ class Probe(WavesBuilder):
         potential = validate_potential(potential)
         if potential is not None:
             probe.grid.match(potential)
+        _refuse_skewed_core_loss(probe, potential)
 
         max_batch = _max_batch_with_exit_planes(probe, potential, detectors, max_batch)
 

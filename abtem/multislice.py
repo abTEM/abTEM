@@ -28,7 +28,7 @@ from abtem.core.ensemble import (
     unpack_blockwise_args,
 )
 from abtem.core.fft import CachedFFTWConvolution, fft2_convolve
-from abtem.core.grid import spatial_frequencies
+from abtem.core.grid import Grid, spatial_frequencies
 from abtem.core.utils import expand_dims_to_broadcast, get_dtype
 from abtem.detectors import BaseDetector, WavesDetector, validate_detectors
 from abtem.finite_difference import LaplaceOperator
@@ -62,14 +62,37 @@ def _free_space_propagator_array(
     energy: float,
     device: str,
     order: Literal[1, 2, "exact"] = "exact",
+    cell: Optional[np.ndarray] = None,
 ):
+    """The free-space propagator of a grid of `gpts` and `sampling` [Å]. A skewed grid
+    also needs its real-space `cell` (rows are the in-plane lattice vectors); without
+    one the grid is orthogonal."""
 
     xp = get_array_module(device)
     wavelength = energy2wavelength(energy)
 
-    kx, ky = spatial_frequencies(gpts, sampling, xp=xp)
-    kx, ky = kx[:, None], ky[None]
-    k2 = kx**2 + ky**2
+    if cell is not None:
+        cell = np.asarray(cell, dtype=float)
+        grid = Grid(
+            gpts=gpts,
+            extent=tuple(np.linalg.norm(cell, axis=1)),
+            cell=cell,
+        )
+    else:
+        grid = None
+
+    if grid is not None and not grid.is_orthogonal:
+        # Non-orthogonal (skewed) grid: the free-space propagator is still diagonal in
+        # the Fourier basis, but |g|^2 must use the reciprocal metric of the cell. Every
+        # order below depends only on k2 (not on kx, ky separately) -- including the
+        # order-2 term, which is |k|^4 since the cross-term fix in #302 -- so they all
+        # generalise to a skewed grid unchanged once k2 uses the correct metric.
+        k2 = grid.k_squared(xp)
+    else:
+        # Orthogonal grid: keep the separable form (bit-identical to the previous code).
+        kx, ky = spatial_frequencies(gpts, sampling, xp=xp)
+        kx, ky = kx[:, None], ky[None]
+        k2 = kx**2 + ky**2
 
     # Split into propagating and evanescent waves
     x = wavelength**2 * k2
@@ -122,6 +145,7 @@ def _free_space_propagator_array(
             gpts,
             sampling,
             get_array_module(device),
+            cell=None if grid is None else grid.cell,
         )[propagating]
 
         max_phase_error = float((phase_error * aperture).max())
@@ -136,6 +160,21 @@ def _free_space_propagator_array(
     return f
 
 
+def _tilt_frequencies(gpts, sampling, cell, xp):
+    """The spatial frequencies ``(kx, ky)`` [1/Å] of the Fourier components, shaped to
+    broadcast against an array of shape ``(n_tilts, *gpts)``. A skewed grid takes
+    them from the reciprocal metric of its real-space ``cell``: the tilt is a
+    physical direction, not one along the grid axes."""
+    if cell is None:
+        kx, ky = spatial_frequencies(gpts, sampling, xp=xp)
+        return kx[None, :, None], ky[None, None]
+
+    cell = np.asarray(cell, dtype=float)
+    grid = Grid(gpts=gpts, extent=tuple(np.linalg.norm(cell, axis=1)), cell=cell)
+    kx, ky = grid.k_components(xp)
+    return kx[None], ky[None]
+
+
 def _tilted_exact_free_space_propagator_array(
     thickness: float,
     gpts: tuple[int, int],
@@ -143,6 +182,7 @@ def _tilted_exact_free_space_propagator_array(
     energy: float,
     tilt: np.ndarray,
     device: str,
+    cell: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Exact (non-paraxial) propagator in the frame co-moving with tilted beams.
 
@@ -172,6 +212,9 @@ def _tilted_exact_free_space_propagator_array(
         Tilts [mrad] of shape (n, 2).
     device : str
         Device of the returned array.
+    cell : 2x2 array, optional
+        Real-space cell of a skewed grid; the frequencies and tilts are then
+        physical, from the reciprocal metric of the cell.
 
     Returns
     -------
@@ -189,8 +232,7 @@ def _tilted_exact_free_space_propagator_array(
     kty = xp.asarray(K * tan[:, 1] / norm, dtype=real_dtype)[:, None, None]
     kzt = xp.asarray(K / norm, dtype=real_dtype)[:, None, None]
 
-    kx, ky = spatial_frequencies(gpts, sampling, xp=xp)
-    kx, ky = kx[None, :, None], ky[None, None]
+    kx, ky = _tilt_frequencies(gpts, sampling, cell, xp)
 
     # sqrt(a) - sqrt(b) = (a - b) / (sqrt(a) + sqrt(b)), with a - b = -(|k + k_t|^2
     # - |k_t|^2), is stable for small k; the principal branch of the complex root
@@ -210,6 +252,7 @@ def _apply_tilt_to_free_space_propagator_array(
     sampling: tuple[float, float],
     thickness: float,
     tilt: tuple[float, float] | tuple[tuple[float, float], ...] | np.ndarray,
+    cell: Optional[np.ndarray] = None,
 ):
     xp = get_array_module(array)
     tilt = cast(np.ndarray, xp.array(tilt))
@@ -219,8 +262,7 @@ def _apply_tilt_to_free_space_propagator_array(
         squeeze = True
         tilt = tilt[None]
 
-    kx, ky = spatial_frequencies(array.shape[-2:], sampling, xp=xp)
-    kx, ky = kx[None, :, None], ky[None, None]
+    kx, ky = _tilt_frequencies(array.shape[-2:], sampling, cell, xp)
 
     tilt = complex_exponential(
         -kx * xp.tan(tilt[:, 0, None, None] / 1e3) * thickness * 2 * np.pi
@@ -248,6 +290,7 @@ def _apply_tilt_of_waves(array: np.ndarray, waves: Waves, thickness: float):
             sampling=waves._valid_sampling,
             thickness=thickness,
             tilt=waves.base_tilt,
+            cell=waves.grid.cell,
         )
 
     xp = get_array_module(waves.device)
@@ -264,6 +307,7 @@ def _apply_tilt_of_waves(array: np.ndarray, waves: Waves, thickness: float):
                 sampling=waves._valid_sampling,
                 tilt=tilt,
                 thickness=thickness,
+                cell=waves.grid.cell,
             )
 
         else:
@@ -333,6 +377,7 @@ class FreeSpacePropagator:
             waves.base_tilt,
             waves._valid_energy,
             waves.device,
+            getattr(waves.grid, "_cell", None),  # skew cell (hashable tuple or None)
         )
 
         tilt_axes_metadata = _get_tilt_axes(waves)
@@ -364,12 +409,14 @@ class FreeSpacePropagator:
             energy=waves._valid_energy,
             device=waves.device,
             order=order,
+            cell=waves.grid.cell,
         )
 
         array *= antialias_aperture(
             waves._valid_gpts,
             waves._valid_sampling,
             get_array_module(waves.device),
+            cell=waves.grid.cell,
         )
 
         return _apply_tilt_of_waves(array, waves, thickness)
@@ -400,11 +447,13 @@ class FreeSpacePropagator:
             energy=waves._valid_energy,
             tilt=tilt.reshape(-1, 2),
             device=waves.device,
+            cell=waves.grid.cell,
         )
         array *= antialias_aperture(
             waves._valid_gpts,
             waves._valid_sampling,
             get_array_module(waves.device),
+            cell=waves.grid.cell,
         )
         return array.reshape(tilt.shape[:-1] + array.shape[-2:])
 

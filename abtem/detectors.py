@@ -34,6 +34,7 @@ from abtem.measurements import (
     RealSpaceLineProfiles,
     _diffraction_pattern_resampling_gpts,
     _image_resampling_gpts,
+    _metric_k_components,
     _needs_the_diffuse_part,
     _polar_detector_bins,
     _radial_weight_map,
@@ -81,7 +82,10 @@ def _gpts_and_sampling_from_obj(obj):
         gpts = obj.shape[-2:]
         angular_sampling = obj.angular_sampling
         reciprocal_space_sampling = obj.sampling
-        energy = obj.metadata.get("energy")
+        # as `DiffractionPatterns._get_energy`, but None when it cannot be resolved
+        from abtem.core.energy import resolve_energy
+
+        energy = resolve_energy(None, obj.metadata, obj.ensemble_axes_metadata)
     else:
         # BaseWaves
         gpts = obj._gpts_within_angle("cutoff")
@@ -89,6 +93,18 @@ def _gpts_and_sampling_from_obj(obj):
         reciprocal_space_sampling = obj.reciprocal_space_sampling
         energy = _energy_from_waves(obj)
     return gpts, angular_sampling, reciprocal_space_sampling, energy
+
+
+def _cell_from_obj(obj):
+    """The in-plane cell of waves *or* a DiffractionPatterns object, or ``None`` for
+    an orthogonal grid. A measurement has no grid of its own and carries the cell in
+    its metadata instead (see `Waves.metadata`)."""
+    grid = getattr(obj, "grid", None)
+    if grid is not None:
+        return grid.cell
+
+    cell = obj.metadata.get("cell", None)
+    return None if cell is None else np.array(cell, dtype=float)
 
 
 class RadialSensitivity:
@@ -1144,6 +1160,15 @@ class AnnularDetector(_AbstractRadialDetector):
         diffraction_patterns._check_integration_limits(inner, outer)
         offset = self.offset if self.offset is not None else (0.0, 0.0)
 
+        # A skewed cell's scattering angles come from its reciprocal metric, at
+        # the wavelength of the energy the angular sampling is taken at.
+        cell = _cell_from_obj(diffraction_patterns)
+        wavelength = (
+            None
+            if cell is None
+            else energy2wavelength(diffraction_patterns._get_energy())
+        )
+
         # Integrated over the pattern axes only, so the result keeps the waves'
         # own axis order, the one every _calculate_new_array returns;
         # ArrayObject.apply_transform moves the scan axes to the end, as
@@ -1155,6 +1180,8 @@ class AnnularDetector(_AbstractRadialDetector):
             outer=outer,
             fftshift=False,
             offset=offset,
+            cell=cell,
+            wavelength=wavelength,
             sensitivity=self.sensitivity,
         )
 
@@ -1188,7 +1215,12 @@ class AnnularDetector(_AbstractRadialDetector):
         self, waves, fftshift: bool = True
     ) -> np.ndarray:
         inner, outer = self.angular_limits(waves)
-        gpts, angular_sampling, _, _ = _gpts_and_sampling_from_obj(waves)
+        gpts, angular_sampling, _, energy = _gpts_and_sampling_from_obj(waves)
+
+        # `waves` may be a DiffractionPatterns, which has no grid and no `energy`
+        # attribute; both only matter for a skewed cell, whose metric angles need
+        # the wavelength.
+        cell = _cell_from_obj(waves)
 
         array = _polar_detector_bins(
             gpts=gpts,
@@ -1201,6 +1233,8 @@ class AnnularDetector(_AbstractRadialDetector):
             rotation=0.0,
             offset=self.offset,
             return_indices=False,
+            cell=cell,
+            wavelength=None if cell is None else energy2wavelength(energy),
         )
         assert isinstance(array, np.ndarray)
         inside = array >= 0
@@ -1212,6 +1246,8 @@ class AnnularDetector(_AbstractRadialDetector):
                 sensitivity=self.sensitivity,
                 fftshift=fftshift,
                 offset=self.offset,
+                cell=cell,
+                wavelength=None if cell is None else energy2wavelength(energy),
             )
             # Select (rather than multiply) by the weight: a sensitivity callable that is
             # undefined (e.g. NaN) outside [inner, outer] must not corrupt pixels that are
@@ -1271,6 +1307,8 @@ def _slit_detector_mask(
     width: float,
     fftshift: bool = False,
     xp=np,
+    cell=None,
+    wavelength: Optional[float] = None,
 ) -> np.ndarray:
     """Boolean mask for a rectangular slit in reciprocal space.
 
@@ -1305,17 +1343,27 @@ def _slit_detector_mask(
     fftshift : bool
         If True, zero frequency is at the centre of the array.
     xp : array module
+    cell : 2x2 array, optional
+        Real-space cell of a skewed grid, whose pixels sit at physical (kx, ky)
+        given by its reciprocal vectors rather than on the axes.
+    wavelength : float, optional
+        Electron wavelength [Å], required with ``cell``.
     """
     from abtem.core.grid import spatial_frequencies
 
-    kx, ky = spatial_frequencies(
-        gpts,
-        (1 / sampling[0] / gpts[0], 1 / sampling[1] / gpts[1]),
-        False,
-        xp,
-    )
-    dx = kx[:, None] - origin[0]
-    dy = ky[None, :] - origin[1]
+    if cell is not None:
+        kx, ky = _metric_k_components(gpts, cell, wavelength, xp)
+        dx = kx - origin[0]
+        dy = ky - origin[1]
+    else:
+        kx, ky = spatial_frequencies(
+            gpts,
+            (1 / sampling[0] / gpts[0], 1 / sampling[1] / gpts[1]),
+            False,
+            xp,
+        )
+        dx = kx[:, None] - origin[0]
+        dy = ky[None, :] - origin[1]
 
     cos_a, sin_a = cos_sin_deg(angle)
     along = dx * cos_a + dy * sin_a
@@ -1646,7 +1694,9 @@ class SpectralSlitDetector(BaseDetector):
     ) -> tuple[Type[RealSpaceLineProfiles] | Type[Images] | Type[MeasurementsEnsemble]]:
         return (_scanned_measurement_type(waves),)
 
-    def _mask(self, gpts, sampling, fftshift: bool = False, xp=np) -> np.ndarray:
+    def _mask(
+        self, gpts, sampling, fftshift: bool = False, xp=np, cell=None, wavelength=None
+    ) -> np.ndarray:
         return _slit_detector_mask(
             gpts=gpts,
             sampling=sampling,
@@ -1658,13 +1708,22 @@ class SpectralSlitDetector(BaseDetector):
             width=self._width,
             fftshift=fftshift,
             xp=xp,
+            cell=cell,
+            wavelength=wavelength,
         )
 
     def _get_detector_region_array(
         self, waves, fftshift: bool = True
     ) -> np.ndarray:
-        gpts, angular_sampling, _, _ = _gpts_and_sampling_from_obj(waves)
-        return self._mask(gpts, angular_sampling, fftshift=fftshift)
+        gpts, angular_sampling, _, energy = _gpts_and_sampling_from_obj(waves)
+        cell = _cell_from_obj(waves)
+        return self._mask(
+            gpts,
+            angular_sampling,
+            fftshift=fftshift,
+            cell=cell,
+            wavelength=None if cell is None else energy2wavelength(energy),
+        )
 
     def get_detector_region(self, waves, fftshift: bool = True):
         """
@@ -1815,7 +1874,14 @@ class SpectralSlitDetector(BaseDetector):
         gpts = diffraction_patterns.shape[-2:]
         sampling = diffraction_patterns.angular_sampling
 
-        mask = self._mask(gpts, sampling, xp=xp)
+        # a skewed cell's pixels sit at the physical frequencies of its metric
+        cell = _cell_from_obj(diffraction_patterns)
+        wavelength = (
+            None
+            if cell is None
+            else energy2wavelength(diffraction_patterns._get_energy())
+        )
+        mask = self._mask(gpts, sampling, xp=xp, cell=cell, wavelength=wavelength)
         intensity = xp.sum(
             diffraction_patterns._eager_array * mask, axis=(-2, -1)
         )
@@ -2228,6 +2294,13 @@ def _crop_margin(waves: WavesType, margin: float | tuple[float, float]) -> Waves
 
     if margin[0] == 0.0 and margin[1] == 0.0:
         return waves
+
+    if getattr(waves, "grid", None) is not None and waves.grid.cell is not None:
+        raise NotImplementedError(
+            "a margin (cropping) is not supported on a non-orthogonal (skewed) "
+            "grid: a rectangle of the Cartesian extent is not a region of the "
+            "lattice-aligned pixels."
+        )
 
     from abtem.waves import Waves
 

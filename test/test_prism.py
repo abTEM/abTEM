@@ -8,6 +8,7 @@ from hypothesis import assume, given
 from utils import (assert_array_matches_device, assert_array_objects_equal,
                    devices, requires_gpu, to_host_array)
 
+import abtem
 from abtem import GridScan, WavesDetector
 from abtem.core.backend import cp
 
@@ -301,6 +302,154 @@ def test_prism_scan_match_probe_scan(data, lazy, device):
     )
 
 
+def _hexagonal_carbon(reps, a=3.0, cz=2.0, angle=60.0):
+    import ase
+
+    cell = np.array(
+        [
+            [a, 0, 0],
+            [a * np.cos(np.deg2rad(angle)), a * np.sin(np.deg2rad(angle)), 0],
+            [0, 0, cz],
+        ]
+    )
+    return ase.Atoms("C", cell=cell, pbc=True, positions=[(0, 0, 0)]) * reps
+
+
+@pytest.mark.parametrize("lazy", [True, False], ids=["lazy", "eager"])
+def test_prism_non_orthogonal_matches_probe(lazy):
+    """On a non-orthogonal (hexagonal) cell, PRISM with interpolation=1 reconstructs the
+    probe exit wave (the S-matrix reduction at a position equals a probe multislice at
+    that position). This exercises the reciprocal mapping of the plane-wave basis, the
+    metric Fresnel propagation of every plane wave, and the reduction phases -- a wrong
+    (orthogonal) choice in any of these breaks the equivalence."""
+    import abtem
+
+    # 3 x 3 x 3 cells on 96 x 96 (was 3 x 3 x 6 on 160 x 160): measured rel 7.4e-7
+    # against the 1e-5 bound, as before (8.2e-7)
+    pot = abtem.Potential(
+        _hexagonal_carbon((3, 3, 3)), gpts=(96, 96), slice_thickness=1.0
+    )
+    assert not pot.grid.is_orthogonal
+
+    px, py = 4.1, 3.3
+
+    probe = abtem.Probe(energy=100e3, semiangle_cutoff=20.0)
+    probe.grid.match(pot)
+    ref = (
+        probe.multislice(pot, scan=abtem.CustomScan([(px, py)]))
+        .compute()
+        .array.reshape((-1, 96, 96))[0]
+    )
+
+    s_matrix = abtem.SMatrix(
+        potential=pot,
+        energy=100e3,
+        semiangle_cutoff=20.0,
+        interpolation=1,
+        downsample=False,
+    )
+    assert not s_matrix.grid.is_orthogonal
+
+    w = (
+        s_matrix.build(lazy=lazy)
+        .reduce(scan=abtem.CustomScan([(px, py)]), detectors=WavesDetector())
+        .compute()
+        .array.reshape((-1, 96, 96))[0]
+    )
+
+    # remove the global phase, then compare the exit waves directly
+    overlap = np.vdot(np.asarray(w).ravel(), np.asarray(ref).ravel())
+    w = np.asarray(w) * np.conj(overlap / np.abs(overlap))
+    rel = np.max(np.abs(w - np.asarray(ref))) / np.max(np.abs(np.asarray(ref)))
+    assert rel < 1e-5
+
+
+def test_prism_non_orthogonal_matches_multislice_haadf():
+    """A skew PRISM HAADF scan matches the multislice HAADF scan (the ground truth)."""
+    import abtem
+
+    # 3 x 3 x 4 cells on 128 x 128 (was 4 x 4 x 8 on 208 x 208), still sampled
+    # finely enough to resolve the 100 mrad outer angle: measured rel 1.7e-6 against
+    # the 1e-4 bound
+    pot = abtem.Potential(
+        _hexagonal_carbon((3, 3, 4)), gpts=(128, 128), slice_thickness=1.0
+    )
+    assert not pot.grid.is_orthogonal
+
+    scan = abtem.CustomScan([(2.0, 1.5), (4.1, 3.3), (6.0, 5.5), (3.0, 7.0)])
+    detector = abtem.AnnularDetector(inner=30, outer=100)
+
+    probe = abtem.Probe(energy=100e3, semiangle_cutoff=20.0)
+    probe.grid.match(pot)
+    ground_truth = np.asarray(
+        probe.scan(pot, scan=scan, detectors=detector).compute().array
+    )
+
+    prism = np.asarray(
+        abtem.SMatrix(
+            potential=pot, energy=100e3, semiangle_cutoff=20.0, interpolation=1
+        )
+        .scan(scan=scan, detectors=detector)
+        .compute()
+        .array
+    )
+
+    rel = np.max(np.abs(prism - ground_truth)) / np.max(np.abs(ground_truth))
+    assert rel < 1e-4
+
+
+@devices
+def test_prism_interpolation_windows_follow_the_probe_on_a_skewed_cell(device):
+    """With interpolation=2 the S-matrix reduction crops a window around the probe,
+    mapped to pixels by the inverse of the skewed sampling vectors. On a cell with
+    |a1| != |a2| and a 70 degree angle, a swapped or unscaled axis puts the probe
+    far from the window centre. Compared with the multislice exit wave of the same
+    probe, rolled to the centre of the window by a NumPy mapping of the position:
+    measured 0.04 of the peak for interpolation 2 (a wrong window gives 1.7-2.0)."""
+    import ase
+
+    a1, a2, angle = 3.0, 3.9, np.deg2rad(70.0)
+    cell = np.array(
+        [[a1, 0, 0], [a2 * np.cos(angle), a2 * np.sin(angle), 0], [0, 0, 2.0]]
+    )
+    atoms = ase.Atoms("C", cell=cell, pbc=True, positions=[(0, 0, 0)]) * (4, 4, 1)
+    potential = abtem.Potential(
+        atoms, gpts=(96, 96), slice_thickness=2.0, device=device
+    )
+    assert not potential.grid.is_orthogonal
+
+    positions = [(2.0, 1.5), (5.1, 3.3), (8.0, 5.5)]
+    scan = abtem.CustomScan(positions)
+    probe = abtem.Probe(energy=100e3, semiangle_cutoff=20.0, device=device)
+    probe.grid.match(potential)
+    reference = to_host_array(probe.multislice(potential, scan=scan))
+
+    s_matrix = abtem.SMatrix(
+        potential=potential,
+        energy=100e3,
+        semiangle_cutoff=20.0,
+        interpolation=2,
+        downsample=False,
+        device=device,
+    )
+    windows = to_host_array(
+        s_matrix.build(lazy=False).reduce(scan=scan, detectors=WavesDetector())
+    )
+    assert windows.shape == (3, 48, 48)
+
+    # pixel i, j sits at i a1/n1 + j a2/n2: the NumPy inverse of that mapping
+    cell_2d = potential.grid.cell
+    pixel_vectors = cell_2d / np.array(potential.gpts)[:, None]
+    for position, window, exit_wave in zip(positions, windows, reference):
+        pixel = np.rint(np.array(position) @ np.linalg.inv(pixel_vectors)).astype(int)
+        expected = np.roll(exit_wave, (24 - pixel[0], 24 - pixel[1]), axis=(0, 1))
+        expected = np.abs(expected[:48, :48])
+        window = np.abs(window)
+        window /= np.linalg.norm(window)
+        expected /= np.linalg.norm(expected)
+        assert np.abs(window - expected).max() < 0.1 * expected.max()
+
+
 def test_prism_aberrated_ctf_matches_probe():
     # regression test for two bugs in the reduction coefficients: see
     # _aberrated_ctf's docstring.
@@ -515,6 +664,30 @@ class TestWrappedCrop2D:
             to_host_array(copy_to_device(got, "cpu")),
             self._reference(array, (-5, 40), (45, 33)),
         )
+
+
+def test_c_prism_on_a_skewed_cell_points_to_the_orthogonal_path():
+    """A hexagonal cell is simulated on a skewed grid by default, where C-PRISM
+    (upsample=True) is not supported: building it must say how to get dev's
+    orthogonalised supercell back, and that path must still build."""
+    import ase.build
+
+    import abtem
+    from abtem.prism.s_matrix import CompressedSMatrixArray
+
+    atoms = ase.build.mx2("WSe2", vacuum=2)
+    kwargs = dict(energy=60e3, semiangle_cutoff=20, interpolation=(2, 2), upsample=True)
+
+    skewed = abtem.Potential(atoms, sampling=0.2, slice_thickness=2)
+    assert skewed.non_orthogonal
+    with pytest.raises(NotImplementedError, match="non_orthogonal=False"):
+        abtem.SMatrix(potential=skewed, **kwargs).build(lazy=False)
+
+    orthogonal = abtem.Potential(
+        atoms, sampling=0.2, slice_thickness=2, non_orthogonal=False
+    )
+    built = abtem.SMatrix(potential=orthogonal, **kwargs).build(lazy=False)
+    assert isinstance(built, CompressedSMatrixArray)
 
 
 class TestWindowCrop:
