@@ -78,6 +78,10 @@ Performance:
   `(num_components, n_x, n_y)` array. For a 512 x 512 frame with 1000 components, peak allocation per axis
   drops from ~4 GB to ~26 MB; values agree to float64 rounding
   ([PR #731](https://github.com/abTEM/abTEM/pull/731))
+- Finite projections of potentials on skewed cells (`non_orthogonal=True` or a hexagonal cell) are built on a CUDA
+  device by a native kernel, `interpolate_radial_functions_skew`, instead of on the host and copied to the
+  device; atoms are launched in blocks of 65535 (the CUDA grid limit), and the result agrees with the host build
+  within rounding ([PR #609](https://github.com/abTEM/abTEM/pull/609))
 
 Documentation:
 
