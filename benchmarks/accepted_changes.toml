@@ -188,3 +188,56 @@ pr = 269
 max_rel = 8e-6
 max_intensity = 2e-6
 max_abs_norm = 7e-6
+
+# Commensurate grid and slicing defaults (#710): slices are cut commensurate
+# with the cell along z, so every multislice case changes, at the quick tier
+# by the measurement below (CPU, 2026-12-16, dev c164a6dd against dev 13773d70
+# and v1.0.10; dev c164a6dd is bit-identical to #710's head on every case).
+# The ADF signal falls by 46 %: at slice_thickness 2.0 the earlier slicing
+# gives 6.49e-4, thin-slice references give 3.31e-4 to 3.39e-4 and #710 gives
+# 3.51e-4, so the change is a correction. With commensurate=False the results
+# are those of dev 13773d70. The [order1] variants move by the same amount, so
+# no variant guards the STEM outputs more tightly than these bounds. Bounds
+# apply to every output of a case: the STEM bounds, set by the ADF, accept an
+# ADF anywhere from zero to twice the reference and let BF and segmented move
+# up to 1 where 1e-3 and 8e-3 are measured; the HRTEM bounds, set by the exit
+# wave and the diffraction pattern together, let the pattern move up to 0.2
+# where 3e-3 is measured.
+# The standard and large tiers are not measured and have no entries.
+
+[[accepted]]
+case = "potential.infinite@quick/*"
+commit = "d9ae9fd3"
+reason = "Commensurate slicing gives the potential 33 slices instead of 22 (#710); summed over z it agrees with the 22-slice potential to 6e-16 relative, and the bounds also cover the float32 rounding of #269 (5e-8) against v1.0.10."
+pr = 710
+max_rel = 2e-7
+max_intensity = 6e-8
+max_abs_norm = 2e-7
+shape = { potential = [33, 256, 256] }
+
+[[accepted]]
+case = "hrtem.exitwave*@quick/*"
+commit = "d9ae9fd3"
+reason = "Commensurate slicing (#710) changes the slice boundaries; the exit wave moves by up to 6 % of its maximum."
+pr = 710
+max_rel = 5
+max_intensity = 2e-3
+max_abs_norm = 2e-1
+
+[[accepted]]
+case = "diffraction.cbed*@quick/*"
+commit = "d9ae9fd3"
+reason = "Commensurate slicing (#710) changes the slice boundaries; the CBED pattern moves by up to 4.5 % of its maximum."
+pr = 710
+max_rel = 7e1
+max_intensity = 3e-3
+max_abs_norm = 9e-2
+
+[[accepted]]
+case = "stem.multidetector*@quick/*"
+commit = "d9ae9fd3"
+reason = "Commensurate slicing (#710) corrects the ADF signal, which falls by 46 % towards thin-slice references; BF and segmented signals move by up to 1e-3 and 8e-3 of their maxima."
+pr = 710
+max_rel = 2
+max_intensity = 1
+max_abs_norm = 1
