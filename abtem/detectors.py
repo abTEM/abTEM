@@ -1005,13 +1005,6 @@ class AnnularDetector(_AbstractRadialDetector):
         ``"exact"`` angles configuration the centre is the direction at the angle
         ``hypot(*offset)`` from the optical axis, in the azimuthal direction of
         ``offset``, and the limits and bins are angles from it.
-    sensitivity : RadialSensitivity, callable or tuple of array-like, optional
-        A radially varying detector sensitivity. If given, the diffraction patterns are
-        weighted by this factor as a function of the radial scattering angle [mrad]
-        before integration, simulating a detector that is not uniformly sensitive within
-        its integration limits. May be given as a :class:`RadialSensitivity`, a callable
-        ``w(alpha)``, or a tuple ``(angles, values)`` describing a measured sensitivity
-        curve. By default the detector is uniformly sensitive.
     to_cpu : bool, optional
         If True, copy the measurement data from the calculation device to CPU memory
         after applying the detector, otherwise the data stays on the respective devices.
@@ -1021,6 +1014,13 @@ class AnnularDetector(_AbstractRadialDetector):
         location, typically a path to a local file. A URL can also include a protocol
         specifier like s3:// for remote data. If not set (default) the data stays in
         memory.
+    sensitivity : RadialSensitivity, callable or tuple of array-like, optional
+        A radially varying detector sensitivity. If given, the diffraction patterns are
+        weighted by this factor as a function of the radial scattering angle [mrad]
+        before integration, simulating a detector that is not uniformly sensitive within
+        its integration limits. May be given as a :class:`RadialSensitivity`, a callable
+        ``w(alpha)``, or a tuple ``(angles, values)`` describing a measured sensitivity
+        curve. By default the detector is uniformly sensitive.
     """
 
     def __init__(
@@ -1028,9 +1028,9 @@ class AnnularDetector(_AbstractRadialDetector):
         inner: float = 0.0,
         outer: Optional[float] = None,
         offset: tuple[float, float] = (0.0, 0.0),
-        sensitivity: Optional[RadialSensitivity | Callable | tuple[Any, Any]] = None,
         to_cpu: bool = True,
         url: Optional[str] = None,
+        sensitivity: Optional[RadialSensitivity | Callable | tuple[Any, Any]] = None,
     ):
         self._inner = inner
         self._outer = outer
@@ -1419,7 +1419,12 @@ class SpectralSlitDetector(BaseDetector):
         equivalent integration coverage perpendicular to the q-scan direction
         as a :class:`SpectralAnnularDetector` with acceptance radius
         ``outer=r``, use ``width = 2 * r`` (the disk diameter, not the
-        radius).
+        radius).  In :func:`~abtem.measurements.momentum_resolved_spectrum`,
+        any ``width > 0`` integrates exactly that width, so a slit narrower than
+        a pixel weighs less than one pixel row; a ``width`` of 0 is a line cut,
+        weighted as a strip ``min(sampling)`` wide (one pixel row for square
+        pixels), a special case rather than the limit of small widths.  A
+        negative ``width`` raises a ``ValueError``.
     q_min : float, optional
         Start of the q-axis [mrad].  Default is 0, which includes q=0 (the
         direct beam direction) as the first point of the spectrum.  Set to a
@@ -1560,6 +1565,8 @@ class SpectralSlitDetector(BaseDetector):
             self._corners = _corners_from_slit_params(
                 slit_center, self._angle, self._extent, self._width
             )
+        if self._width < 0:
+            raise ValueError(f"width must be >= 0, got {self._width}.")
         if self._from_corners:
             warn_if_paraxial_angle_is_large(corners)
         else:
@@ -2212,14 +2219,6 @@ class FlexibleAnnularDetector(_AbstractRadialDetector):
         trailing partial step is dropped and the last bin ends at
         ``inner + n * step_size``. If not given, the antialias cutoff angle of
         the detected waves is used.
-    sensitivity : RadialSensitivity, callable or tuple of array-like, optional
-        A radially varying detector sensitivity. If given, the diffraction patterns are
-        weighted by this factor as a function of the radial scattering angle [mrad]
-        before binning, simulating a detector that is not uniformly sensitive across the
-        bins. May be given as a :class:`RadialSensitivity`, a callable ``w(alpha)``, or a
-        tuple ``(angles, values)`` describing a measured sensitivity curve. By default
-        the bins are uniformly sensitive. Note that integrating the resulting polar
-        measurement reproduces the signal of a sensitivity-weighted annular detector.
     to_cpu : bool, optional
         If True, copy the measurement data from the calculation device to CPU memory
         after applying the detector, otherwise the data stays on the respective
@@ -2229,6 +2228,14 @@ class FlexibleAnnularDetector(_AbstractRadialDetector):
         location, typically a path to a local file. A URL can also include a
         protocol specifier like s3:// for remote data. If not set (default)
         the data stays in memory.
+    sensitivity : RadialSensitivity, callable or tuple of array-like, optional
+        A radially varying detector sensitivity. If given, the diffraction patterns are
+        weighted by this factor as a function of the radial scattering angle [mrad]
+        before binning, simulating a detector that is not uniformly sensitive across the
+        bins. May be given as a :class:`RadialSensitivity`, a callable ``w(alpha)``, or a
+        tuple ``(angles, values)`` describing a measured sensitivity curve. By default
+        the bins are uniformly sensitive. Note that integrating the resulting polar
+        measurement reproduces the signal of a sensitivity-weighted annular detector.
     """
 
     def __init__(
@@ -2236,9 +2243,9 @@ class FlexibleAnnularDetector(_AbstractRadialDetector):
         step_size: float = 1.0,
         inner: float = 0.0,
         outer: Optional[float] = None,
-        sensitivity: Optional[RadialSensitivity | Callable | tuple[Any, Any]] = None,
         to_cpu: bool = True,
         url: Optional[str] = None,
+        sensitivity: Optional[RadialSensitivity | Callable | tuple[Any, Any]] = None,
     ):
         self._step_size = step_size
         super().__init__(
@@ -2310,12 +2317,6 @@ class SegmentedDetector(_AbstractRadialDetector):
         ``"exact"`` angles configuration the centre is the direction at the angle
         ``hypot(*offset)`` from the optical axis, in the azimuthal direction of
         ``offset``, and the limits and bins are angles from it.
-    sensitivity : RadialSensitivity, callable or tuple of array-like, optional
-        A radially varying detector sensitivity. If given, the diffraction patterns are
-        weighted by this factor as a function of the radial scattering angle [mrad]
-        before binning. May be given as a :class:`RadialSensitivity`, a callable
-        ``w(alpha)``, or a tuple ``(angles, values)`` describing a measured sensitivity
-        curve. By default the bins are uniformly sensitive.
     to_cpu : bool, optional
         If True, copy the measurement data from the calculation device to CPU memory
         after applying the detector, otherwise the data stays on the respective devices.
@@ -2325,6 +2326,12 @@ class SegmentedDetector(_AbstractRadialDetector):
         location,typically a path to a local file. A URL can also include a protocol
         specifier like s3:// for remote data. If not set (default) the data stays in
         memory.
+    sensitivity : RadialSensitivity, callable or tuple of array-like, optional
+        A radially varying detector sensitivity. If given, the diffraction patterns are
+        weighted by this factor as a function of the radial scattering angle [mrad]
+        before binning. May be given as a :class:`RadialSensitivity`, a callable
+        ``w(alpha)``, or a tuple ``(angles, values)`` describing a measured sensitivity
+        curve. By default the bins are uniformly sensitive.
     """
 
     def __init__(
@@ -2335,9 +2342,9 @@ class SegmentedDetector(_AbstractRadialDetector):
         outer: Optional[float],
         rotation: float = 0.0,
         offset: tuple[float, float] = (0.0, 0.0),
-        sensitivity: Optional[RadialSensitivity | Callable | tuple[Any, Any]] = None,
         to_cpu: bool = True,
         url: Optional[str] = None,
+        sensitivity: Optional[RadialSensitivity | Callable | tuple[Any, Any]] = None,
     ):
         self._nbins_radial = nbins_radial
         self._nbins_azimuthal = nbins_azimuthal
@@ -3112,7 +3119,11 @@ class WavesDetector(BaseDetector):
             waves = waves.to_cpu()
 
         if self._gpts:
-            array = fft_interpolate(waves._eager_array, new_shape=tuple(self._gpts))
+            array = fft_interpolate(
+                waves._eager_array,
+                new_shape=tuple(self._gpts),
+                normalization=waves._fft_resampling_normalization(waves.metadata),
+            )
         else:
             array = waves.array
 

@@ -1,3 +1,4 @@
+import sys
 import warnings
 
 import ase
@@ -9,6 +10,7 @@ import abtem
 import abtem.ebsd.reciprocity as reciprocity
 import abtem.ebsd.reference as reference_module
 from abtem.core.axes import BackscatterEnergyAxis, OrdinalAxis
+from abtem.core.utils import safe_ceiling_int
 from abtem.core.energy import energy2wavelength
 from abtem.ebsd import (
     EBSD,
@@ -37,6 +39,7 @@ from abtem.ebsd.emsoft import _conventional_cell
 from abtem.ebsd.orientations import (
     _crystal_and_displacements,
     _displaced,
+    _SymmetryNotFoundError,
     is_centrosymmetric,
 )
 from abtem.ebsd.reciprocity import (
@@ -82,10 +85,21 @@ def silicon_slab(thickness=8.0, zone_axis=(0.0, 0.0, 1.0)):
     return rotated_slab(SILICON, np.array(zone_axis), (10.0, 10.0, thickness))[0]
 
 
+def plain_grid(atoms, sampling, slice_thickness):
+    """The fewest grid points and equal slices of the box of the potential of
+    `atoms` meeting `sampling` and `slice_thickness`, whatever its atoms:
+    configurations compared with each other must share them."""
+    lengths = abtem.Potential(atoms, gpts=1, num_slices=1).box
+    return dict(
+        gpts=tuple(max(safe_ceiling_int(length / sampling), 1) for length in lengths[:2]),
+        num_slices=max(safe_ceiling_int(lengths[2] / slice_thickness), 1),
+    )
+
+
 def make_ebsd(atoms, detector, sampling=0.15, slice_thickness=1.0, **kwargs):
-    """EBSD of `atoms` at 30 keV."""
+    """EBSD of `atoms` at 30 keV, on the plain grid and equal slices."""
     potential = abtem.Potential(
-        atoms, sampling=sampling, slice_thickness=slice_thickness, projection="finite"
+        atoms, projection="finite", **plain_grid(atoms, sampling, slice_thickness)
     )
     return EBSD(potential, detector, 30e3, **kwargs)
 
@@ -140,6 +154,7 @@ def direct_patch(builder, directions, atoms=None):
             slab if atoms is None else atoms(slab),
             gpts=builder.potential_gpts,
             slice_thickness=1.0,
+            commensurate=False,  # as the builder slices its slabs
             projection="finite",
         ),
         BackscatterDetector(directions=-directions @ rotation.T),
@@ -516,10 +531,23 @@ class TestOrientations:
                 monkeypatch.setattr(
                     spglib.error, "OLD_ERROR_HANDLING", old_error_handling
                 )
-                with pytest.raises(ValueError, match="could not determine"):
+                with pytest.raises(_SymmetryNotFoundError, match="could not determine"):
                     is_centrosymmetric(overlapping)
                 with pytest.raises(ValueError, match="could not standardize"):
                     _conventional_cell(overlapping, None)
+
+    def test_a_missing_spglib_is_reported_with_its_import_error(self, monkeypatch):
+        monkeypatch.setitem(sys.modules, "spglib", None)
+        with pytest.raises(ImportError, match="requires spglib") as info:
+            is_centrosymmetric(SILICON)
+        assert isinstance(info.value.__cause__, ImportError)
+        with pytest.raises(ValueError, match="spglib could not be imported") as info:
+            _conventional_cell(SILICON, None)
+        assert isinstance(info.value.__cause__, ImportError)
+        with pytest.warns(
+            UserWarning, match=r"spglib could not be imported \(.+\), so"
+        ):
+            _conventional_cell(SILICON, 227)
 
 
 # --------------------------------------------------------------------------
@@ -1006,7 +1034,7 @@ class TestEmission:
     SAMPLING = 0.1
 
     def emission(self, atoms, **kwargs):
-        potential = abtem.Potential(atoms, sampling=self.SAMPLING, slice_thickness=1.0)
+        potential = abtem.Potential(atoms, **plain_grid(atoms, self.SAMPLING, 1.0))
         return EmissionSlices(
             atoms,
             potential.slice_thickness,
@@ -1359,9 +1387,9 @@ class TestEnvelopePropagator:
 
     def abtems(self):
         from abtem.antialias import antialias_aperture
-        from abtem.multislice import _fresnel_propagator_array
+        from abtem.multislice import _free_space_propagator_array
 
-        plain = _fresnel_propagator_array(
+        plain = _free_space_propagator_array(
             self.THICKNESS, self.GPTS, self.SAMPLING, 30e3, "cpu", order="exact"
         )
         return plain, antialias_aperture(self.GPTS, self.SAMPLING, np)
@@ -2047,10 +2075,13 @@ class TestHemispheres:
 
     def test_without_spglib_the_symmetry_is_unknown(self, monkeypatch):
         # without spglib, or when it cannot find the symmetry, the pattern is
-        # still built, and records the symmetry as unknown
+        # still built, and records the symmetry as unknown; an spglib that cannot
+        # be imported is reported with the cause
+        broken = ImportError("finding the inversion centre requires spglib")
+        broken.__cause__ = ModuleNotFoundError("No module named 'spglib'")
         for error, match in (
-            (ImportError("no spglib"), "spglib is not installed"),
-            (ValueError("no symmetry"), "spglib could not determine"),
+            (broken, r"spglib could not be imported \(No module named 'spglib'\)"),
+            (_SymmetryNotFoundError("no symmetry"), "spglib could not determine"),
         ):
 
             def search(atoms, error=error):
@@ -2060,6 +2091,17 @@ class TestHemispheres:
             with pytest.warns(UserWarning, match=match):
                 pattern = self.reference(SILICON, "north").build(pbar=False, lazy=False)
             assert pattern.metadata["centrosymmetric"] is None
+
+    def test_an_unrelated_error_of_the_symmetry_search_is_raised(self, monkeypatch):
+        # only spglib's failure to find the symmetry leaves it unknown; any other
+        # error (here a stand-in) stops the build rather than reading as that
+        # failure
+        def search(atoms):
+            raise np.linalg.LinAlgError("stand-in for an unrelated error")
+
+        monkeypatch.setattr(reference_module, "is_centrosymmetric", search)
+        with pytest.raises(np.linalg.LinAlgError, match="stand-in"):
+            self.reference(SILICON, "north").build(pbar=False, lazy=False)
 
 
 # --------------------------------------------------------------------------
@@ -2125,6 +2167,7 @@ class TestEBSDDetectorPattern:
                     slab,
                     gpts=builder.potential_gpts,
                     slice_thickness=1.0,
+                    commensurate=False,  # as the builder slices its slabs
                     projection="finite",
                 ),
                 BackscatterDetector(directions=(rotation @ -directions[i])[None]),
@@ -2279,6 +2322,14 @@ class TestEMsoftWriter:
         path = str(tmp_path / "master.h5")
         pattern.to_emsoft(path, atoms, **kwargs)
         return h5py.File(path)
+
+    def test_a_missing_h5py_is_reported_with_its_import_error(
+        self, tmp_path, pattern, monkeypatch
+    ):
+        monkeypatch.setitem(sys.modules, "h5py", None)
+        with pytest.raises(ImportError, match="requires h5py") as info:
+            pattern.to_emsoft(str(tmp_path / "master.h5"), SILICON)
+        assert isinstance(info.value.__cause__, ImportError)
 
     def test_follows_the_format(self, tmp_path, pattern):
         with self.write(tmp_path, pattern, npx=20) as f:
