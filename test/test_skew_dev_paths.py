@@ -313,3 +313,29 @@ def test_waves_tile_tiles_the_cell_of_a_skewed_grid(device):
     np.testing.assert_array_equal(
         asnumpy(tiled.array), np.tile(asnumpy(array), (2, 3))
     )
+
+
+def test_gaussian_filters_refuse_a_skewed_cell():
+    from abtem.measurements import DiffractionPatterns
+    from abtem.core.axes import ScanAxis
+
+    images = _skewed_images(UNEQUAL_CELL)
+    with pytest.raises(NotImplementedError, match="skewed"):
+        images.gaussian_filter(0.5)
+    # orthogonal images are filtered as before
+    _skewed_images(np.diag([7.0, 11.0])).gaussian_filter(0.5)
+
+    def patterns(cell):
+        return DiffractionPatterns(
+            np.random.default_rng(0).random((6, 5, 12, 12)),
+            sampling=0.1,
+            ensemble_axes_metadata=[
+                ScanAxis(sampling=0.5, _main=True),
+                ScanAxis(sampling=0.5, _main=True),
+            ],
+            metadata={"energy": 100e3, "cell": tuple(map(tuple, cell))},
+        )
+
+    with pytest.raises(NotImplementedError, match="skewed"):
+        patterns(UNEQUAL_CELL).gaussian_source_size(0.6)
+    patterns(np.diag([7.0, 11.0])).gaussian_source_size(0.6)

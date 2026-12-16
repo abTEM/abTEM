@@ -217,6 +217,11 @@ def _scan_axes(measurement):
     return scan_axes
 
 
+def _is_skewed(cell) -> bool:
+    """Whether `cell` (2x2, or None) is a non-orthogonal cell."""
+    return cell is not None and not is_cell_orthogonal(np.asarray(cell, dtype=float))
+
+
 def _scan_sampling(measurements: BaseMeasurements | BaseWaves) -> tuple[float, ...]:
     """The distance between neighbouring scan positions along each scan axis; a
     reversed scan axis has a negative sampling and the same distance."""
@@ -1908,6 +1913,14 @@ class _BaseMeasurement2D(BaseMeasurements):
         (HWHM) γ as their width parameter: for the same FWHM, γ = FWHM / 2
         whereas σ = FWHM / (2√(2 ln 2)) ≈ FWHM / 2.3548.
         """
+        if self._skew_cell() is not None:
+            raise NotImplementedError(
+                "gaussian_filter is not implemented for images of a "
+                "non-orthogonal (skewed) cell: the Gaussian is applied separably "
+                "along the pixel axes, which is anisotropic in physical space "
+                "when those axes are not perpendicular."
+            )
+
         xp = get_array_module(self.array)
 
         if boundary == "periodic":
@@ -3991,6 +4004,14 @@ def _pseudo_voigtian_source_size(
 
 
 def _gaussian_source_size(measurements, sigma: float | tuple[float, float]):
+    if _is_skewed(measurements.metadata.get("cell", None)):
+        raise NotImplementedError(
+            "gaussian_source_size is not implemented for a non-orthogonal "
+            "(skewed) scan cell: the Gaussian is applied separably along the "
+            "scan axes, which is anisotropic in physical space when those axes "
+            "are not perpendicular."
+        )
+
     if len(_scan_axes(measurements)) < 2:
         raise RuntimeError(
             "Gaussian source size not implemented for diffraction patterns with less"
