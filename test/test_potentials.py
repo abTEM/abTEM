@@ -4025,3 +4025,36 @@ def test_order_2_multislice_runs_on_a_skewed_cell():
 
     assert np.all(np.isfinite(exit_waves[2]))
     assert error_2 < error_1
+
+
+@devices
+@pytest.mark.parametrize("projection", ["infinite", "finite"])
+@pytest.mark.parametrize("pbc", [False, [True, True, False], True])
+def test_skew_potential_is_invariant_to_lattice_translations_of_the_atoms(
+    pbc, projection, device
+):
+    """Atoms given a lattice translation away (here 2a - b + c) build the same
+    potential on a hexagonal cell whatever `pbc` says: `Atoms.wrap` is a no-op
+    along a non-periodic axis, so the wrap must be done by hand."""
+    a, c = 3.0, 2.0
+    cell = np.array([[a, 0, 0], [-a / 2, a * np.sqrt(3) / 2, 0], [0, 0, c]])
+    base = np.array([[0.3, 0.4, 0.5], [1.7, 1.1, 1.5]])
+    shift = 2 * cell[0] - cell[1] + cell[2]
+
+    arrays = []
+    for translation in (0 * shift, shift):
+        atoms = Atoms("C2", cell=cell, pbc=pbc, positions=base + translation)
+        potential = Potential(
+            atoms,
+            gpts=(40, 36),
+            slice_thickness=1.0,
+            projection=projection,
+            device=device,
+        )
+        assert not potential.grid.is_orthogonal
+        arrays.append(asnumpy(potential.build(lazy=False).compute().array))
+
+    # Without the fix the difference is ~0.9 of the peak; here it is rounding.
+    np.testing.assert_allclose(
+        arrays[1], arrays[0], atol=1e-5 * np.abs(arrays[0]).max()
+    )

@@ -1661,8 +1661,14 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
                 # Not wrap_and_snap_atoms: it snaps against `np.diag(cell)`,
                 # which is not the right boundary for a non-orthogonal cell.
                 # In place, for the same reason as above.
-                atoms.wrap(eps=0.0)
-                # wrap(eps=0.0) uses strict modulo: z positions that are tiny-negative
+                # Modulo on the fractional coordinates, not ``atoms.wrap``: that
+                # is a no-op along every axis with pbc=False (ASE's default) and
+                # would leave atoms outside the cell (see ``wrap_and_snap_atoms``).
+                # The build is periodic whatever pbc says.
+                cell_matrix = np.asarray(atoms.cell, dtype=float)
+                fractional = np.linalg.solve(cell_matrix.T, atoms.positions.T).T
+                atoms.positions = np.mod(fractional, 1.0) @ cell_matrix
+                # The modulo is strict: z positions that are tiny-negative
                 # (floating-point artifact from ASE surface builders) become z ≈ cell_z
                 # instead of z = 0.  The SliceIndexedAtoms bin edges are nudged down by
                 # 1e-12 to fix cumsum drift, so any atom in (cell_z-1e-12, cell_z) falls
