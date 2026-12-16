@@ -32,6 +32,22 @@ Features:
   electrostatic potential, vector potential and magnetic field from the same calculator(s) in one call,
   returning a `GPAWMagneticFields` bundle with `.tile()`, `.combined_potential()` and `.show()`
   ([PR #326](https://github.com/abTEM/abTEM/pull/326))
+- Skewed (non-orthogonal) in-plane cells are simulated on their own lattice grid: `Potential` and the GPAW and
+  charge-density potentials take `non_orthogonal=` (`None`, the default, detects a non-orthogonal cell whose a and b
+  vectors lie in the xy-plane, `True` forces it and `False` keeps the orthogonalised supercell), and the grid, the
+  free-space propagators, the antialiasing aperture, frequencies, scattering angles, detectors, PRISM
+  (`interpolation=` windows included) and scans follow the cell. `Waves`, `PlaneWave`, `Probe` and `SMatrixArray`
+  take `cell=` (a 2 x 2 array, the rows being the in-plane lattice vectors, the extent defaulting to their lengths when
+  only `gpts` is given); `GridScan` `start`, `end` and `sampling` are distances along the lattice vectors, and
+  `Waves.tile` and `Images.tile` tile the cell too. `DiffractionPatterns.interpolate` (and so
+  `PixelatedDetector(resample=...)`) rescales the cell, and `DomainColoringArtist` draws a skewed complex image as a
+  parallelogram like `ImageArtist`. Not available on a skewed cell, and raising `NotImplementedError` that names the
+  workaround (`non_orthogonal=False` on the potential, or an orthogonalised cell): C-PRISM (`upsample=True`),
+  `Waves.crop`, `Images.crop` and windows with a margin, core-loss and PRISM-EELS (`transition_potential_scan`) and
+  BiP simulations, `GaussianProjectionIntegrals` and `QuasiDipoleProjections`, the Bloch-wave
+  `calculate_cbed_patterns`, and the separable Gaussian filters `Images.gaussian_filter` and
+  `gaussian_source_size`, which are anisotropic along oblique pixel axes
+  ([PR #282](https://github.com/abTEM/abTEM/pull/282))
 
 Bugfixes:
 
@@ -71,6 +87,14 @@ Bugfixes:
   for square pixels), a negative slit width raises a `ValueError`, and so does a negative `width` in
   `interpolate_line` and `interpolate_line_at_position`, where it was a line cut
 
+- Behaviour change: a crystal whose cell is not orthogonal but has its a and b vectors in the xy-plane (a hexagonal
+  cell, say) is no longer orthogonalised into a supercell by default: its `Potential` is built on the skewed grid of
+  its own cell, so the grid, the extent and the number of atoms of the result differ from before. Pass
+  `non_orthogonal=False` for the previous supercell ([PR #282](https://github.com/abTEM/abTEM/pull/282))
+- Behaviour change: the Ewald width of `ChargeDensityPotential` is `min(3 Å, max(30 sampling, 4 density spacing, 2 mean
+  slice thickness))` instead of a fixed 3 Å, so orthogonal builds shift by up to about 5.5e-5 of the maximum
+  ([PR #282](https://github.com/abTEM/abTEM/pull/282))
+
 Performance:
 
 - `ScanNoiseTransform` (`Images.scan_noise`) evaluates the raster-scan sinusoidal distortion as a blocked
@@ -78,6 +102,11 @@ Performance:
   `(num_components, n_x, n_y)` array. For a 512 x 512 frame with 1000 components, peak allocation per axis
   drops from ~4 GB to ~26 MB; values agree to float64 rounding
   ([PR #731](https://github.com/abTEM/abTEM/pull/731))
+- `add_point_charges_fourier` (the nuclear charges of `ChargeDensityPotential`) evaluates the phase of every atom
+  as three one-dimensional exponentials along the reciprocal lattice and sums the atoms as a matrix product, in
+  chunks of `atoms_per_chunk` (default 256) atoms that bound the peak memory, instead of one exponential over the
+  whole grid per atom; values agree to floating-point precision
+  ([PR #282](https://github.com/abTEM/abTEM/pull/282))
 
 Documentation:
 
@@ -87,7 +116,6 @@ Documentation:
 
 Planned for this release (not yet merged):
 
-- Support for skewed pixels (non-orthogonal x,y,z cell axes) ([PR #282](https://github.com/abTEM/abTEM/pull/282))
 - Plasmons: fast `PhaseScramblePlasmons` for multislice and PRISM, and `MonteCarloPlasmons` for Bloch waves
   ([PR #385](https://github.com/abTEM/abTEM/pull/385))
 
