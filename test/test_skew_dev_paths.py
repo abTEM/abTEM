@@ -181,3 +181,22 @@ def test_detector_sensitivity_uses_the_physical_angle_on_a_skewed_grid():
     detector = abtem.AnnularDetector(inner, outer, sensitivity=sensitivity)
     region = detector.get_detector_region(dp, fftshift=False).array / 100.0
     np.testing.assert_allclose(np.sum(dp.array * region), expected, rtol=2e-5)
+
+
+def test_bloch_cbed_refuses_a_skewed_probe_grid():
+    from test_bloch_waves import _cbed_silicon
+
+    bloch_waves, probe, _ = _cbed_silicon()
+    cell = CELL_2D * 3
+    skewed = abtem.Probe(
+        energy=200e3,
+        semiangle_cutoff=9.0,
+        gpts=(32, 32),
+        extent=tuple(np.linalg.norm(cell, axis=1)),
+        cell=cell,
+    )
+    assert not skewed.grid.is_orthogonal
+    with pytest.raises(NotImplementedError, match="skewed"):
+        bloch_waves.calculate_cbed_patterns(skewed, 10.0)
+    # the orthogonal probe is not refused
+    bloch_waves.calculate_cbed_patterns(probe, 10.0)
