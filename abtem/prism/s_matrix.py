@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import inspect
+import numbers
 import operator
 import warnings
 from abc import abstractmethod
@@ -82,6 +83,7 @@ from abtem.measurements import (
 from abtem.multislice import (
     allocate_measurement,
     allocate_multislice_measurements,
+    _require_no_phase_scramble_mixing,
     multislice_and_detect,
 )
 from abtem.potentials.iam import BasePotential, validate_potential
@@ -131,19 +133,27 @@ def _averaged_axes(measurement, num_axes):
     )
 
 
-def _stack_energies(results, energies, axis: int = 0):
+def _stack_energies(results, energy_axis, axis: int = 0, average: bool = True):
     """Stack the results of reducing each energy of a multi-energy ensemble
-    separately along an EnergyAxis. Each result is a measurement, or a list of
-    measurements with one per detector."""
-    energy_axis = EnergyAxis(values=tuple(float(e) for e in energies))
+    separately along its `energy_axis`, which carries the weights and the ensemble
+    mean of a distribution of energies. Each result is a measurement, or a list of
+    measurements with one per detector.
+
+    With `average`, the measurements are averaged over the axes flagged
+    ensemble_mean, as the reduction of a single energy does and as ``Probe`` does
+    for a distribution of energies: the probability-weighted mean over the energies.
+    A caller that defers the averaging of its ensemble axes passes False. Wave
+    functions keep every energy."""
     if isinstance(results[0], (list, ComputableList)):
-        return _wrap_measurements(
-            [
-                stack([r[i] for r in results], energy_axis, axis=axis)
-                for i in range(len(results[0]))
-            ]
-        )
-    return stack(results, energy_axis, axis=axis)
+        stacked = [
+            stack([r[i] for r in results], energy_axis, axis=axis)
+            for i in range(len(results[0]))
+        ]
+    else:
+        stacked = [stack(results, energy_axis, axis=axis)]
+    if average:
+        stacked = [_average_ensemble_axes(m) for m in stacked]
+    return _wrap_measurements(stacked)
 
 
 def _finalize_lazy_measurements(
@@ -1082,15 +1092,17 @@ class SMatrixArray(BaseSMatrix, ArrayObject):
 
     @classmethod
     def _pack_kwargs(cls, kwargs):
+        # The dtype is stored next to the values, which are Python floats.
+        kwargs["wave_vectors_dtype"] = np.dtype(kwargs["wave_vectors"].dtype).name
         kwargs["wave_vectors"] = _pack_wave_vectors(kwargs["wave_vectors"])
         return super()._pack_kwargs(kwargs)
 
     @classmethod
     def _unpack_kwargs(cls, attrs):
         kwargs = super()._unpack_kwargs(attrs)
-        kwargs["wave_vectors"] = np.array(
-            kwargs["wave_vectors"], dtype=get_dtype(complex=False)
-        )
+        # Files written without the dtype hold float64 values.
+        dtype = kwargs.pop("wave_vectors_dtype", "float64")
+        kwargs["wave_vectors"] = np.array(kwargs["wave_vectors"], dtype=dtype)
         return kwargs
 
         # kwargs["wave_vectors"] = _pack_wave_vectors(kwargs["wave_vectors"])
@@ -1105,7 +1117,8 @@ class SMatrixArray(BaseSMatrix, ArrayObject):
     def _packed_wave_vectors(wave_vectors):
         return _pack_wave_vectors(wave_vectors)
 
-    def from_array_and_metadata(array, axes_metadata, metadata):
+    @classmethod
+    def from_array_and_metadata(cls, array, axes_metadata, metadata):
         raise NotImplementedError
 
     @property
@@ -1605,7 +1618,12 @@ class SMatrixArray(BaseSMatrix, ArrayObject):
             )
             for i, energy in enumerate(energies)
         ]
-        return _stack_energies(results, energies, axis=axis)
+        return _stack_energies(
+            results,
+            self.ensemble_axes_metadata[axis].copy(),
+            axis=axis,
+            average=not _defer_frozen_phonon_reduction,
+        )
 
     def reduce(
         self,
@@ -2457,8 +2475,8 @@ class CompressedSMatrixArray(BaseSMatrix, CopyMixin, EqualityMixin):
         waves = xp.zeros((num_positions, num_pixels), dtype=dtype)
 
         mode_chunk = min(num_modes, self._REDUCE_MODE_CHUNK)
-        max_batch = max(
-            1, int(self._REDUCE_BATCH_BYTES // max(num_pixels * mode_chunk * 8, 1))
+        max_batch = self._row_batch_size(
+            num_pixels * mode_chunk, dtype, self._REDUCE_BATCH_BYTES
         )
 
         for k_start in range(0, num_modes, mode_chunk):
@@ -2648,10 +2666,11 @@ class CompressedSMatrixArray(BaseSMatrix, CopyMixin, EqualityMixin):
                 # large (the sub-step groups hold window / step offsets each),
                 # so the rows are processed in chunks within the batch budget
                 # rather than materialized whole
-                row_bytes = (
-                    len(index_y) * len(select_x) * len(select_y) * 8
+                capacity = self._row_batch_size(
+                    len(index_y) * len(select_x) * len(select_y),
+                    self._complex_dtype,
+                    self._REDUCE_BATCH_BYTES,
                 )
-                capacity = max(1, int(self._REDUCE_BATCH_BYTES // row_bytes))
 
                 if capacity >= len(index_x):
                     product = (
@@ -2738,12 +2757,16 @@ class CompressedSMatrixArray(BaseSMatrix, CopyMixin, EqualityMixin):
             self._REDUCE_GPU_ROW_BLOCK_FACTOR if self._device == "gpu" else 2
         )
         budget = min(budget, self._reduce_memory_budget())
-        row_bytes = scan_shape[1] * int(np.prod(window)) * 8
-        num_rows = max(1, int(budget // max(row_bytes, 1)))
+        num_rows = self._row_batch_size(
+            scan_shape[1] * int(np.prod(window)), self._complex_dtype, budget
+        )
         num_rows = min(num_rows, scan_shape[0])
         detect_gpts = self._detection_gpts(detectors)
-        detect_row_bytes = scan_shape[1] * int(np.prod(detect_gpts)) * 8
-        detect_rows = max(1, int(self._REDUCE_BATCH_BYTES // max(detect_row_bytes, 1)))
+        detect_rows = self._row_batch_size(
+            scan_shape[1] * int(np.prod(detect_gpts)),
+            self._complex_dtype,
+            self._REDUCE_BATCH_BYTES,
+        )
         detect_rows = min(detect_rows, num_rows)
 
         keep_interpolated, keep_plane_wave = self._blend_branches(
@@ -3968,6 +3991,7 @@ class CompressedSMatrixArray(BaseSMatrix, CopyMixin, EqualityMixin):
             interpolation=self._interpolation,
             window_gpts=window_gpts,
             position_quantization=self._position_quantization,
+            max_batch_expansion=self._max_batch_expansion,
             blend_angle=self._blend_angle,
             device=self._device,
             metadata=self._metadata,
@@ -4178,6 +4202,26 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
         Interpolation factor in the `x` and `y` directions (default is 1, ie. no
         interpolation). If a single value is provided, assumed to be the same for both
         directions.
+    downsample : {'cutoff', 'valid'} or float or bool
+        Controls whether to downsample the scattering matrix after running the
+        multislice algorithm.
+
+            ``cutoff`` :
+                Downsample to the antialias cutoff scattering angle (default).
+
+            ``valid`` :
+                Downsample to the largest rectangle that fits inside the circle with a
+                radius defined by the antialias cutoff scattering angle.
+
+            float :
+                Downsample to a specified maximum scattering angle [mrad].
+    device : str, optional
+        The calculations will be carried out on this device ('cpu' or 'gpu').
+        Default is 'cpu'. The default is determined by the user configuration.
+    store_on_host : bool, optional
+        If True, store the scattering matrix in host (cpu) memory so that the necessary
+        memory is transferred as chunks to the device to run calculations
+        (default is False).
     upsample : bool, optional
         If True, interpolate the plane-wave expansion built at the given
         interpolation factor back to the full plane-wave expansion of the aperture
@@ -4200,21 +4244,6 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
         branch of the reduction the PRISM algorithm exactly, so the rank is at
         least the number of built beams however large the tolerance. Use
         ``max_rank`` to go below that.
-    max_rank : int, optional
-        Maximum number of modes retained by the compression when
-        ``upsample=True``, keeping those carrying the largest amplitude. If
-        None (default) every mode described above is retained.
-
-        This is the parameter that trades accuracy for the memory and the
-        reduction time, both of which are proportional to the rank: the modes
-        are the bulk of the stored scattering matrix, and the reduction
-        contracts them. It is worth setting when the beams outnumber the
-        intrinsic dimensionality of the specimen, which is the case at small
-        interpolation factors — halving the rank of a factor-2 expansion costs
-        a few percent of the error on the cells measured, while at factor 4
-        there is little to no slack and truncating is expensive. Inspect
-        :attr:`CompressedSMatrixArray.singular_values` to see where the
-        spectrum of a given specimen falls off.
     blend_angle : float or str, optional
         Scattering angle [mrad] above which the reduction of the compressed
         scattering matrix follows the plane-wave (PRISM) reduction of the built
@@ -4230,6 +4259,21 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
         from the aliasing limit of the interpolation,
         ``extent / (2 * interpolation * thickness)``; a number fixes it;
         0 disables blending. Only used when ``upsample=True``.
+    max_rank : int, optional
+        Maximum number of modes retained by the compression when
+        ``upsample=True``, keeping those carrying the largest amplitude. If
+        None (default) every mode described above is retained.
+
+        This is the parameter that trades accuracy for the memory and the
+        reduction time, both of which are proportional to the rank: the modes
+        are the bulk of the stored scattering matrix, and the reduction
+        contracts them. It is worth setting when the beams outnumber the
+        intrinsic dimensionality of the specimen, which is the case at small
+        interpolation factors — halving the rank of a factor-2 expansion costs
+        a few percent of the error on the cells measured, while at factor 4
+        there is little to no slack and truncating is expensive. Inspect
+        :attr:`CompressedSMatrixArray.singular_values` to see where the
+        spectrum of a given specimen falls off.
     window_gpts : one or two int or 'full', optional
         The number of grid points describing the cropping window of the wave
         functions reduced from the compressed scattering matrix. Only used when
@@ -4258,26 +4302,6 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
         ``upsample=True``. It is ignored when the reduced wave functions are
         cropped by the automatic window, and cannot be combined with a cropping
         `window_gpts`.
-    downsample : {'cutoff', 'valid'} or float or bool
-        Controls whether to downsample the scattering matrix after running the
-        multislice algorithm.
-
-            ``cutoff`` :
-                Downsample to the antialias cutoff scattering angle (default).
-
-            ``valid`` :
-                Downsample to the largest rectangle that fits inside the circle with a
-                radius defined by the antialias cutoff scattering angle.
-
-            float :
-                Downsample to a specified maximum scattering angle [mrad].
-    device : str, optional
-        The calculations will be carried out on this device ('cpu' or 'gpu').
-        Default is 'cpu'. The default is determined by the user configuration.
-    store_on_host : bool, optional
-        If True, store the scattering matrix in host (cpu) memory so that the necessary
-        memory is transferred as chunks to the device to run calculations
-        (default is False).
     """
 
     def __init__(
@@ -4289,6 +4313,10 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
         sampling: float | tuple[float, float] = None,
         extent: float | tuple[float, float] = None,
         interpolation: int | tuple[int, int] = 1,
+        downsample: bool | str = "cutoff",
+        # tilt: Tuple[float, float] = (0.0, 0.0),
+        device: str = None,
+        store_on_host: bool = False,
         upsample: bool = False,
         tolerance: float = 1e-3,
         blend_angle: float | str = None,
@@ -4296,10 +4324,6 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
         window_gpts: int | tuple[int, int] = None,
         position_quantization: int = None,
         max_batch_expansion: int | str = "auto",
-        downsample: bool | str = "cutoff",
-        # tilt: Tuple[float, float] = (0.0, 0.0),
-        device: str = None,
-        store_on_host: bool = False,
     ):
         _validate_prism_semiangle_cutoff(semiangle_cutoff)
 
@@ -4316,6 +4340,9 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
                 raise ValueError("Provide a potential or provide 'extent' and 'gpts'.")
         else:
             potential = validate_potential(potential)
+            # the per-wave rescaling of the mixed slices would break the
+            # coherence between the plane waves of the scattering matrix
+            _require_no_phase_scramble_mixing(potential, "the scattering matrix")
             self.grid.match(potential)
             self._grid = _grid_of_potential(potential)
 
@@ -4418,7 +4445,7 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
 
     @property
     def tilt(self):
-        """The small-angle tilt of applied to the Fresnel propagator [mrad]."""
+        """The small-angle tilt of applied to the free-space propagator [mrad]."""
         return 0.0, 0.0
 
     def round_gpts_to_interpolation(self) -> SMatrix:
@@ -4455,6 +4482,10 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
     def _set_energies(self, energy):
         # several energies are carried by the EnergyAxis alone and leave the
         # accelerator without an energy, as for PlaneWave and Probe
+        # the distribution is kept for the weights and the ensemble mean of the axis
+        self._energy_distribution = (
+            energy if isinstance(energy, BaseDistribution) else None
+        )
         if isinstance(energy, BaseDistribution):
             energy = energy.values
         energies = np.atleast_1d(np.asarray(energy, dtype=float)).ravel()
@@ -4471,8 +4502,17 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
     def energy(self) -> float | BaseDistribution:
         """Electron energy [eV], or the distribution of several energies."""
         if len(self._energies) > 1:
+            if self._energy_distribution is not None:
+                return self._energy_distribution
             return validate_distribution(self._energies)
         return self.accelerator.energy
+
+    def _energy_axis(self) -> EnergyAxis:
+        """The ensemble axis of several energies, with the weights and the ensemble
+        mean of the distribution they were given as."""
+        if self._energy_distribution is not None:
+            return EnergyAxis.from_distribution(self._energy_distribution)
+        return EnergyAxis(values=tuple(float(e) for e in self._energies))
 
     @energy.setter
     def energy(self, energy: float | list | np.ndarray | BaseDistribution):
@@ -4499,11 +4539,7 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
     @property
     def ensemble_axes_metadata(self):
         """Axis metadata for each ensemble axis."""
-        energy_meta = (
-            [EnergyAxis(values=tuple(float(e) for e in self._energies))]
-            if len(self._energies) > 1
-            else []
-        )
+        energy_meta = [self._energy_axis()] if len(self._energies) > 1 else []
         potential_meta = (
             self.potential.ensemble_axes_metadata if self.potential is not None else []
         )
@@ -4519,6 +4555,7 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
         """
         clone = self.copy()
         clone._energies = np.array([float(e)])
+        clone._energy_distribution = None
         clone._accelerator = Accelerator(energy=float(e))
         return clone
 
@@ -4573,6 +4610,7 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
 
     @potential.setter
     def potential(self, potential: BasePotential):
+        _require_no_phase_scramble_mixing(potential, "the scattering matrix")
         self._potential = potential
         self._grid = _grid_of_potential(potential)
 
@@ -4699,8 +4737,10 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
         # each plane wave is propagated to every exit plane, hence an automatic
         # batch holds the waves of all exit planes within the chunk size
         exit_planes_shape, _ = self._exit_planes_shape_and_metadata
-        if isinstance(max_batch, int):
-            max_batch = max_batch * reduce(operator.mul, exit_planes_shape + self.gpts)
+        if isinstance(max_batch, numbers.Integral):
+            max_batch = int(max_batch) * reduce(
+                operator.mul, exit_planes_shape + self.gpts
+            )
 
         chunks = validate_chunks(
             shape=(len(self),) + exit_planes_shape + self.gpts,
@@ -4944,10 +4984,7 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
             )[0]
 
         if s_matrix.downsampled_gpts != s_matrix.gpts:
-            waves = waves.downsample(
-                gpts=s_matrix.downsampled_gpts,
-                normalization="intensity",
-            )
+            waves = waves.downsample(gpts=s_matrix.downsampled_gpts)
 
         if s_matrix.store_on_host and s_matrix.device == "gpu":
             waves = waves.to_cpu()
@@ -5217,40 +5254,44 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
         # to ~1e-3 relative, well above the smallest supported tolerance. The
         # eigenvalues near the round-off floor (the coarse expansion is rank
         # deficient) are dropped.
-        # Metal has no double precision at all, so this one accumulation cannot
-        # run on the device. It streams to the host instead of dropping to
-        # single precision, which would cost exactly the spectral resolution the
+        # Metal has no double precision at all, so this double-precision linear
+        # algebra (here and in choosing the retained subspace below) runs on
+        # the host there. It streams to the host instead of dropping to single
+        # precision, which would cost exactly the spectral resolution the
         # paragraph above explains this step exists to keep. The Gram matrix is
         # (n_beams, n_beams) and the transfer is one pass over a matrix the
         # build has already streamed several times.
-        gram_xp = np if device_name_from_array_module(xp) == "mps" else xp
+        double_xp = np if device_name_from_array_module(xp) == "mps" else xp
 
-        gram = gram_xp.zeros((len(matrix), len(matrix)), dtype=np.complex128)
+        def to_double(array):
+            if double_xp is not xp:
+                array = asnumpy(array)
+            return array.astype(np.complex128, copy=False)
+
+        def descending_eigh(hermitian):
+            values, vectors = double_xp.linalg.eigh(hermitian)
+            return double_xp.clip(values[::-1], 0.0, None), vectors[:, ::-1]
+
+        gram = double_xp.zeros((len(matrix), len(matrix)), dtype=np.complex128)
         pixel_batch = self._expansion_batch_size(len(matrix))
         for start in range(0, matrix.shape[1], pixel_batch):
-            chunk = matrix[:, start : start + pixel_batch]
-            if gram_xp is np:
-                chunk = asnumpy(chunk)
-            chunk = chunk.astype(np.complex128)
+            chunk = to_double(matrix[:, start : start + pixel_batch])
             gram += chunk @ chunk.T.conj()
 
-        eigenvalues, eigenvectors = gram_xp.linalg.eigh(gram)
-        eigenvalues = gram_xp.clip(eigenvalues[::-1], 0.0, None)
-        eigenvectors = eigenvectors[:, ::-1]
+        eigenvalues, eigenvectors = descending_eigh(gram)
 
         # a round-off floor only: the tolerance must not truncate here, or the
         # row space of the built beams is already incomplete before the
         # interpolation and the plane-wave branch stops being exact
         keep = max(1, int((eigenvalues > eigenvalues[0] * 1e-14).sum()))
-        singular_values = gram_xp.sqrt(eigenvalues[:keep])
+        singular_values = double_xp.sqrt(eigenvalues[:keep])
 
         # L = V diag(s) and Q = diag(1 / s) V^H T, with T = L Q exact on the
-        # retained subspace
-        beam_factor = (eigenvectors[:, :keep] * singular_values[None]).astype(dtype)
-
-        if gram_xp is not xp:
-            # back to the device now that the double-precision part is done
-            beam_factor = xp.asarray(beam_factor)
+        # retained subspace; back to the device now that the double-precision
+        # part is done
+        beam_factor = xp.asarray(
+            (eigenvectors[:, :keep] * singular_values[None]).astype(dtype)
+        )
 
         dense_indices = self._dense_indices()
 
@@ -5270,13 +5311,27 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
         # branch exact at any tolerance — the blended reduction is bounded by
         # PRISM on every band it covers — while the tolerance still controls the
         # cost of the interpolated part.
-        moment = projected.conj().T @ projected
+        #
+        # The eigendecompositions below are of normal matrices, which square
+        # the condition number, so like the Gram matrix above they are formed
+        # and solved in double precision independently of
+        # ``config['precision']``. In single precision the square roots of
+        # their eigenvalues would be resolved only to ~sqrt(1e-7) = 3e-4 of the
+        # largest, coarser than the 1e-6 floor of the lattice basis, and the
+        # weakest built-beam directions (a few 1e-4 of the largest) would mix
+        # with the round-off null space. The eigendecompositions are only
+        # (rank, rank). In single precision, the double-precision copy of
+        # `projected` and the product forming `moment` typically cost about 1%
+        # of the Gram accumulation above; the ratio is roughly n_dense /
+        # n_pixels, so it grows at large semiangles on coarse grids (an
+        # estimated 4.5% at 50 mrad, 0.1 Å sampling and 80 keV).
+        projected64 = to_double(projected)
+        moment = projected64.conj().T @ projected64
 
         def leading(hermitian, threshold):
-            values, vectors = xp.linalg.eigh(hermitian)
-            values = xp.clip(values[::-1], 0.0, None)
-            count = int((xp.sqrt(values) >= threshold).sum())
-            return vectors[:, ::-1][:, :count].T.conj(), xp.sqrt(values)
+            values, vectors = descending_eigh(hermitian)
+            count = int((double_xp.sqrt(values) >= threshold).sum())
+            return vectors[:, :count].T.conj(), double_xp.sqrt(values)
 
         _, spectrum = leading(moment, 0.0)
         largest = float(spectrum[0]) if len(spectrum) else 0.0
@@ -5287,19 +5342,22 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
         # the floor sits above the single-precision noise of the coarse matrix
         # (~1e-7 relative) and far below any usable tolerance, so the row space
         # is captured whole without admitting round-off directions
-        lattice_rows = projected[xp.asarray(lattice)]
+        lattice_rows = projected64[double_xp.asarray(lattice)]
         lattice_basis, _ = leading(
             lattice_rows.conj().T @ lattice_rows, largest * 1e-6
         )
 
         # what the built beams do not already span, by tolerance
-        residual = xp.eye(moment.shape[0], dtype=dtype)
+        residual = double_xp.eye(moment.shape[0], dtype=np.complex128)
         residual = residual - lattice_basis.conj().T @ lattice_basis
         extra_basis, _ = leading(
             residual @ moment @ residual, self._tolerance * largest
         )
 
-        w = xp.concatenate([lattice_basis, extra_basis], axis=0)
+        w = xp.asarray(
+            double_xp.concatenate([lattice_basis, extra_basis], axis=0).astype(dtype)
+        )
+        spectrum = xp.asarray(spectrum)
 
         # order the retained modes by how much of the expansion they carry, so
         # that a rank cap keeps the largest and the reported spectrum descends;
@@ -5463,7 +5521,7 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
             else:
                 xp = get_array_module(embedded_arrays[0])
                 stacked_array = xp.stack(embedded_arrays, axis=0)
-            energy_ax = EnergyAxis(values=tuple(float(e) for e in self._energies))
+            energy_ax = self._energy_axis()
             return SMatrixArray(
                 array=stacked_array,
                 wave_vectors=union_wave_vectors,
@@ -5720,11 +5778,8 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
         """
 
         if scan is None:
-            scan = GridScan(
-                start=(0, 0),
-                end=self.extent,
-                sampling=self.dummy_probes().aperture.nyquist_sampling,
-            )
+            # the whole extent at the probe's Nyquist sampling, as for any scan
+            scan = GridScan()
 
         if detectors is None:
             detectors = FlexibleAnnularDetector()
@@ -6040,6 +6095,12 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
             detect on the coarser PRISM-cell grid. At ``interpolation > 1`` the
             two grids quantize detector edges differently. Results can then
             differ by a few percent when an edge lies on the bright-field disk edge.
+            The single-channel beam-basis reduction (``double_channel=False``) raises
+            a ``NotImplementedError`` for a ``WavesDetector``, a ``PixelatedDetector``
+            in real space and a ``PixelatedDetector`` with ``margin`` or
+            ``window_func``, which read or crop the field in a frame it does not
+            return to the cell; use ``double_channel=True`` or ``"real_space"`` for
+            them.
         partitions_s1, partitions_s2 : int or None, optional
             BiP-PRISM (paper Alg. 5) beam partitioning: build ``S1`` (aperture) and
             ``S2`` (detector) on sparse hex-ring parent beams with this many radial
@@ -6112,11 +6173,8 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
             )
 
         if scan is None:
-            scan = GridScan(
-                start=(0, 0),
-                end=self.extent,
-                sampling=self.dummy_probes().aperture.nyquist_sampling,
-            )
+            # the whole extent at the probe's Nyquist sampling, as for any scan
+            scan = GridScan()
 
         # The documented default, as in :meth:`scan`. Left to validate_detectors,
         # None became a WavesDetector, so a scan with no detectors gave the
@@ -6157,15 +6215,19 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
                 )
                 for e in self._energies
             ]
-            return _stack_energies(results, self._energies)
+            return _stack_energies(results, self._energy_axis())
 
         detectors = validate_detectors(detectors)
         scan = validate_scan(scan, self)
         lazy = validate_lazy(lazy)
 
         if reduction != "real_space":
-            from abtem.inelastic.core_loss import _check_collection_angle
+            from abtem.inelastic.core_loss import (
+                _check_collection_angle,
+                _check_single_channel_detectors,
+            )
 
+            _check_single_channel_detectors(detectors, double_channel)
             _check_collection_angle(self, detectors, collection_angle)
 
         if not lazy:
@@ -6412,7 +6474,7 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
                 )
                 for e in self._energies
             ]
-            return _stack_energies(results, self._energies)
+            return _stack_energies(results, self._energy_axis())
 
         if self._upsample_enabled:
             # the compressed scattering matrix spans the full downsampled grid
