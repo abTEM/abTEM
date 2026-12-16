@@ -317,6 +317,10 @@ def _refine_grid(array: np.ndarray, new_shape: tuple[int, int, int]) -> np.ndarr
     for which Fourier zero-padding is the exact, natural analogue -- verified to
     agree with GPAW's own `Transformer` to 1 part in 1e6 when applied to the same
     array.
+
+    Zero-padding assumes the array is periodic along every axis. A GPAW cell that is
+    not periodic along z (a slab or molecule in vacuum) has a potential that is not
+    equal at the two z faces, and the refinement may ring near them.
     """
     old_shape = array.shape
     if tuple(new_shape) == old_shape:

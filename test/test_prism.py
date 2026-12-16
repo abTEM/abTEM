@@ -8,6 +8,7 @@ from hypothesis import assume, given
 from utils import (assert_array_matches_device, assert_array_objects_equal,
                    devices, requires_gpu, to_host_array)
 
+import abtem
 from abtem import GridScan, WavesDetector
 from abtem.core.backend import cp
 
@@ -397,74 +398,56 @@ def test_prism_non_orthogonal_matches_multislice_haadf():
     assert rel < 1e-4
 
 
-# @given(atoms=abtem_st.atoms(min_side_length=5, max_side_length=10),
-#        gpts=abtem_st.gpts(min_value=32, max_value=64),
-#        planewave_cutoff=st.floats(10, 15),
-#        interpolation=st.integers(min_value=1, max_value=4),
-#        energy=st.floats(100e3, 200e3),
-#        data=st.data())
-# @pytest.mark.parametrize('lazy', [True])
-# @pytest.mark.parametrize('device', ['cpu'])
-# def test_prism_interpolation(data, atoms, gpts, planewave_cutoff, energy, lazy, device, interpolation):
-#     detectors = data.draw(abtem_st.detectors(max_detectors=1))
-#
-#     potential = Potential(atoms, gpts=gpts, device=device).build(lazy=lazy)
-#     # scan = GridScan(start=(0, 0), end=potential.extent)
-#     #
-#     # probe = Probe(semiangle_cutoff=planewave_cutoff, energy=energy, device=device)
-#     # probe.grid.match(potential)
-#
-#     # tiled_potential = potential.tile((interpolation,) * 2)
-#     s_matrix = SMatrix(potential=potential, interpolation=interpolation, planewave_cutoff=planewave_cutoff,
-#                        energy=energy, device=device, downsample=False)
-#
-#     # diffraction_pattern = probe.build(lazy=False).diffraction_patterns()
-#     prism_diffraction_pattern = s_matrix.build(stop=0, lazy=False).reduce().diffraction_patterns()
-#
-#     # xp = get_array_module(device)
-#     # assume(xp.abs(diffraction_pattern.array - prism_diffraction_pattern.array).max() < 1e-6)
-#     # assume_valid_probe_and_detectors(probe, detectors)
-#     #
-#     # measurement = probe.scan(potential, scan=scan, detectors=detectors, lazy=lazy)
-#     # prism_measurement = s_matrix.scan(scan=scan, detectors=detectors, lazy=lazy)
-#     #
-#     # assert np.allclose(measurement.array, prism_measurement.array, atol=1e-6)
-#
-# #
-#
+@devices
+def test_prism_interpolation_windows_follow_the_probe_on_a_skewed_cell(device):
+    """With interpolation=2 the S-matrix reduction crops a window around the probe,
+    mapped to pixels by the inverse of the skewed sampling vectors. On a cell with
+    |a1| != |a2| and a 70 degree angle, a swapped or unscaled axis puts the probe
+    far from the window centre. Compared with the multislice exit wave of the same
+    probe, rolled to the centre of the window by a NumPy mapping of the position:
+    measured 0.04 of the peak for interpolation 2 (a wrong window gives 1.7-2.0)."""
+    import ase
 
-#
-#
-#
-# @given(atoms=abtem_st.atoms(min_side_length=5, max_side_length=10),
-#        gpts=abtem_st.gpts(min_value=32, max_value=64),
-#        planewave_cutoff=st.floats(5, 15),
-#        energy=st.floats(100e3, 200e3),
-#        interpolation=st.integers(min_value=2, max_value=4),
-#        distribute_scan=st.tuples(st.integers(min_value=1, max_value=3), st.integers(min_value=1, max_value=3)),
-#        data=st.data())
-# @pytest.mark.parametrize('lazy', [True])
-# @pytest.mark.parametrize('device', ['cpu', gpu])
-# @pytest.mark.parametrize('store_on_host', [False, True])
-# def test_distribute_scan(data, atoms, gpts, planewave_cutoff, energy, lazy, distribute_scan, interpolation,
-#                          device, store_on_host):
-#     detectors = data.draw(abtem_st.detectors(allow_detect_every=lazy, max_detectors=1))
-#
-#     s_matrix = SMatrix(potential=atoms, gpts=gpts, interpolation=interpolation, planewave_cutoff=planewave_cutoff,
-#                        energy=energy, device=device, store_on_host=True)
-#
-#     probe = s_matrix.build(stop=0, lazy=True).comparable_probe()
-#
-#     assert isinstance(s_matrix.build().compute().array, np.ndarray)
-#
-#     assume_valid_probe_and_detectors(probe, detectors)
-#
-#     scan = GridScan()
-#     measurements = s_matrix.scan(scan=scan, detectors=detectors, distribute_scan=distribute_scan, lazy=lazy,
-#                                  downsample=False)
-#     measurements.compute()
-#
-#     assert_scanned_measurement_as_expected(measurements, atoms, probe, detectors, scan)
+    a1, a2, angle = 3.0, 3.9, np.deg2rad(70.0)
+    cell = np.array(
+        [[a1, 0, 0], [a2 * np.cos(angle), a2 * np.sin(angle), 0], [0, 0, 2.0]]
+    )
+    atoms = ase.Atoms("C", cell=cell, pbc=True, positions=[(0, 0, 0)]) * (4, 4, 1)
+    potential = abtem.Potential(
+        atoms, gpts=(96, 96), slice_thickness=2.0, device=device
+    )
+    assert not potential.grid.is_orthogonal
+
+    positions = [(2.0, 1.5), (5.1, 3.3), (8.0, 5.5)]
+    scan = abtem.CustomScan(positions)
+    probe = abtem.Probe(energy=100e3, semiangle_cutoff=20.0, device=device)
+    probe.grid.match(potential)
+    reference = to_host_array(probe.multislice(potential, scan=scan))
+
+    s_matrix = abtem.SMatrix(
+        potential=potential,
+        energy=100e3,
+        semiangle_cutoff=20.0,
+        interpolation=2,
+        downsample=False,
+        device=device,
+    )
+    windows = to_host_array(
+        s_matrix.build(lazy=False).reduce(scan=scan, detectors=WavesDetector())
+    )
+    assert windows.shape == (3, 48, 48)
+
+    # pixel i, j sits at i a1/n1 + j a2/n2: the NumPy inverse of that mapping
+    cell_2d = potential.grid.cell
+    pixel_vectors = cell_2d / np.array(potential.gpts)[:, None]
+    for position, window, exit_wave in zip(positions, windows, reference):
+        pixel = np.rint(np.array(position) @ np.linalg.inv(pixel_vectors)).astype(int)
+        expected = np.roll(exit_wave, (24 - pixel[0], 24 - pixel[1]), axis=(0, 1))
+        expected = np.abs(expected[:48, :48])
+        window = np.abs(window)
+        window /= np.linalg.norm(window)
+        expected /= np.linalg.norm(expected)
+        assert np.abs(window - expected).max() < 0.1 * expected.max()
 
 
 def test_prism_aberrated_ctf_matches_probe():

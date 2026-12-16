@@ -33,7 +33,7 @@ from abtem.core.grid import (
     polar_spatial_frequencies,
     spatial_frequencies,
 )
-from abtem.core.utils import CopyMixin, EqualityMixin, get_dtype
+from abtem.core.utils import CopyMixin, EqualityMixin, _hashable_cell, get_dtype
 from abtem.parametrizations import PengParametrization, validate_parametrization
 
 if cp is not None:
@@ -57,15 +57,21 @@ if TYPE_CHECKING:
     from abtem.parametrizations import Parametrization
 
 
-def _require_orthogonal_cell(cell: Optional[np.ndarray]) -> None:
-    """Raise if a non-orthogonal cell is passed to an integrator that does not yet
-    support skewed grids."""
+def _require_orthogonal_cell(
+    cell: Optional[np.ndarray],
+    integrator: str = "this projection integrator",
+    workaround: str = "pass non_orthogonal=False to the potential to build it on "
+    "the orthogonalised cell, as before, or use the default "
+    "ScatteringFactorProjectionIntegrals",
+) -> None:
+    """Raise if a skewed cell is passed to an integrator that does not support
+    skewed grids, naming the integrator and the way round it."""
     if cell is None:
         return
     if not is_cell_orthogonal(cell):
         raise NotImplementedError(
-            "this projection integrator does not yet support non-orthogonal grids; "
-            "use the (default) ScatteringFactorProjectionIntegrals"
+            f"{integrator} does not support a skewed (non-orthogonal) cell; "
+            f"{workaround}"
         )
 
 
@@ -224,20 +230,34 @@ def _precision_key() -> str:
     return str(np.dtype(get_dtype(complex=False)))
 
 
-def _hashable_cell(cell: Optional[np.ndarray]) -> Optional[tuple]:
-    """Convert a cell (array-like or ``None``) to a hashable, immutable form
-    suitable for use as a cache-key component.
+def _gaussian_smooth_slice(
+    array, sigma: float, sampling: tuple[float, float], cell: Optional[np.ndarray]
+):
+    """Smooth a periodic slice with an isotropic Gaussian of standard deviation
+    ``sigma`` [Å] per Cartesian direction.
 
-    A skewed cell changes the reciprocal metric the scattering factor is built
-    from, so a key without it would serve one cell's array to a different
-    cell's request -- the same class of bug ``_precision_key`` exists to avoid
-    elsewhere in this file. Duplicated from
-    ``abtem.measurements._hashable_cell`` rather than imported, to avoid a
-    circular import (``measurements`` sits above this module).
+    On an orthogonal grid (``cell`` None) this is a per-axis pixel Gaussian. On a
+    skewed grid that would be anisotropic, because the pixel axes are not
+    orthogonal in space, so the Gaussian is applied in Fourier space with
+    ``exp(-2 pi^2 sigma^2 |k|^2)``, ``k = h1 b1 + h2 b2`` from the reciprocal
+    lattice vectors ``b`` of the in-plane cell and the pixel frequencies ``h``.
+    Shared by every skew build path (CPU stamping and native kernels alike).
     """
     if cell is None:
-        return None
-    return tuple(tuple(float(x) for x in row) for row in np.asarray(cell))
+        return get_ndimage_module(array).gaussian_filter(
+            array, sigma=sigma / np.array(sampling), mode="wrap"
+        )
+
+    xp = get_array_module(array)
+    in_plane = np.asarray(cell, dtype=float)[:2, :2]
+    reciprocal = np.linalg.inv(in_plane).T  # rows b1, b2 [1/Å]
+    h1 = np.fft.fftfreq(array.shape[0], 1 / array.shape[0])  # integer indices
+    h2 = np.fft.fftfreq(array.shape[1], 1 / array.shape[1])
+    k = h1[:, None, None] * reciprocal[0] + h2[None, :, None] * reciprocal[1]
+    kernel = np.exp(-2 * np.pi**2 * sigma**2 * np.sum(k**2, axis=-1))
+    kernel = xp.asarray(kernel, dtype=array.dtype)
+    spectrum = fft2(array.astype(xp.result_type(array.dtype, xp.complex64)))
+    return ifft2(spectrum * kernel).real.astype(array.dtype)
 
 
 def _device_cache_key(device, like=None) -> str | tuple[str, int]:
@@ -684,7 +704,7 @@ class GaussianProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         device: str = "cpu",
         cell: Optional[np.ndarray] = None,
     ) -> np.ndarray:
-        _require_orthogonal_cell(cell)
+        _require_orthogonal_cell(cell, "GaussianProjectionIntegrals")
         xp = get_array_module(device)
 
         array = xp.zeros(gpts, dtype=get_dtype(complex=True))
@@ -1944,9 +1964,11 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
                 )
 
             if smoothed:
-                sigma = self._parametrization.sigmas[symbol] / np.array(sampling)
-                temp = get_ndimage_module(temp).gaussian_filter(
-                    temp, sigma=sigma, mode="wrap"
+                temp = _gaussian_smooth_slice(
+                    temp,
+                    self._parametrization.sigmas[symbol],
+                    sampling,
+                    cell if skew else None,
                 )
                 array += temp
 
