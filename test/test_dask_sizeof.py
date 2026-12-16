@@ -23,7 +23,6 @@ ndarray *before* abtem is imported needs a process of its own.
 from __future__ import annotations
 
 import json
-import statistics
 import subprocess
 import sys
 
