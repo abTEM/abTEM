@@ -117,7 +117,8 @@ Bugfixes:
   object that several elements reference once, as dask does for pandas object columns: an array of more than 100
   elements is weighed from a random sample of 100, an element seen once in it standing for its share of the array,
   so that distinct objects among a repeated filler such as `None` are still scaled up to the array, and one seen
-  several times for itself. With very many heavy objects that each repeat rarely, an estimate can still fall short.
+  several times for itself. A heavy object held by only a few slots can still be missed by the sample, with
+  probability about (1 - m / n)^100 for m of n slots, and the estimate then falls short.
   Counted per element, one 10 kB string referenced 1000 times weighed 10 MB, which misled the spill and rebalance
   decisions of any dask computation in the process, abTEM's or not. The size of abTEM's wrapped payloads is unchanged
 - A multislice that detects only `WavesDetector` no longer computes a diffraction-pattern FFT for every detected exit

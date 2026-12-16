@@ -64,8 +64,9 @@ def _sizeof_object_ndarray(x: np.ndarray) -> int:
     fewer is weighed exactly. An element seen once in the sample stands for its share
     of the array, and one seen several times for itself, so an object referenced by
     many elements is counted once while distinct large objects among a repeated
-    filler such as ``None`` are still scaled up to the array. With very many
-    heavy objects that each repeat rarely, an estimate can still fall short.
+    filler such as ``None`` are still scaled up to the array. A heavy object held by
+    only a few slots can still be missed by the sample, with probability about
+    ``(1 - m / n) ** 100`` for ``m`` of ``n`` slots, and the estimate then falls short.
     """
     if 0 in x.strides:  # a broadcast view holds the references of its base only
         x = x[tuple(slice(None) if s != 0 else slice(1) for s in x.strides)]

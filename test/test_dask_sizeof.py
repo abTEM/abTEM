@@ -220,8 +220,10 @@ def test_object_array_of_a_few_heavy_objects_repeated_is_not_undercounted(cold):
     sample counts once, so an undersized sample misses repeated objects that it
     does not see, and an estimate falls short. Over 301 weighings with fixed
     seeds the smallest stays above 0.7 of the true size: a weighing falls below
-    that only when 3 of the 8 objects are missed by the sample of 100 (about 1e-6
-    per weighing), where a sample of 10 does so in about 3 % of the weighings."""
+    that only when 3 of the 8 objects are missed by the sample of 100 (at most 1.6e-8
+    per weighing, the sum over the triples of objects of the chance that the sample
+    misses all three; 5e-6 over the 301), where a sample of 10 does so in about 3 %
+    of the weighings."""
     assert cold["roundrobin_smallest_estimate_over_true"] >= 0.7
 
 
