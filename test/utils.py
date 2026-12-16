@@ -601,3 +601,18 @@ def exactly_dividing_lengths():
             if quotient.denominator == 1:
                 pairs.append((float(length), float(step), int(quotient)))
     return pairs
+
+
+def jittered_snapshots(shape, base=None, scale=0.05, seed=0):
+    """An object array of ``shape`` with a randomly displaced copy of ``base`` in
+    every cell: the independent snapshots of an ``AtomsEnsemble`` (1D) or an
+    ``EnergyResolvedAtomsEnsemble`` (energies x configurations)."""
+    if base is None:
+        base = ase.build.mx2("WSe2", vacuum=2)
+    rng = np.random.default_rng(seed)
+    snapshots = np.empty(shape, dtype=object)
+    for index in np.ndindex(shape):
+        snapshot = base.copy()
+        snapshot.positions += rng.normal(scale=scale, size=snapshot.positions.shape)
+        snapshots[index] = snapshot
+    return snapshots

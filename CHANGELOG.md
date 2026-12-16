@@ -46,6 +46,15 @@ Bugfixes:
   loss x configuration) ([PR #650](https://github.com/abTEM/abTEM/pull/650)), and a `GPAWPotential` of a single
   calculator with an `EnergyResolvedAtomsEnsemble` as `frozen_phonons` raises a `ValueError` at construction, as
   with an `AtomsEnsemble` ([PR #563](https://github.com/abTEM/abTEM/pull/563))
+- Behaviour change: a `Potential` of an `EnergyResolvedAtomsEnsemble` with more than one snapshot (energies times
+  configurations) is no longer sliced and gridded commensurately with its first snapshot, in the 1.1.0 package and
+  on `dev` before this fix; it is sliced like an `AtomsEnsemble` of several configurations, in equal slices on the
+  plain grid. The same count applies to an `AtomsEnsemble` given as a multi-axis array: shape `(1, 3)` was searched
+  on its first frame and is now sliced uniformly. For `bulk("Si", cubic=True) * (1, 1, 2)` with `slice_thickness=2` and `gpts=64` that is 6 slices of
+  1.81 Å where there were 9 uneven ones, so phonon-loss results change. A single snapshot is still searched. The
+  slice boundaries may now lie on atomic planes, so with several z-displaced configurations use
+  `projection="finite"` (see the `EnergyResolvedAtomsEnsemble` notes), or give `num_slices` or a sequence of slice
+  thicknesses to choose the slicing explicitly ([PR #735](https://github.com/abTEM/abTEM/pull/735))
 - The spline interpolation fix of `interpolate_line` also applies to `momentum_resolved_spectrum` with a
   `SpectralSlitDetector`, whose values change by 5e-6 to 4e-5 of the maximum for random data in the cases checked
   ([PR #680](https://github.com/abTEM/abTEM/pull/680))
