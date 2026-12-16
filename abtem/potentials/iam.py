@@ -2325,7 +2325,8 @@ class FieldArray(BaseField, ArrayObject):
         repetitions: two or three int
             The number of repetitions of the potential along each axis. NOTE: if three
             integers are given, the last represents the number of repetitions along the
-            `z`-axis.
+            `z`-axis. A built `CrystalPotential` that corrects its surfaces cannot be
+            tiled along `z`, since every junction would have the surfaces of a slab.
 
         Returns
         -------
@@ -2336,6 +2337,8 @@ class FieldArray(BaseField, ArrayObject):
             repetitions = (repetitions[0], repetitions[1], 1)
 
         assert len(repetitions) == 3
+        if repetitions[2] > 1 and _has_slab_surfaces(self):
+            raise ValueError(_SLAB_SURFACES_STACKED_ALONG_Z)
 
         tile_reps = [1] * len(self.array.shape)
         tile_reps[-self._base_dims] = repetitions[2]
@@ -2358,6 +2361,7 @@ class FieldArray(BaseField, ArrayObject):
             slice_thickness=new_slice_thickness,
             extent=new_extent,
             ensemble_axes_metadata=self.ensemble_axes_metadata,
+            metadata=self.metadata,
         )
 
     def to_hyperspy(self, transpose: bool = True):
@@ -2800,6 +2804,33 @@ def _surface_units(
     )
 
 
+# The metadata key that marks a built potential whose first and last slices are the
+# surfaces of a slab, so that it is not stacked along z either.
+_SLAB_SURFACES = "slab_surfaces"
+
+_SLAB_SURFACES_STACKED_ALONG_Z = (
+    "A potential stacked along z from a CrystalPotential that corrects its "
+    "surfaces, or from its build, would have the surfaces of a slab at every "
+    "junction between its repetitions. Pass correct_surfaces=False to the crystal "
+    "that corrects them."
+)
+
+
+def _has_slab_surfaces(unit) -> bool:
+    """Whether a crystal anywhere down the chain of units of `unit` corrects its
+    surfaces, or `unit` is the built potential of such a crystal."""
+    while isinstance(unit, CrystalPotential):
+        if (
+            _surface_units(
+                unit.potential_unit, unit.correct_surfaces, unit.repetitions[2]
+            )
+            is not None
+        ):
+            return True
+        unit = unit.potential_unit
+    return bool(getattr(unit, "metadata", {}).get(_SLAB_SURFACES, False))
+
+
 # The distance from the entrance or exit plane of a crystal, in Å, within which the
 # potential of an atom is not corrected well by `correct_surfaces`.
 _SURFACE_ATOM_WARNING_DISTANCE = 0.3
@@ -2927,8 +2958,9 @@ class CrystalPotential(_PotentialBuilder):
         A `CrystalPotential` that stacks a unit along z cannot have a unit that
         corrects its surfaces, at any depth of nested crystals, since every junction
         would have the surfaces of a slab. A built crystal (a `PotentialArray` from
-        `build()`) is such a slab and carries no flag to check, so it must not be
-        stacked along z either.
+        `build()`) is such a slab: its metadata has ``slab_surfaces`` set, and
+        stacking it along z, as the unit of a `CrystalPotential` or with
+        `PotentialArray.tile`, raises the same error.
 
         The potential of ``1 + min(repetitions[2], 2 * ceil(cutoff / unit height))``
         units is held per configuration of the unit, for the calculation of which
@@ -3102,23 +3134,8 @@ class CrystalPotential(_PotentialBuilder):
         self._correct_surfaces = bool(correct_surfaces)
         if self._correct_surfaces and not _box_strain_warning_suppressed.get():
             _warn_if_atoms_near_surfaces(potential_unit, repetitions[2])
-        if repetitions[2] > 1:
-            # a crystal anywhere down the chain of units
-            unit = potential_unit
-            while isinstance(unit, CrystalPotential):
-                if (
-                    _surface_units(
-                        unit.potential_unit, unit.correct_surfaces, unit.repetitions[2]
-                    )
-                    is not None
-                ):
-                    raise ValueError(
-                        "A CrystalPotential stacked along z from a CrystalPotential "
-                        "that corrects its surfaces would have the surfaces of a "
-                        "slab at every junction between its repetitions. Pass "
-                        "correct_surfaces=False to the crystal that corrects them."
-                    )
-                unit = unit.potential_unit
+        if repetitions[2] > 1 and _has_slab_surfaces(potential_unit):
+            raise ValueError(_SLAB_SURFACES_STACKED_ALONG_Z)
         self._mixing = mixing
         if self._phase_scrambles and tuple(repetitions[:2]) != (1, 1):
             raise ValueError(
@@ -3235,7 +3252,10 @@ class CrystalPotential(_PotentialBuilder):
             functions.
         """
         self._require_unmixed("build()")
-        return super().build(first_slice, last_slice, max_batch, lazy, _members)
+        potential = super().build(first_slice, last_slice, max_batch, lazy, _members)
+        if _has_slab_surfaces(self):
+            potential.metadata[_SLAB_SURFACES] = True
+        return potential
 
     @property
     def seeds(self):

@@ -357,6 +357,41 @@ def test_a_crystal_stacked_along_z_from_a_deeper_correcting_crystal_raises(silic
     CrystalPotential(middle, (2, 2, 1))
 
 
+@pytest.mark.parametrize("lazy", [False, True])
+def test_a_built_correcting_crystal_stacked_along_z_raises(silicon, lazy):
+    """A built crystal has no chain of units to check, so its build is marked."""
+    built = CrystalPotential(_unit(silicon), (1, 1, 2)).build(lazy=lazy)
+    with pytest.raises(ValueError, match="correct_surfaces=False"):
+        CrystalPotential(built, (1, 1, 2))
+    with pytest.raises(ValueError, match="correct_surfaces=False"):
+        built.tile((1, 1, 2))
+    # tiled laterally, it is one slab
+    CrystalPotential(built, (2, 2, 1))
+    built.tile((2, 2))
+
+
+def test_a_built_correcting_crystal_tiled_laterally_is_still_a_slab(silicon):
+    """The mark survives a lateral tile, so the tiled crystal is not stacked along z."""
+    built = CrystalPotential(_unit(silicon), (1, 1, 2)).build(lazy=False)
+    tiled = built.tile((2, 1))
+    assert tiled.metadata["slab_surfaces"] is True
+    with pytest.raises(ValueError, match="correct_surfaces=False"):
+        CrystalPotential(tiled, (1, 1, 2))
+    with pytest.raises(ValueError, match="correct_surfaces=False"):
+        tiled.tile((1, 1, 2))
+
+
+def test_a_built_crystal_without_correction_stacked_along_z_is_the_stack(silicon):
+    unit = _unit(silicon)
+    built = CrystalPotential(unit, (1, 1, 2), correct_surfaces=False).build(lazy=False)
+    flat = CrystalPotential(unit, (1, 1, 4), correct_surfaces=False)
+    flat = flat.build(lazy=False).array
+    np.testing.assert_array_equal(
+        CrystalPotential(built, (1, 1, 2)).build(lazy=False).array, flat
+    )
+    np.testing.assert_array_equal(built.tile((1, 1, 2)).array, flat)
+
+
 def test_a_nested_crystal_without_inner_correction_is_the_stack(silicon):
     unit = _unit(silicon)
     inner = CrystalPotential(unit, (2, 2, 1), correct_surfaces=False)
