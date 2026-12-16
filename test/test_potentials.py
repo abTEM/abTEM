@@ -924,6 +924,60 @@ def test_potential_array_slicing_maps_exit_planes():
     assert np.allclose(whole.array, split.array)
 
 
+def _tile_potential(device, exit_planes=None, frozen_phonons=False):
+    """A few slices, 24 x 16 gpts, optionally two frozen-phonon configurations."""
+    atoms = si_cubic_atoms()
+    if frozen_phonons:
+        atoms = abtem.FrozenPhonons(atoms, num_configs=2, sigmas=0.05, seed=1)
+    potential = Potential(
+        atoms,
+        gpts=(24, 16),
+        slice_thickness=si_cubic_atoms().cell[2, 2] / 4,
+        exit_planes=exit_planes,
+        device=device,
+    )
+    return potential.build(lazy=False)
+
+
+@devices
+def test_tile_laterally_keeps_the_exit_planes(device):
+    potential = _tile_potential(device, exit_planes=1)
+    n = potential.num_slices
+    assert potential.exit_planes == (-1,) + tuple(range(n))
+
+    tiled = potential.tile((2, 3))
+    assert tiled.gpts == (48, 48)
+    assert tiled.exit_planes == potential.exit_planes
+
+
+@devices
+def test_tile_along_z_keeps_a_default_exit_plane_the_last_slice(device):
+    potential = _tile_potential(device)
+    n = potential.num_slices
+    assert potential.exit_planes == (n - 1,)
+
+    assert potential.tile((2, 3, 3)).exit_planes == (3 * n - 1,)
+
+
+@devices
+def test_tile_along_z_repeats_explicit_exit_planes_per_repetition(device):
+    potential = _tile_potential(device, exit_planes=(-1, 1), frozen_phonons=True)
+    n = potential.num_slices
+    assert potential.exit_planes == (-1, 1)
+
+    tiled = potential.tile((2, 3, 3))
+    assert tiled.shape == (2, 3 * n, 48, 48)
+    assert tiled.exit_planes == (-1, 1, n + 1, 2 * n + 1)
+
+
+@devices
+def test_tile_keeps_the_energy_of_a_transmission_function(device):
+    transmission = _tile_potential(device).transmission_function(100e3)
+
+    assert transmission.tile((2, 3)).energy == 100e3
+    assert transmission.tile((2, 3, 3)).energy == 100e3
+
+
 class TestIntegratorSharedAcrossEnsemble:
     """generate_blocks()/ensemble_blocks() reconstruct a fresh Potential per
     ensemble member. The integrator must be passed through by reference, not

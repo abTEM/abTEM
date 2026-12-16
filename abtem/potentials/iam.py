@@ -523,6 +523,23 @@ def _validate_exit_planes(exit_planes, num_slices):
     return exit_planes
 
 
+def _tiled_exit_planes(exit_planes, num_slices, repetitions):
+    """The exit planes of `num_slices` slices with `exit_planes`, repeated
+    `repetitions` times along z: the planes of each repetition are offset by the
+    slices of the repetitions before it, the entrance plane (-1) is kept once, and
+    the default of the exit surface only stays the last slice."""
+    exit_planes = tuple(exit_planes)
+    if exit_planes == (num_slices - 1,):
+        return (num_slices * repetitions - 1,)
+
+    return tuple(
+        plane + i * num_slices
+        for i in range(repetitions)
+        for plane in exit_planes
+        if plane >= 0 or i == 0
+    )
+
+
 def _require_cell_transform(cell, box, plane, origin):
     """
     Whether atoms with the given cell must be transformed (rotated, translated,
@@ -2336,7 +2353,10 @@ class FieldArray(BaseField, ArrayObject):
         Returns
         -------
         PotentialArray object
-            The tiled potential.
+            The tiled potential. The exit planes of a lateral tiling are unchanged. A
+            tiling along `z` repeats them for each repetition, offset by the slices of
+            the repetitions before it, and keeps the exit surface of a potential that
+            has only that as the last slice.
         """
         if len(repetitions) == 2:
             repetitions = (repetitions[0], repetitions[1], 1)
@@ -2360,13 +2380,19 @@ class FieldArray(BaseField, ArrayObject):
         else:
             new_extent = None
         new_slice_thickness = tuple(np.tile(self.slice_thickness, repetitions[2]))
+        new_exit_planes = _tiled_exit_planes(
+            self.exit_planes, self.num_slices, repetitions[2]
+        )
 
+        kwargs = self._copy_kwargs(
+            exclude=("array", "slice_thickness", "extent", "sampling", "exit_planes")
+        )
         return self.__class__(
             array=new_array,
             slice_thickness=new_slice_thickness,
             extent=new_extent,
-            ensemble_axes_metadata=self.ensemble_axes_metadata,
-            metadata=self.metadata,
+            exit_planes=new_exit_planes,
+            **kwargs,
         )
 
     def to_hyperspy(self, transpose: bool = True):
