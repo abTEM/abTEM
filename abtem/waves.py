@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import itertools
+import numbers
 import warnings
 from abc import abstractmethod
 from copy import copy
@@ -61,12 +62,14 @@ from abtem.measurements import (
     DiffractionPatterns,
     Images,
     RealSpaceLineProfiles,
+    _increasing_scan_index,
 )
 from abtem.multislice import (
     _DETECTORS_ELASTIC_MESSAGE,
     _FULL_EXPANSION_SCOPE_MESSAGE,
     MultisliceTransform,
     _is_full_expansion_scope,
+    _uses_phase_scramble_mixing,
     transition_potential_multislice_and_detect,
 )
 from abtem.potentials.iam import BasePotential, PotentialArray, validate_potential
@@ -119,12 +122,75 @@ def _ensure_parity_of_gpts(
 
 
 def _antialias_cutoff_gpts(
-    gpts: tuple[int, int], sampling: tuple[float, float]
+    gpts: tuple[int, int],
+    sampling: tuple[float, float],
+    extent: Optional[tuple[float, float]] = None,
 ) -> tuple[int, int]:
+    """The number of points within the antialias cutoff of a grid of the given
+    ``sampling``, on a grid of ``gpts`` points spanning ``extent`` (by default the
+    grid of ``gpts`` points at ``sampling``).
+
+    The count takes the parity of the number of points of the grid at ``sampling``
+    that spans ``extent`` when that number is an integer, as it is for downsampled or
+    tiled waves, and the parity of ``gpts`` otherwise."""
     kcut = 2.0 / 3.0 / max(sampling)
-    extent = gpts[0] * sampling[0], gpts[1] * sampling[1]
+    if extent is None:
+        extent = gpts[0] * sampling[0], gpts[1] * sampling[1]
     new_gpts = safe_floor_int(kcut * extent[0]), safe_floor_int(kcut * extent[1])
-    return _ensure_parity_of_gpts(new_gpts, gpts, parity="same")
+    ratio = extent[0] / sampling[0], extent[1] / sampling[1]
+    parity_gpts = tuple(
+        round(r) if abs(r - round(r)) < 1e-6 else n for r, n in zip(ratio, gpts)
+    )
+    return _ensure_parity_of_gpts(new_gpts, parity_gpts, parity="same")
+
+
+def _max_batch_with_exit_planes(
+    waves_builder: WavesBuilder,
+    potential: BasePotential,
+    detectors: Optional[BaseDetector | list[BaseDetector]],
+    max_batch: int | str,
+) -> int | str:
+    """An automatic ``max_batch`` divided so that a block of detector output fits
+    the chunk size.
+
+    A block returns one output per exit plane and detector for each of its waves, all
+    in one chunk. The automatic batch of waves is divided by the output of the
+    block, in units of one wave, when that exceeds one wave; an integer
+    ``max_batch`` is returned as it is.
+    """
+    if max_batch != "auto":
+        return max_batch
+
+    from abtem.core.chunks import estimate_scan_batch_size
+    from abtem.detectors import validate_detectors
+
+    wave_bytes = (
+        int(np.prod(waves_builder.gpts)) * np.dtype(waves_builder.dtype).itemsize
+    )
+
+    # The detectors of a multi-energy ensemble are sized by its highest energy.
+    sized = waves_builder
+    if isinstance(waves_builder.energy, BaseDistribution):
+        sized = waves_builder.copy()
+        sized.energy = float(max(waves_builder.energy.values))
+
+    output_bytes = sum(
+        int(np.prod(detector._out_base_shape(sized)[0]))
+        * np.dtype(detector._out_dtype(sized)[0]).itemsize
+        for detector in validate_detectors(detectors, sized)
+    )
+    ratio = -(-potential.num_exit_planes * output_bytes // wave_bytes)
+
+    if ratio <= 1:
+        return max_batch
+
+    return max(
+        1,
+        estimate_scan_batch_size(
+            waves_builder.gpts, waves_builder.dtype, waves_builder.device
+        )
+        // ratio,
+    )
 
 
 def _prebuild_reused_potential(
@@ -141,10 +207,15 @@ def _prebuild_reused_potential(
     within the same per-chunk memory budget that ``generate_chunked_slices``
     already uses, so this never risks exceeding memory for potentials too
     large to build in one piece.
+
+    A phase-scrambled crystal is not built (`CrystalPotential.build` refuses it):
+    every chunk generates its mixed slices itself, from the same seeds (see
+    `CrystalPotential._draw_scramble_phases`).
     """
     if (
         potential is None
         or isinstance(potential, PotentialArray)
+        or _uses_phase_scramble_mixing(potential)
         or not waves.is_lazy
     ):
         return potential
@@ -158,6 +229,20 @@ def _prebuild_reused_potential(
         potential = potential.build()
 
     return potential
+
+
+def _refuse_skewed_core_loss(*objects) -> None:
+    """The transition potentials, the sites and the scattered waves of the core-loss
+    algorithms are built on the Cartesian axes; refuse a skewed grid rather than
+    compute on an orthogonal one."""
+    for obj in objects:
+        grid = getattr(obj, "grid", None)
+        if grid is not None and grid.cell is not None:
+            raise NotImplementedError(
+                "Core-loss (transition potential) calculations are not supported "
+                "on a non-orthogonal (skewed) grid. Build the potential with "
+                "non_orthogonal=False to use an orthogonalised supercell."
+            )
 
 
 def _refuse_unsupported_core_loss_options(multislice_func_kwargs: dict):
@@ -233,18 +318,49 @@ class BaseWaves(HasGrid2DMixin, HasAcceleratorMixin):
         ]
 
     @property
+    def _antialias_sampling(self) -> tuple[float, float]:
+        """The sampling of the grid whose antialias aperture band-limits the waves:
+        their own, or that of the grid they were resampled from."""
+        return self.metadata.get("antialias_sampling", self._valid_sampling)
+
+    @property
+    def _coarsest_sampling(self) -> tuple[float, float]:
+        """The sampling of the coarsest grid the waves were resampled onto, at which
+        their content ends: their own, if they were not resampled."""
+        return self.metadata.get("coarsest_sampling", self._valid_sampling)
+
+    def _resampling_metadata(self, gpts: tuple[int, int]) -> dict:
+        """The metadata of these waves resampled to ``gpts`` points over their
+        extent that keeps the band limit of the content."""
+        sampling = (self._valid_extent[0] / gpts[0], self._valid_extent[1] / gpts[1])
+        return {
+            "antialias_sampling": self._antialias_sampling,
+            "coarsest_sampling": tuple(
+                max(coarsest, new)
+                for coarsest, new in zip(self._coarsest_sampling, sampling)
+            ),
+        }
+
+    @property
     def antialias_cutoff_gpts(self) -> tuple[int, int]:
         """The number of grid points along the x and y direction in the simulation grid
         at the antialiasing cutoff scattering angle."""
         if "adjusted_antialias_cutoff_gpts" in self.metadata:
-            n = min(
-                self.metadata["adjusted_antialias_cutoff_gpts"][0], self._valid_gpts[0]
+            # waves stored with the pixel count itself
+            cutoff_gpts = self.metadata["adjusted_antialias_cutoff_gpts"]
+        else:
+            cutoff_gpts = _antialias_cutoff_gpts(
+                self._valid_gpts, self._antialias_sampling, self._valid_extent
             )
-            m = min(
-                self.metadata["adjusted_antialias_cutoff_gpts"][1], self._valid_gpts[1]
-            )
-            return n, m
-        return _antialias_cutoff_gpts(self._valid_gpts, self._valid_sampling)
+        # the content ends at the edge of the coarsest grid it was resampled onto
+        content_gpts = [
+            round(length / sampling)
+            for length, sampling in zip(self._valid_extent, self._coarsest_sampling)
+        ]
+        return (
+            min(cutoff_gpts[0], content_gpts[0], self._valid_gpts[0]),
+            min(cutoff_gpts[1], content_gpts[1], self._valid_gpts[1]),
+        )
 
     @property
     def antialias_valid_gpts(self) -> tuple[int, int]:
@@ -405,6 +521,46 @@ def _average_ensemble_axes(ensemble: Waves | BaseMeasurements):
     return ensemble
 
 
+def _deprecated_normalization(
+    normalization, function: str, hint: str, stacklevel: int = 3
+):
+    """Warn that the ``normalization`` keyword of ``function`` is deprecated, and
+    return it validated; None when it was not given. The warning points ``stacklevel``
+    frames up from here, the default being the caller of ``function``."""
+    if normalization is None:
+        return None
+    warnings.warn(
+        f"The `normalization` argument of `{function}` is deprecated and will be "
+        f"removed in a future release. {hint}",
+        FutureWarning,
+        stacklevel=stacklevel,
+    )
+    if normalization not in ("values", "amplitude", "intensity"):
+        raise ValueError(
+            f"normalization {normalization!r} not recognized; use 'values' or "
+            "'amplitude'"
+        )
+    return normalization
+
+
+def _normalize_with_deprecated_normalization(normalize, normalization, function: str):
+    """The ``normalize`` flag of an exit-wave calculation. The ``normalization``
+    argument it replaced ('values' or 'amplitude', also still accepted in the
+    position of ``normalize``) only wrote a label to the metadata and never changed
+    the array, so it is validated and otherwise ignored."""
+    if isinstance(normalize, str):
+        normalize, normalization = False, normalize
+    _deprecated_normalization(
+        normalization,
+        function,
+        "It only set a metadata label and did not change the exit waves, which have "
+        "a value of one in the incident wave: use `normalize=True` for waves with "
+        "a reciprocal space intensity that sums to one.",
+        stacklevel=4,
+    )
+    return bool(normalize)
+
+
 @overload
 def reduce_ensemble(ensemble: Waves) -> Waves: ...
 
@@ -484,6 +640,14 @@ class _WavesNormalization(WavesToWavesTransform):
     def in_place(self) -> bool:
         return self._in_place
 
+    @property
+    def metadata(self) -> dict:
+        # the wave functions are now normalized as those of a builder with
+        # `normalize=True` are, which `diffraction_patterns` must not divide again
+        if self._space == "reciprocal":
+            return {"normalization": "reciprocal_space"}
+        return {}
+
     def _calculate_new_array(self, waves: Waves) -> np.ndarray:
         array = waves._eager_array
 
@@ -509,6 +673,46 @@ class _WavesNormalization(WavesToWavesTransform):
             raise ValueError()
 
         return array
+
+
+# The tapers of `Waves.window`, which a thickness series applies at every exit plane.
+# Two at most: a taper of an 8000 x 8000 grid is 256 MB at single precision.
+_window_tapers = None
+
+
+def _window_taper(window, shape, array):
+    """The separable window taper of the grid `shape`, as an array of the type, device
+    and precision of `array`; kept for the next call of the same window, grid, device
+    and precision."""
+    from scipy.signal import windows as scipy_windows
+
+    xp = get_array_module(array)
+    dtype = array.real.dtype
+
+    def build():
+        window_x = scipy_windows.get_window(window, shape[0])
+        window_y = scipy_windows.get_window(window, shape[1])
+        return xp.asarray(window_x[:, None] * window_y[None, :], dtype=dtype)
+
+    try:
+        hash(window)
+    except TypeError:  # nothing to key it by
+        return build()
+
+    if isinstance(array, da.Array):  # no device to key a lazy array by
+        return build()
+
+    from abtem.integrals import _DeviceArrayCache, _device_cache_key
+
+    global _window_tapers
+    if _window_tapers is None:
+        _window_tapers = _DeviceArrayCache(maxsize=2)
+
+    key = (window, tuple(shape), np.dtype(dtype).str, _device_cache_key(array, array))
+    taper = _window_tapers.get(key)
+    if taper is None:
+        taper = _window_tapers.put(key, build())
+    return taper
 
 
 class Waves(BaseWaves, ArrayObject):
@@ -597,10 +801,59 @@ class Waves(BaseWaves, ArrayObject):
             return self._device
         return device_name_from_array_module(get_array_module(self.array))
 
+    def apply_transform(self, transform, max_batch: int | str = "auto"):
+        """Apply a transform to the waves. A scan with reversed axes is put in
+        increasing order for the transform; outputs that reduce the scan to images or
+        line profiles keep that order, and every output that keeps the scan gets the
+        reversed order back.
+
+        Parameters
+        ----------
+        transform : ArrayObjectTransform
+            The transformation to apply to the waves.
+        max_batch : int, optional
+            The number of wave functions in each chunk of the Dask array.
+            If 'auto' (default), the batch size is automatically chosen based on the
+            abtem user configuration settings "dask.chunk-size" and
+            "dask.chunk-size-gpu".
+
+        Returns
+        -------
+        transformed_array_object : ArrayObject or list of ArrayObject
+            The transformed waves, or the measurements or waves the transform
+            produces.
+        """
+        # The transform runs on the scan in increasing order, flipped once here, so
+        # a lazy block and the per-block detection of a multislice see increasing
+        # axes. An output that still carries the ensemble axes of the waves,
+        # unchanged, after those of the transform keeps the scan and gets the
+        # reversed order back; any other output (one that reduces the scan to
+        # images or line profiles) keeps the increasing order.
+        index = _increasing_scan_index(self)
+        if index is None:
+            return super().apply_transform(transform, max_batch)
+
+        waves = self[index]
+        outputs = waves.apply_transform(transform, max_batch)
+        num_ensemble_axes = len(waves.ensemble_axes_metadata)
+
+        def restore(output):
+            lead = len(output.ensemble_axes_metadata) - num_ensemble_axes
+            if (
+                lead < 0
+                or output.ensemble_axes_metadata[lead:] != waves.ensemble_axes_metadata
+            ):
+                return output
+            return output[(slice(None),) * lead + index]
+
+        if isinstance(outputs, list):
+            return type(outputs)(restore(output) for output in outputs)
+        return restore(outputs)
+
     @property
     def base_tilt(self) -> tuple[float, float]:
         """The base small-angle beam tilt (i.e. the beam tilt not associated with an
-        ensemble axis) applied to the Fresnel propagator [mrad]."""
+        ensemble axis) applied to the free-space propagator [mrad]."""
         return (
             self.metadata.get("base_tilt_x", 0.0),
             self.metadata.get("base_tilt_y", 0.0),
@@ -873,8 +1126,7 @@ class Waves(BaseWaves, ArrayObject):
             The normalized wave functions.
         """
         transform = _WavesNormalization(space=space, in_place=in_place)
-        # The norm sums over the whole grid, so a lazy block must hold all of it.
-        return transform.apply(self.no_base_chunks())
+        return transform.apply(self)
 
     def tile(self, repetitions: tuple[int, int], renormalize: bool = False) -> Waves:
         """Tile the wave functions. Can only be applied in real space.
@@ -922,6 +1174,139 @@ class Waves(BaseWaves, ArrayObject):
             kwargs["array"] /= int(np.prod(repetitions))
 
         return self.__class__(**kwargs)
+
+    def crop(
+        self,
+        extent: tuple[float, float],
+        offset: tuple[float, float] = (0.0, 0.0),
+        centered: bool = False,
+    ) -> Waves:
+        """Crop the wave functions to a smaller extent in real space.
+
+        Parameters
+        ----------
+        extent : tuple of float
+            Extent of the rectangular cropping region in `x` and `y` [Å].
+        offset : tuple of float, optional
+            Lower corner of the cropping region in `x` and `y` [Å] (default is
+            (0, 0)). Ignored if `centered` is True.
+        centered : bool, optional
+            If True, the cropping region is centered on the wave functions instead
+            of using `offset` (default is False).
+
+        Returns
+        -------
+        cropped_waves : Waves
+            The cropped wave functions.
+        """
+        if self.reciprocal_space:
+            raise NotImplementedError("crop can only be applied in real space")
+
+        if self.grid.cell is not None:
+            raise NotImplementedError(
+                "crop is not supported on a non-orthogonal (skewed) grid: a "
+                "rectangle of the Cartesian extent is not a region of the "
+                "lattice-aligned pixels, and cropping the pixels leaves the "
+                "cell of the waves inconsistent with their extent."
+            )
+
+        if centered and offset != (0.0, 0.0):
+            raise ValueError("offset is not used when centered is True")
+        elif centered:
+            offset = (
+                self.extent[0] / 2 - extent[0] / 2,
+                self.extent[1] / 2 - extent[1] / 2,
+            )
+
+        if extent[0] > self.extent[0] or extent[1] > self.extent[1]:
+            raise ValueError("extent must not be larger than the current extent")
+
+        offset_gpts = (
+            int(np.round(self.base_shape[0] * offset[0] / self.extent[0])),
+            int(np.round(self.base_shape[1] * offset[1] / self.extent[1])),
+        )
+        new_shape = (
+            int(np.round(self.base_shape[0] * extent[0] / self.extent[0])),
+            int(np.round(self.base_shape[1] * extent[1] / self.extent[1])),
+        )
+
+        if min(new_shape) < 1:
+            raise ValueError(
+                f"extent {tuple(extent)} Å is smaller than one grid point of the waves"
+            )
+        if min(offset_gpts) < 0 or any(
+            o + n > b for o, n, b in zip(offset_gpts, new_shape, self.base_shape)
+        ):
+            raise ValueError(
+                f"the cropping region (offset {tuple(offset)} Å, extent "
+                f"{tuple(extent)} Å) is not within the waves"
+            )
+
+        array = self.array[
+            ...,
+            offset_gpts[0] : offset_gpts[0] + new_shape[0],
+            offset_gpts[1] : offset_gpts[1] + new_shape[1],
+        ]
+
+        kwargs = self._copy_kwargs(exclude=("array", "extent"))
+        kwargs["array"] = array
+        return self.__class__(**kwargs)
+
+    def window(
+        self,
+        window: str | tuple = "hann",
+        margin: float | tuple[float, float] = 0.0,
+    ) -> Waves:
+        """Apply a separable real-space window function to the wave functions,
+        optionally after first cropping a margin from each side.
+
+        Windowing tapers the wave functions to (near-)zero at the edges before a
+        Fourier transform, suppressing the truncation-rod streaks a hard-edged,
+        finite (non-periodic) structure would otherwise produce in its diffraction
+        pattern. See :func:`scipy.signal.windows.get_window` for the available
+        window functions.
+
+        Parameters
+        ----------
+        window : str or tuple, optional
+            The window function to apply, as accepted by
+            :func:`scipy.signal.windows.get_window` (default is `'hann'`). Use
+            `None` to disable windowing (only the `margin` crop is applied, if
+            given).
+        margin : float or tuple of float, optional
+            Margin cropped from each side in `x` and `y` [Å] before windowing
+            (default is 0.0, i.e. no cropping). A single float applies the same
+            margin to both axes.
+
+        Returns
+        -------
+        windowed_waves : Waves
+            The windowed (and optionally cropped) wave functions.
+        """
+        if isinstance(margin, (int, float)):
+            margin = (float(margin), float(margin))
+
+        waves = self
+        if margin[0] != 0.0 or margin[1] != 0.0:
+            waves = waves.crop(
+                extent=(
+                    waves.extent[0] - 2 * margin[0],
+                    waves.extent[1] - 2 * margin[1],
+                ),
+                centered=True,
+            )
+
+        if window is None:
+            return waves
+
+        if waves.reciprocal_space:
+            raise NotImplementedError("window can only be applied in real space")
+
+        taper = _window_taper(window, waves.base_shape, waves.array)
+
+        kwargs = waves._copy_kwargs(exclude=("array",))
+        kwargs["array"] = waves.array * taper
+        return waves.__class__(**kwargs)
 
     def ensure_reciprocal_space(self, overwrite_x: bool = False) -> Waves:
         """Transform to reciprocal space if the wave functions are represented in real
@@ -1377,9 +1762,14 @@ class Waves(BaseWaves, ArrayObject):
         self,
         max_angle: str | float = "cutoff",
         gpts: Optional[tuple[int, int]] = None,
-        normalization: str = "values",
+        normalization: Optional[str] = None,
     ) -> Waves:
         """Downsample the wave functions to a lower maximum scattering angle.
+
+        The normalization of the wave functions is kept: with the normalization of
+        ``PlaneWave()``, where the wave function takes a value of one everywhere, the
+        pixel values are preserved; with that of ``PlaneWave(normalize=True)``, which
+        ``Probe`` waves have, the reciprocal space intensity keeps its sum.
 
         Parameters
         ----------
@@ -1401,15 +1791,10 @@ class Waves(BaseWaves, ArrayObject):
             Number of grid points of the wave functions after downsampling.
             If given, `max_angle` is not used.
 
-        normalization : {'values', 'amplitude'}
-            The normalization parameter determines the preserved quantity after
-            normalization.
-
-                ``values`` :
-                    The pixel-wise values of the wave function are preserved (default).
-
-                ``amplitude`` :
-                    The total amplitude of the wave function is preserved.
+        normalization : {'values', 'amplitude'}, optional
+            Deprecated. Overrides what is preserved: ``values`` the pixel values,
+            ``amplitude`` the total amplitude. By default the normalization of the
+            waves is kept, as described above.
 
         Returns
         -------
@@ -1417,12 +1802,17 @@ class Waves(BaseWaves, ArrayObject):
             The downsampled wave functions.
         """
 
-        waves = self.ensure_real_space()
+        waves = self.ensure_real_space().no_base_chunks()
         xp = get_array_module(waves.array)
 
         if gpts is None:
             gpts = waves._gpts_within_angle(max_angle)
 
+        normalization = _deprecated_normalization(
+            normalization,
+            "Waves.downsample",
+            "The normalization of the waves is kept by default.",
+        ) or Waves._fft_resampling_normalization(waves.metadata)
         if waves.is_lazy:
             array = da.map_blocks(
                 fft_interpolate,
@@ -1443,9 +1833,7 @@ class Waves(BaseWaves, ArrayObject):
             waves._valid_extent[0] / gpts[0],
             waves._valid_extent[1] / gpts[1],
         )
-        kwargs["metadata"]["adjusted_antialias_cutoff_gpts"] = (
-            waves.antialias_cutoff_gpts
-        )
+        kwargs["metadata"].update(waves._resampling_metadata(gpts))
         downsampled = self.__class__(**kwargs)
         if self.reciprocal_space:
             return downsampled.ensure_reciprocal_space()
@@ -1499,6 +1887,15 @@ class Waves(BaseWaves, ArrayObject):
         return Waves._diffraction_pattern_from_fft(
             fft_array, new_gpts=new_gpts, return_complex=return_complex, fftshift=fftshift
         )
+
+    @staticmethod
+    def _fft_resampling_normalization(metadata) -> str:
+        """What `fft_interpolate` preserves when resampling waves with this metadata:
+        the pixel values of waves with the normalization of ``PlaneWave()``, otherwise
+        the reciprocal space intensity, as `diffraction_patterns` takes the waves."""
+        if Waves._diffraction_pattern_should_normalize(metadata):
+            return "values"
+        return "amplitude"
 
     @staticmethod
     def _diffraction_pattern_should_normalize(metadata, renormalize=True):
@@ -1641,15 +2038,16 @@ class Waves(BaseWaves, ArrayObject):
                 else np.finfo(self.array.dtype).dtype
             )
 
+            array = self.no_base_chunks()._lazy_array
             pattern = da.map_blocks(
                 self._diffraction_pattern,
-                self.array,
+                array,
                 new_gpts=new_gpts,
                 fftshift=fftshift,
                 return_complex=return_complex,
                 normalize=normalize,
                 reciprocal_space=self.reciprocal_space,
-                chunks=self._lazy_array.chunks[:-2] + ((new_gpts[0],), (new_gpts[1],)),
+                chunks=array.chunks[:-2] + ((new_gpts[0],), (new_gpts[1],)),
                 meta=xp.array((), dtype=dtype),
             )
         else:
@@ -1782,6 +2180,7 @@ class Waves(BaseWaves, ArrayObject):
         _refuse_unsupported_core_loss_options(multislice_func_kwargs)
 
         potential = validate_potential(potential, self)
+        _refuse_skewed_core_loss(self, potential)
 
         # Resolve sites from the potential's atoms before it is potentially
         # pre-built into a bare PotentialArray below, which carries no atoms
@@ -1984,11 +2383,18 @@ class EnergyEnsemble(EnsembleFromDistributions):
     """
 
     def __init__(self, energy=None):
-        if energy is not None:
-            self._energy = validate_distribution(energy)
-        else:
-            self._energy = None
+        self._energy = self._validate(energy)
         super().__init__(distributions=("energy",))
+
+    @staticmethod
+    def _validate(energy):
+        """A one-value distribution is stored as its float."""
+        if energy is None:
+            return None
+        energy = validate_distribution(energy)
+        if isinstance(energy, BaseDistribution) and len(energy) == 1:
+            return float(energy.values[0])
+        return energy
 
     @property
     def energy(self):
@@ -2003,15 +2409,11 @@ class EnergyEnsemble(EnsembleFromDistributions):
         None
             If no energy has been set.
         """
-        if self._energy is None:
-            return None
-        if isinstance(self._energy, BaseDistribution) and len(self._energy) == 1:
-            return float(self._energy.values[0])
         return self._energy
 
     @energy.setter
     def energy(self, value):
-        self._energy = validate_distribution(value) if value is not None else None
+        self._energy = self._validate(value)
 
     @property
     def ensemble_axes_metadata(self) -> list:
@@ -2047,7 +2449,7 @@ class WavesBuilder(BaseWaves, Ensemble, CopyMixin, EqualityMixin):
 
     @property
     def tilt(self):
-        """The small-angle tilt of applied to the Fresnel propagator [mrad]."""
+        """The small-angle tilt of applied to the free-space propagator [mrad]."""
         return self._tilt
 
     @tilt.setter
@@ -2256,7 +2658,7 @@ class WavesBuilder(BaseWaves, Ensemble, CopyMixin, EqualityMixin):
         lazy = validate_lazy(lazy)
         array: np.ndarray | da.core.Array
         if lazy:
-            if isinstance(max_batch, int):
+            if isinstance(max_batch, numbers.Integral):
                 max_batch = int(max_batch * np.prod(self._valid_gpts))
             elif max_batch == "auto" and self.device == "gpu":
                 # Query free CUDA memory to pick a probe batch that fits in
@@ -2320,10 +2722,12 @@ class WavesBuilder(BaseWaves, Ensemble, CopyMixin, EqualityMixin):
                 if result.shape != expected_shape:
                     non1_result = tuple(d for d in result.shape if d != 1)
                     non1_expected = tuple(d for d in expected_shape if d != 1)
-                    assert non1_result == non1_expected, (
-                        f"cannot safely reshape {result.shape} to "
-                        f"{expected_shape}: non-size-1 dimensions differ"
-                    )
+                    if non1_result != non1_expected:
+                        # not an assert, which `python -O` removes
+                        raise RuntimeError(
+                            f"cannot safely reshape {result.shape} to "
+                            f"{expected_shape}: non-size-1 dimensions differ"
+                        )
                     result = result.reshape(expected_shape)
                 return result
 
@@ -2407,7 +2811,7 @@ class PlaneWave(WavesBuilder):
 
     @property
     def tilt(self):
-        """The small-angle tilt of applied to the Fresnel propagator [mrad]."""
+        """The small-angle tilt of applied to the free-space propagator [mrad]."""
         return self._tilt
 
     @tilt.setter
@@ -2476,7 +2880,12 @@ class PlaneWave(WavesBuilder):
                 )
                 single_waves = waves_builder.tilt.apply(single_waves)
                 arrays.append(single_waves._eager_array)
-            return xp.stack(arrays, axis=0)
+            # Energy is the last ensemble axis: insert it after the other ensemble
+            # dims, which is not the first when the tilt is an ensemble.
+            stack_axis = len(waves_builder.ensemble_shape) - len(
+                waves_builder._energy.ensemble_shape
+            )
+            return xp.stack(arrays, axis=stack_axis)
 
         if waves_builder.normalize:
             array = xp.full(
@@ -2552,7 +2961,8 @@ class PlaneWave(WavesBuilder):
             The number of wave functions in each chunk of the Dask array.
             If 'auto' (default), the batch size is automatically chosen based on the
             abtem user configuration settings "dask.chunk-size" and
-            "dask.chunk-size-gpu".
+            "dask.chunk-size-gpu", and divided so that the output of a block, one for
+            every exit plane of the potential, fits the chunk size.
         lazy : bool, optional
             If True, create the wave functions lazily, otherwise, calculate instantly.
             If None, this defaults to the setting in the user configuration file.
@@ -2576,6 +2986,8 @@ class PlaneWave(WavesBuilder):
         potential = validate_potential(potential)
 
         self.grid.match(potential)
+
+        max_batch = _max_batch_with_exit_planes(self, potential, detectors, max_batch)
 
         waves = self._build_validated(lazy=lazy, max_batch=max_batch)
 
@@ -2940,7 +3352,8 @@ class Probe(WavesBuilder):
             The number of wave functions in each chunk of the Dask array.
             If 'auto' (default), the batch size is automatically chosen based on the
             abtem user configuration settings "dask.chunk-size" and
-            "dask.chunk-size-gpu".
+            "dask.chunk-size-gpu", and divided so that the output of a block, one for
+            every exit plane of the potential, fits the chunk size.
         lazy : bool, optional
             If True, create the wave functions lazily, otherwise, calculate instantly.
             If None, this defaults to the setting in the user configuration file.
@@ -2958,6 +3371,8 @@ class Probe(WavesBuilder):
         potential = validate_potential(potential)
         if potential is not None:
             probe.grid.match(potential)
+
+        max_batch = _max_batch_with_exit_planes(probe, potential, detectors, max_batch)
 
         waves = probe.build(scan=scan, max_batch=max_batch, lazy=lazy)
 
@@ -3018,7 +3433,9 @@ class Probe(WavesBuilder):
         max_batch : int or str, optional
             The number of probe wave functions in each chunk of the Dask array. If
             'auto' (default), the batch size is chosen from the abtem configuration
-            (``dask.chunk-size`` / ``dask.chunk-size-gpu``).
+            (``dask.chunk-size`` / ``dask.chunk-size-gpu``), and divided so that the
+            output of a block, one for every exit plane of the potential, fits the
+            chunk size.
         lazy : bool, optional
             If True, build measurements lazily; otherwise compute eagerly. Defaults to
             the value set in the user configuration file.
@@ -3046,6 +3463,9 @@ class Probe(WavesBuilder):
         potential = validate_potential(potential)
         if potential is not None:
             probe.grid.match(potential)
+        _refuse_skewed_core_loss(probe, potential)
+
+        max_batch = _max_batch_with_exit_planes(probe, potential, detectors, max_batch)
 
         waves = probe.build(scan=scan, max_batch=max_batch, lazy=lazy)
 
@@ -3087,7 +3507,8 @@ class Probe(WavesBuilder):
             The number of wave functions in each chunk of the Dask array.
             If 'auto' (default), the batch size is automatically chosen based on the
             abtem user configuration settings "dask.chunk-size" and
-            "dask.chunk-size-gpu".
+            "dask.chunk-size-gpu", and divided so that the output of a block, one for
+            every exit plane of the potential, fits the chunk size.
         lazy : bool, optional
             If True, create the measurements lazily, otherwise, calculate instantly.
             If None, this defaults to the value set in the configuration file.

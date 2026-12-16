@@ -26,12 +26,11 @@ def _fast_fft_rounding_mode() -> str:
     """
     value = config.get("grid.round-to-fast-fft", "auto")
 
-    if value is True:
-        return "always"
-    if value is False:
-        return "never"
-    if isinstance(value, str) and value.lower() == "auto":
-        return "auto"
+    if isinstance(value, str):
+        if value.lower() == "auto":
+            return "auto"
+    elif value in (True, False):  # also 1 and 0, as an environment variable gives
+        return "always" if value else "never"
 
     raise ValueError(
         "configuration 'grid.round-to-fast-fft' must be True, False or 'auto', "
@@ -43,8 +42,8 @@ def round_auto_derived_gpts() -> bool:
     """
     Whether grids abTEM derives on its own are rounded to fast FFT lengths.
 
-    This covers grids abTEM chooses without a user-supplied sampling, such as
-    ``Potential(..., sampling='auto')``. Grids derived from a numeric sampling
+    This covers grids abTEM chooses itself, such as the grid of a ``Potential``
+    commensurate with its atoms. Grids that `Grid` derives from a numeric sampling
     are governed separately (they are only rounded in the ``'always'`` mode),
     because rounding those changes the result of an existing script.
     """
@@ -154,7 +153,15 @@ class Grid(CopyMixin, EqualityMixin):
         allowing a non-orthogonal (skewed) grid. If ``None`` (default) the grid is
         orthogonal (axis-aligned) and behaviour is unchanged. Only valid for a
         two-dimensional grid. When given, the row lengths should match ``extent``.
+    gpts_is_default : bool
+        If true the gpts were chosen automatically rather than requested, so a grid
+        that is matched to this one and has an explicit `gpts` or `sampling` of its
+        own overrides them, instead of the other way around. Setting the `gpts` or
+        `sampling` clears this. Default is False.
     """
+
+    # Where the gpts came from is bookkeeping, not part of the grid.
+    _eq_exclude = ("_gpts_is_default", "_gpts_adopted")
 
     def __init__(
         self,
@@ -168,6 +175,7 @@ class Grid(CopyMixin, EqualityMixin):
         lock_sampling: bool = False,
         fft_grid: bool = True,
         cell: Optional[np.ndarray] = None,
+        gpts_is_default: bool = False,
     ):
         self._dimensions = dimensions
         # Only a grid that is Fourier transformed benefits from a fast FFT
@@ -196,6 +204,10 @@ class Grid(CopyMixin, EqualityMixin):
         self._lock_extent = lock_extent
         self._lock_gpts = lock_gpts
         self._lock_sampling = lock_sampling
+        self._gpts_is_default = gpts_is_default
+        # Whether the gpts were taken from another grid in `match`, in which case
+        # they are not something this grid asked for.
+        self._gpts_adopted = False
 
         if self.extent is None:
             self._adjust_extent(self.gpts, self.sampling)
@@ -306,6 +318,15 @@ class Grid(CopyMixin, EqualityMixin):
             self._cell = self._validate_cell(rescaled_cell)
 
     @property
+    def gpts_is_default(self) -> bool:
+        """Whether the gpts were chosen automatically and yield to an explicit grid."""
+        return self._gpts_is_default
+
+    def _clear_gpts_origin(self):
+        self._gpts_is_default = False
+        self._gpts_adopted = False
+
+    @property
     def gpts(self) -> tuple[int, ...] | None:
         """Number of grid points in each dimension."""
         return self._gpts
@@ -325,6 +346,7 @@ class Grid(CopyMixin, EqualityMixin):
             self._adjust_extent(validated_gpts, self.sampling)
 
         self._gpts = validated_gpts
+        self._clear_gpts_origin()
 
     @property
     def sampling(self) -> tuple[float, ...] | None:
@@ -349,6 +371,8 @@ class Grid(CopyMixin, EqualityMixin):
             self._sampling = sampling
         else:
             self._adjust_sampling(self.extent, self.gpts)
+
+        self._clear_gpts_origin()
 
     @property
     def reciprocal_space_sampling(self) -> tuple[float, ...]:
@@ -534,7 +558,21 @@ class Grid(CopyMixin, EqualityMixin):
         A grid with locked gpts (built `Waves`, `PotentialArray`, `SMatrixArray`) is
         checked, not changed: it raises on a mismatch and is assigned only where its
         own value is undefined.
+
+        If the gpts of the other grid are a default (see `gpts_is_default`), a grid
+        with an explicit `gpts` or `sampling` of its own takes precedence: the other
+        grid is changed to match it. Without one, this grid adopts the default.
         """
+        # Whether this grid asked for particular gpts or sampling, as opposed to
+        # having none (yet) or having taken them from a grid it was matched to
+        # before, has to be read before the extent is matched below, since that
+        # derives gpts from a sampling.
+        explicit = (
+            self.gpts is not None or self.sampling is not None
+        ) and not self._gpts_adopted
+        # A sampling without gpts: the gpts derived from it below are not
+        # something this grid asked for, so a grid that yields may round them.
+        sampling_only = explicit and self.gpts is None
 
         if check_match or self._lock_gpts:
             # the gpts of a locked grid are those of its data: a grid that differs
@@ -559,6 +597,18 @@ class Grid(CopyMixin, EqualityMixin):
 
         if other.gpts is None:
             other.gpts = self.gpts
+        elif self._yields_gpts_to(other, explicit=explicit):
+            if np.any(self.gpts != other.gpts):
+                # An object whose gpts are constrained (`CrystalPotential` takes
+                # whole units) adopts the grid itself; this grid then follows the
+                # gpts it settled on, which differ only for a sampling.
+                adopt = getattr(other, "_adopt_explicit_grid", None)
+                if adopt is None:
+                    other.gpts = self.gpts
+                else:
+                    adopt(self.gpts, self.sampling if sampling_only else None)
+                    if np.any(self.gpts != other.gpts):
+                        self.gpts = other.gpts
         elif np.any(self.gpts != other.gpts):
             self.gpts = other.gpts
 
@@ -594,6 +644,17 @@ class Grid(CopyMixin, EqualityMixin):
         elif other_cell is None and self._cell is not None:
             other_grid._cell = self._cell
 
+        if not explicit and self.gpts is not None:
+            self._gpts_adopted = True
+
+    @staticmethod
+    def _has_default_gpts(other: Grid | HasGrid2DMixin) -> bool:
+        return bool(getattr(getattr(other, "grid", other), "gpts_is_default", False))
+
+    def _yields_gpts_to(self, other: Grid | HasGrid2DMixin, explicit: bool) -> bool:
+        """Whether the other grid should take the gpts of this one, not the reverse."""
+        return explicit and self.gpts is not None and self._has_default_gpts(other)
+
     def check_match(self, other: Grid | HasGrid2DMixin):
         """
         Raise error if the grid of another object is different from this object.
@@ -610,7 +671,12 @@ class Grid(CopyMixin, EqualityMixin):
                     f"Inconsistent grid extent ({self.extent} != {other.extent})"
                 )
 
-        if self.gpts is not None and other.gpts is not None:
+        # Default gpts yield to the gpts of this grid rather than conflict with them.
+        if (
+            self.gpts is not None
+            and other.gpts is not None
+            and not self._has_default_gpts(other)
+        ):
             if not np.all(self.gpts == other.gpts):
                 raise RuntimeError(
                     f"Inconsistent grid gpts ({self.gpts} != {other.gpts})"
@@ -675,8 +741,9 @@ class Grid(CopyMixin, EqualityMixin):
 
         Automatic rounding is governed by the configuration option
         ``grid.round-to-fast-fft``: ``'auto'`` (the default) rounds the grids
-        abTEM derives on its own, such as ``Potential(sampling='auto')``;
-        ``True`` additionally rounds gpts derived from a numeric sampling;
+        abTEM derives on its own, such as the grid of a ``Potential`` of atoms (also
+        when a numeric sampling is its target);
+        ``True`` additionally rounds gpts ``Grid`` derives from a numeric sampling;
         ``False`` disables it everywhere.
 
         Grids that are never Fourier transformed (``fft_grid=False``, e.g. the

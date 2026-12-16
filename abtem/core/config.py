@@ -8,6 +8,7 @@ import warnings
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal, Union
 
+import dask.config
 import yaml  # type: ignore
 from dask.config import canonical_name, collect_yaml, interpret_value, merge, update
 
@@ -45,6 +46,23 @@ def _get_paths() -> list[str]:
 
 paths = _get_paths()
 
+
+def _get_dask_paths(env: Mapping[str, str] | None = None) -> list[str]:
+    """The locations of dask's configuration files, which abTEM no longer reads.
+
+    These are dask's own (``dask.config.paths``, which honours ``DASK_ROOT_CONFIG``
+    and ``DASK_CONFIG`` as they were when dask was imported), and those the environment
+    names now.
+    """
+    if env is None:
+        env = os.environ
+    paths = list(dask.config.paths)
+    for name in ("DASK_ROOT_CONFIG", "DASK_CONFIG"):
+        if name in env:
+            paths.append(env[name])
+    return list(dict.fromkeys(paths))
+
+
 #: Environment variables that control config *discovery* itself (see
 #: :func:`_get_paths`) rather than naming a configuration value. Excluded from
 #: :func:`collect_env` so they don't leak into the config dict as stray
@@ -56,30 +74,6 @@ config: dict = {}
 config_lock = threading.Lock()
 
 defaults: list[Mapping] = []
-
-
-_METAL_DEVICES = frozenset({"mps", "metal", "torch"})
-
-
-def _check_consistent(config: dict) -> None:
-    """Reject configurations the hardware cannot honour.
-
-    Metal is a single-precision backend -- PyTorch refuses a float64 tensor on
-    the MPS device outright -- so pairing it with double precision cannot work.
-    Saying so when the configuration is set beats failing later, somewhere
-    inside a computation, where the cause is much harder to see.
-    """
-    if str(config.get("device", "")).lower() not in _METAL_DEVICES:
-        return
-
-    precision = config.get("precision", "float32")
-
-    if precision != "float32":
-        raise ValueError(
-            f"device 'mps' cannot be combined with precision {precision!r}: Metal "
-            "is a single-precision backend. Use precision 'float32', or the 'cpu' "
-            "or 'gpu' device for double precision."
-        )
 
 
 class set:
@@ -120,14 +114,6 @@ class set:
                     key = key.replace("__", ".")
                     key = check_deprecations(key)
                     self._assign(key.split("."), value, config)
-
-            try:
-                _check_consistent(config)
-            except Exception:
-                # A rejected combination must not leave half of itself applied;
-                # put the configuration back as it was before re-raising.
-                self._unwind()
-                raise
 
     def __enter__(self):
         return self.config
@@ -215,6 +201,47 @@ def _defines_key(key: str, defaults: list[Mapping] = defaults) -> bool:
     return False
 
 
+def _nest_variables(d: dict, names: Mapping[str, str], env: Mapping[str, str]) -> dict:
+    """Nest environment variables into a config dict.
+
+    A variable for a key inside a section wins over one that sets the section to a
+    value, whatever the order of the environment: the latter is dropped, with a
+    warning that names both. The remaining keys are applied shallowest first, so
+    that a deeper key also overrides the same key in a section given as a dict.
+
+    Parameters
+    ----------
+    d : dict
+        The values of the variables by dotted key.
+    names : Mapping[str, str]
+        The name of the variable of each key of ``d``.
+    env : Mapping[str, str]
+        The environment the variables come from.
+
+    Returns
+    -------
+    config : dict
+    """
+    for key in list(d):
+        deeper = [other for other in d if other.startswith(key + ".")]
+        if deeper and not isinstance(d[key], Mapping):
+            warnings.warn(
+                f"{names[key]}={env[names[key]]} is ignored: {names[deeper[0]]} sets "
+                "a key inside that section.",
+                UserWarning,
+                stacklevel=3,
+            )
+            del d[key]
+
+    result: dict = {}
+    set(
+        dict(sorted(d.items(), key=lambda item: item[0].count("."))),
+        config=result,
+        lock=threading.Lock(),
+    )
+    return result
+
+
 def collect_env(env: Mapping[str, str] | None = None) -> dict:
     """Collect config from environment variables
 
@@ -225,6 +252,11 @@ def collect_env(env: Mapping[str, str] | None = None) -> dict:
     -  Lower-cases the key text
     -  Treats ``__`` (double-underscore) as nested access
     -  Calls ``ast.literal_eval`` on the value
+
+    When ``ABTEM_FOO=1`` and ``ABTEM_FOO__BAR=2`` are both set, the variable of the
+    key wins whatever the order of the environment: ``ABTEM_FOO`` is ignored with
+    a warning. A section given as a dict (``ABTEM_FOO="{'bar': 1}"``) is kept, and
+    the variable of the key overrides its entry (see :func:`_nest_variables`).
 
     ``ABTEM_CONFIG`` and ``ABTEM_ROOT_CONFIG`` are excluded even though they
     carry the ``ABTEM_`` prefix: they control where :func:`collect` looks for
@@ -244,15 +276,13 @@ def collect_env(env: Mapping[str, str] | None = None) -> dict:
     if env is None:
         env = os.environ
 
-    d = {
-        name[len(ENV_PREFIX) :].lower().replace("__", "."): interpret_value(value)
-        for name, value in env.items()
+    names = {
+        name[len(ENV_PREFIX) :].lower().replace("__", "."): name
+        for name in env
         if name.startswith(ENV_PREFIX) and name not in _CONTROL_ENV_VARS
     }
-
-    result: dict = {}
-    set(d, config=result, lock=threading.Lock())
-    return result
+    d = {key: interpret_value(env[name]) for key, name in names.items()}
+    return _nest_variables(d, names, env)
 
 
 def collect_legacy_env(
@@ -283,6 +313,7 @@ def collect_legacy_env(
         env = os.environ
 
     d = {}
+    names = {}
     for name, value in env.items():
         if not name.startswith(LEGACY_ENV_PREFIX):
             continue
@@ -301,16 +332,67 @@ def collect_legacy_env(
             stacklevel=2,
         )
         d[key] = interpret_value(value)
+        names[key] = name
 
-    result: dict = {}
-    set(d, config=result, lock=threading.Lock())
-    return result
+    return _nest_variables(d, names, env)
+
+
+def warn_about_legacy_yaml(
+    paths: Sequence[str] | None = None,
+    env: Mapping[str, str] | None = None,
+    defaults: list[Mapping] = defaults,
+    exclude: Sequence[str] = (),
+) -> None:
+    """Warn about abTEM keys in dask's configuration files.
+
+    abTEM read its configuration from dask's files (``~/.config/dask``,
+    ``/etc/dask``, ``$DASK_CONFIG``) until it got its own locations, and ignores them
+    now: a key such as ``precision: float64`` there silently took its default. As for
+    the ``DASK_`` environment variables (:func:`collect_legacy_env`), only the keys
+    abTEM defines are named, and nothing is read.
+
+    Parameters
+    ----------
+    paths : list[str], optional
+        The files and directories to search. Defaults to dask's locations.
+    env : Mapping[str, str], optional
+        The system environment variables. Defaults to ``os.environ``.
+    defaults : list of Mapping, optional
+        The registered default configurations, which decide the keys abTEM defines.
+    exclude : list[str], optional
+        Locations abTEM does read (``abtem.config.paths``): a directory that is
+        both, as with ``ABTEM_CONFIG=$DASK_CONFIG``, is not warned about.
+    """
+    if paths is None:
+        paths = _get_dask_paths(env)
+    read = {os.path.realpath(path) for path in exclude}
+    paths = [path for path in paths if os.path.realpath(path) not in read]
+
+    try:
+        files = list(collect_yaml(paths=paths, return_paths=True))
+    except (ValueError, OSError):
+        return  # dask reports an unreadable file of its own
+
+    for file, contents in files:
+        if not isinstance(contents, Mapping):
+            continue
+        keys = [str(key) for key in contents if _defines_key(str(key), defaults)]
+        if keys:
+            warnings.warn(
+                f"The dask configuration file {file} sets the abTEM keys "
+                f"{', '.join(keys)}, which abTEM no longer reads from dask's "
+                f"configuration files. Move them to ~/.config/abtem (or the directory "
+                f"in $ABTEM_CONFIG), or set the ABTEM_ environment variables.",
+                FutureWarning,
+                stacklevel=3,
+            )
 
 
 def collect(
     paths: list[str] = paths,
     env: Mapping[str, str] | None = None,
     defaults: list[Mapping] = defaults,
+    legacy_paths: Sequence[str] | None = None,
 ) -> dict:
     """
     Collect configuration from paths and environment variables
@@ -326,6 +408,9 @@ def collect(
     defaults : list of Mapping, optional
         The registered default configurations, used by
         :func:`collect_legacy_env`.
+    legacy_paths : list[str], optional
+        Where :func:`warn_about_legacy_yaml` looks for abTEM keys in dask's
+        configuration files. Defaults to dask's locations.
 
     Returns
     -------
@@ -352,12 +437,37 @@ def collect(
         )
         yaml_configs = []
 
+    warn_about_legacy_yaml(
+        paths=legacy_paths, env=env, defaults=defaults, exclude=paths
+    )
+
     configs = [
         *yaml_configs,
         collect_legacy_env(env=env, defaults=defaults),
         collect_env(env=env),
     ]
     return merge(*configs)
+
+
+def _warn_about_values_in_place_of_sections(
+    config: dict, defaults: list[Mapping] = defaults
+) -> None:
+    """Warn about the sections of the defaults that ``config`` sets to a value.
+
+    Every key under such a section reads its default, without notice from
+    :func:`get`, so the configuration is checked once, where it is loaded.
+    """
+    found = [
+        f"{key!r} to {config[key]!r}"
+        for key, section in merge(*defaults).items()
+        if isinstance(section, dict) and not isinstance(config.get(key, section), dict)
+    ]
+    if found:
+        warnings.warn(
+            f"abTEM config sets {', '.join(found)} where a section of keys is "
+            "expected, so the keys in each take their defaults",
+            stacklevel=3,
+        )
 
 
 def refresh(
@@ -395,6 +505,7 @@ def refresh(
     kwargs.setdefault("defaults", defaults)
 
     update(config, collect(**kwargs))
+    _warn_about_values_in_place_of_sections(config, defaults)
 
 
 def get(
