@@ -2,6 +2,7 @@
 
 import numpy as np
 
+from abtem.core._cublas_emulation import emulated_float64_products
 from abtem.core.backend import get_array_module
 
 # Internal override for correctness checks and benchmarks; not a public setting.
@@ -55,12 +56,13 @@ def contract_eels(s2_crop, h_crop, s1_crop, coefficients, scale, order="auto"):
     s2_flat = s2_crop.conj().reshape(n_s2, n_pixels)
     s1_flat = s1_crop.reshape(n_k, n_pixels)
     h_flat = h_crop.reshape(n_transitions, n_pixels)
-    if order == "probe":
-        probes = coefficients @ s1_flat
-        for transition in range(n_transitions):
-            result[transition] = scale * (s2_flat @ (h_flat[transition] * probes).T)
-    else:
-        for transition in range(n_transitions):
-            beam_amplitudes = scale * (s2_flat @ (h_flat[transition] * s1_flat).T)
-            result[transition] = beam_amplitudes @ coefficients.T
+    with emulated_float64_products(xp):
+        if order == "probe":
+            probes = coefficients @ s1_flat
+            for transition in range(n_transitions):
+                result[transition] = scale * (s2_flat @ (h_flat[transition] * probes).T)
+        else:
+            for transition in range(n_transitions):
+                beam_amplitudes = scale * (s2_flat @ (h_flat[transition] * s1_flat).T)
+                result[transition] = beam_amplitudes @ coefficients.T
     return result

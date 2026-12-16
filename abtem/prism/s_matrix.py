@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import inspect
 import numbers
 import operator
@@ -26,6 +27,7 @@ from abtem.array import (
     validate_lazy,
 )
 from abtem.core import config
+from abtem.core._cublas_emulation import emulated_float64_products
 from abtem.core.axes import (
     AxisMetadata,
     EnergyAxis,
@@ -245,6 +247,20 @@ def _round_gpts_to_multiple_of_interpolation(
     gpts: tuple[int, int], interpolation: tuple[int, int]
 ) -> tuple[int, int]:
     return tuple(n + (-n) % f for f, n in zip(interpolation, gpts))  # noqa
+
+
+
+def _emulating_float64_products(method):
+    """Run an S-matrix method with the float64 matrix products of its device emulated
+    on the tensor cores where ``cupy.emulate-float64`` says so (see
+    :mod:`abtem.core._cublas_emulation`)."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with emulated_float64_products(self._xp):
+            return method(self, *args, **kwargs)
+
+    return wrapper
 
 
 class BaseSMatrix(BaseWaves):
@@ -1232,6 +1248,7 @@ class SMatrixArray(BaseSMatrix, ArrayObject):
         )
         return window_crop(pixel_positions, self.window_gpts, self.gpts)
 
+    @_emulating_float64_products
     def _reduce_to_waves(
         self,
         array,
@@ -2561,6 +2578,7 @@ class CompressedSMatrixArray(BaseSMatrix, CopyMixin, EqualityMixin):
 
         return whole, step, shape, offset
 
+    @_emulating_float64_products
     def _lattice_waves_block(
         self, u_modes, kernel, origin, step, scan_shape, x_start, x_stop
     ):
@@ -3013,6 +3031,7 @@ class CompressedSMatrixArray(BaseSMatrix, CopyMixin, EqualityMixin):
         unique, inverse = np.unique(rounded, axis=0, return_inverse=True)
         return snapped, unique, inverse
 
+    @_emulating_float64_products
     def _expanded_slab(self, start: int, stop: int, xp, dtype) -> np.ndarray:
         """The plane waves ``[start, stop)`` of the scattering matrix expanded
         to interpolation (1, 1): one matrix product over the modes followed by
@@ -3288,6 +3307,7 @@ class CompressedSMatrixArray(BaseSMatrix, CopyMixin, EqualityMixin):
 
         return tuple(measurements)
 
+    @_emulating_float64_products
     def _streamed_batch_reduce_to_measurements(
         self,
         scan: BaseScan,
@@ -5045,6 +5065,7 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
         rectangle_to_kept[np.flatnonzero(kept.ravel())] = np.arange(int(kept.sum()))
         return rectangle_to_kept[nearest_flat]
 
+    @_emulating_float64_products
     def _interpolate_beam_functions(self, functions, dense_indices) -> np.ndarray:
         """Trigonometric interpolation of functions of the coarse plane waves
         (given as rows over the coarse rectangle) to the dense plane-wave
@@ -5162,6 +5183,7 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
             sign * np.pi * self.wavelength * self._reference_depth * squared
         ).astype(get_dtype(complex=True))
 
+    @_emulating_float64_products
     def _compress(self, array) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Phase removal, interpolation to the dense plane-wave expansion and
         exact truncated SVD of the interpolated operator.
