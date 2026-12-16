@@ -2085,6 +2085,8 @@ class SpectralAnnularDetector(AnnularDetector):
         super().__init__(
             inner=0.0, outer=outer, offset=(0.0, 0.0), to_cpu=to_cpu, url=url
         )
+        # the sweep places the disk at offsets q (cos angle, sin angle)
+        warn_if_paraxial_angle_is_large(self._q_min, self._q_max)
 
     def _copy_kwargs(self, exclude: tuple[str, ...] = (), cls=None) -> dict:
         # The constructor's `angle` is the sweep angle; a copy (and every lazy
