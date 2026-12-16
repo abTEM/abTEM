@@ -601,24 +601,24 @@ def test_gridrefinement_is_relative_to_the_density_grid(fake_gpaw):
 
 
 def test_integrate_slice_thin_slice_gives_no_nan():
-    """A target slice thinner than (or misaligned with) the source grid's own z
-    spacing can land entirely between two grid points (nb == na): zero grid points
-    summed, and a 0/0 in the rescaling -- NaN, which then poisons the whole
-    potential once combined with other slices. Regression test for the fix
-    (always include at least one source grid point)."""
+    """A slice thinner than the plane spacing, and between two planes, is the part of
+    the one plane whose cell it lies in: plane k stands for the heights k * dz +- dz / 2,
+    so the integral is that plane times the slice's thickness (b - a). A zero-length
+    list of planes once gave a 0/0, NaN, which poisoned the whole potential."""
     rng = np.random.RandomState(0)
     array = rng.rand(8, 8, 4)  # a coarse 4-point z-grid over a 1.0 A cell
     thickness = 1.0
     dz = thickness / array.shape[2]  # 0.25 A
 
-    # [a, b) falls strictly between two source grid points -> na == nb == 0
+    # [a, b) lies strictly between planes 0 and 1, inside the cell of plane 1
     a, b = 0.51 * dz, 0.99 * dz
-    assert int(np.floor(a / dz)) == int(np.floor(b / dz))
 
     result = gpaw_module.integrate_slice(
         array, gpts=(8, 8), a=a, b=b, thickness=thickness
     )
     assert np.all(np.isfinite(result))
+    # gpts equal the array's in-plane shape, so the Fourier resampling is the identity
+    np.testing.assert_allclose(result, array[..., 1] * (b - a), rtol=0, atol=1e-12)
 
 
 def test_refine_grid_reproduces_source_on_upsampling():
