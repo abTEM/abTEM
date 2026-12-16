@@ -11,7 +11,6 @@ GPAW, or otherwise) is required to obtain it.
 from __future__ import annotations
 
 import warnings
-
 from functools import partial
 from pathlib import Path
 from typing import Callable, Dict, Optional, Union
@@ -20,7 +19,7 @@ import numpy as np
 from ase.data import atomic_numbers
 from scipy.interpolate import interp1d
 
-from abtem.atoms import _box_strain_warning_silenced
+from abtem.atoms import _box_strain_warning_silenced, _stacklevel_outside_package
 from abtem.core.ensemble import _wrap_with_array
 from abtem.inelastic.phonons import DummyFrozenPhonons
 from abtem.potentials.charge_density import (
@@ -400,6 +399,25 @@ class VASPPotential(ChargeDensityPotential):
         self._potcar = elements
         # replace the base class's analytic Slater core with POTCAR's tabulated one
         self._core_density_correction = {s: i for s, (i, _) in interpolators.items()}
+
+    def _core_electrons_after_mismatch(
+        self, core_electrons: dict, given_electrons: float, expected: float
+    ) -> dict:
+        # POTCAR's core density is subtracted whatever the density holds, so the
+        # counts stay POTCAR's and the message says what is actually done.
+        warnings.warn(
+            f"charge_density integrates to {given_electrons:.2f} electrons, but the "
+            f"given POTCAR implies {expected:.2f} valence electrons for these atoms "
+            "(sum of Z - Nc over all atoms). VASPPotential adds the core "
+            "contribution itself from POTCAR, so charge_density must be "
+            "valence-only -- VASP's AECCAR2 (written when LAECHG = .TRUE.) or a "
+            "plain CHGCAR, not the AECCAR0+AECCAR2 sum. A large excess usually "
+            "means the core electrons are already included and will be "
+            "double-counted; a shortfall usually means the POTCAR does not match "
+            "the density. POTCAR's core density is subtracted nevertheless.",
+            stacklevel=_stacklevel_outside_package(),
+        )
+        return core_electrons
 
     @property
     def potcar(self):

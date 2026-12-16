@@ -823,9 +823,6 @@ def test_repeated_cell_displaces_each_frozen_phonon_configuration(
 
 
 @float64_devices
-# the densities are scaled per configuration, so they do not integrate to the valence
-# electrons, which the neutrality check warns about; it is not what is tested here
-@pytest.mark.filterwarnings("ignore:charge_density integrates to")
 @pytest.mark.parametrize("lazy", [False, True], ids=["eager", "lazy"])
 # uneven chunks of several configurations; equal ones and one block add no case
 @pytest.mark.parametrize("chunks", [((1, 3),)], ids=["uneven"])
@@ -840,7 +837,15 @@ def test_chunks_of_several_configurations_get_their_own_charge_densities(
     frozen_phonons = FrozenPhonons(
         carbon_atoms, num_configs=4, sigmas=0.1, seed=4, ensemble_mean=False
     )
-    densities = [charge_density_3d * (1 + 0.5 * i) for i in range(charge_densities)]
+    # different densities, each holding the 4 valence electrons of the carbon atom
+    densities = []
+    for i in range(charge_densities):
+        rho = np.random.RandomState(i).rand(*charge_density_3d.shape)
+        densities.append(
+            (rho * (4.0 / (rho.sum() * carbon_atoms.cell.volume / rho.size))).astype(
+                charge_density_3d.dtype
+            )
+        )
     charge_density = densities[0] if charge_densities == 1 else np.stack(densities)
     potential = ChargeDensityPotential(frozen_phonons, charge_density, sampling=0.2)
 
@@ -865,3 +870,55 @@ def test_chunks_of_several_configurations_get_their_own_charge_densities(
         np.testing.assert_allclose(
             built[i], expected, rtol=0, atol=1e-6 * expected.max()
         )
+
+
+def _normalised_density(seed, electrons, volume, shape=(16, 16, 16)):
+    rho = np.random.RandomState(seed).rand(*shape)
+    return rho * (electrons / (rho.sum() * volume / rho.size))
+
+
+@pytest.mark.parametrize("num_densities", [1, 3], ids=["one", "stack3"])
+def test_a_stack_of_normalised_densities_keeps_the_core_correction(
+    carbon_atoms, num_densities
+):
+    """Each density of a stack holds the 4 valence electrons of the carbon atom; the
+    stack is not 12 of them. It must neither warn nor drop the core subtraction."""
+    volume = carbon_atoms.cell.volume
+    stack = np.stack(
+        [_normalised_density(i, 4.0, volume) for i in range(num_densities)]
+    )
+    density = stack[0] if num_densities == 1 else stack
+    frozen_phonons = FrozenPhonons(carbon_atoms, num_configs=3, sigmas=0.05, seed=1)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        potential = ChargeDensityPotential(frozen_phonons, density, sampling=0.5)
+
+    assert potential.core_electrons == {"C": 2}
+
+
+def test_a_stack_with_one_wrong_density_warns_and_drops_the_core(carbon_atoms):
+    """The check is per density: one of three that holds 8 electrons is caught."""
+    volume = carbon_atoms.cell.volume
+    stack = np.stack(
+        [_normalised_density(i, e, volume) for i, e in enumerate((4.0, 8.0, 4.0))]
+    )
+    frozen_phonons = FrozenPhonons(carbon_atoms, num_configs=3, sigmas=0.05, seed=1)
+
+    with pytest.warns(UserWarning, match=r"integrates to 8\.00 electrons") as record:
+        potential = ChargeDensityPotential(frozen_phonons, stack, sampling=0.5)
+
+    assert potential.core_electrons == {"C": 0}
+    assert record[0].filename == __file__
+
+
+@pytest.mark.parametrize(
+    "electrons, warns", [(4.0 * 1.04, False), (4.0 * 0.96, False), (4.0 * 1.07, True)]
+)
+def test_core_count_tolerance_is_five_percent(carbon_atoms, electrons, warns):
+    density = _normalised_density(0, electrons, carbon_atoms.cell.volume)
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        potential = ChargeDensityPotential(carbon_atoms, density, sampling=0.5)
+    assert bool(record) == warns
+    assert potential.core_electrons == {"C": 0 if warns else 2}
