@@ -30,6 +30,10 @@ devices = pytest.mark.parametrize("device", ["cpu", gpu])
 # below are expressed in units of the corresponding machine epsilon.
 _EPS = {"float32": np.finfo(np.float32).eps, "float64": np.finfo(np.float64).eps}
 
+# The double precision of the device 'mps' is emulated (abtem.core._double_float)
+# with a mantissa of about 44 bits, so its round-off is 2**-44, not float64's.
+_EMULATED_EPS = 2.0**-44
+
 
 def _general_position_cell(symbols="GaNO"):
     """Three atoms at general positions of an orthorhombic, non-square cell.
@@ -55,14 +59,18 @@ def _vacuum(extent=(20.0, 26.0), thickness=60.0, gpts=(100, 130), slice_thicknes
     )
 
 
-def _roundoff_bound(num_slices, gpts, precision):
+def _roundoff_bound(num_slices, gpts, precision, device="cpu"):
     """Accumulated round-off of ``num_slices`` multislice steps.
 
     Each step is one pointwise product and one FFT pair; an FFT of N points has
     a relative round-off of order eps * log2(N), and the steps accumulate
-    linearly in the worst case.
+    linearly in the worst case. On the device 'mps' the double precision is the
+    emulation, with its own eps.
     """
-    return num_slices * _EPS[precision] * np.log2(np.prod(gpts))
+    eps = _EPS[precision]
+    if precision == "float64" and device == "mps":
+        eps = _EMULATED_EPS
+    return num_slices * eps * np.log2(np.prod(gpts))
 
 
 # ---------------------------------------------------------------------------
@@ -90,7 +98,7 @@ def test_plane_wave_unchanged_by_vacuum(order, device):
             )
         )
 
-    bound = _roundoff_bound(vacuum.num_slices, vacuum.gpts, "float64")
+    bound = _roundoff_bound(vacuum.num_slices, vacuum.gpts, "float64", device)
     np.testing.assert_allclose(exit_wave, 1.0, rtol=0, atol=bound)
 
 
@@ -136,7 +144,7 @@ def test_vacuum_propagation_is_a_defocus_change(order, device):
     # (soft-edged, hence one angular pixel wider) aperture edge. Since
     # |exp(i d) - 1| <= |d|, Parseval bounds the relative L2 error by it.
     wavelength = energy2wavelength(energy)
-    bound = _roundoff_bound(vacuum.num_slices, vacuum.gpts, "float64")
+    bound = _roundoff_bound(vacuum.num_slices, vacuum.gpts, "float64", device)
     if order != 1:
         alpha = semiangle_cutoff * 1e-3 + wavelength / min(vacuum.extent)
         x = alpha**2
@@ -265,7 +273,7 @@ def test_tilted_plane_wave_matches_explicit_phase_ramp(n, energy, device):
     atoms = _general_position_cell() * (1, 1, 12)
     with abtem.config.set({"precision": "float64"}):
         potential = abtem.Potential(
-            atoms, gpts=(82, 94), slice_thickness=0.5, projection="infinite",
+            atoms, gpts=(82, 94), num_slices=80, projection="infinite",
             device=device,
         )
         k_t = n / potential.extent[0]
@@ -365,7 +373,7 @@ def test_multislice_conserves_intensity(wave, order, device):
         )
 
     ratio = (np.abs(exit_wave) ** 2).sum() / (np.abs(incident) ** 2).sum()
-    bound = _roundoff_bound(potential.num_slices, potential.gpts, "float64")
+    bound = _roundoff_bound(potential.num_slices, potential.gpts, "float64", device)
     assert abs(ratio - 1) < bound, (ratio - 1, bound)
 
 
@@ -391,7 +399,7 @@ def test_prism_conserves_intensity(precision, device):
         )
 
     ratio = (np.abs(exit_wave) ** 2).sum() / (np.abs(incident) ** 2).sum()
-    bound = _roundoff_bound(potential.num_slices, potential.gpts, precision)
+    bound = _roundoff_bound(potential.num_slices, potential.gpts, precision, device)
     assert abs(ratio - 1) < bound, (ratio - 1, bound)
 
 
@@ -527,7 +535,7 @@ def test_realspace_plane_wave_unchanged_by_vacuum(order, device):
             )
         )
 
-    bound = _roundoff_bound(vacuum.num_slices, vacuum.gpts, "float64")
+    bound = _roundoff_bound(vacuum.num_slices, vacuum.gpts, "float64", device)
     np.testing.assert_allclose(exit_wave, 1.0, rtol=0, atol=bound)
 
 
@@ -672,3 +680,56 @@ def test_bloch_waves_match_multislice(device):
     assert r1 < 1.5e-2, r1
     correlation = np.corrcoef(bloch_friedel, multislice_friedel)[0, 1]
     assert correlation > 0.95, correlation
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+@pytest.mark.parametrize("tilted", [False, True], ids=["untilted", "tilted"])
+def test_exact_propagator_of_a_negative_thickness_is_the_adjoint_of_the_positive(
+    precision, tilted
+):
+    # The evanescent factor exp(-2 pi dz sqrt(x - 1) / lambda) decayed for a positive
+    # thickness and grew for a negative one, giving NaN or inf at fine sampling
+    # (below about 0.021 A in float32 at 100 keV) in FourierMultislice(conjugate=True),
+    # the PRISM-EELS S2 build and the focal back-propagation.
+    from abtem.multislice import (
+        _free_space_propagator_array,
+        _tilted_exact_free_space_propagator_array,
+    )
+
+    gpts, sampling, energy, dz = (256, 256), (0.0094, 0.0094), 100e3, 2.0
+    with abtem.config.set({"precision": precision}):
+
+        def propagator(thickness):
+            if tilted:
+                return _tilted_exact_free_space_propagator_array(
+                    thickness, gpts, sampling, energy, [(5.0, -3.0)], "cpu"
+                )
+            return _free_space_propagator_array(
+                thickness, gpts, sampling, energy, "cpu"
+            )
+
+        forward, backward = np.asarray(propagator(dz)), np.asarray(propagator(-dz))
+
+    assert np.isfinite(backward).all()
+    assert np.abs(backward).max() < 1 + 1e-5
+    np.testing.assert_allclose(backward, np.conj(forward), atol=1e-6)
+
+
+def test_the_fresnel_names_are_deprecated_names_of_the_free_space_ones():
+    import abtem.multislice as multislice
+
+    # the warning points at the code that uses the old name
+    with pytest.warns(FutureWarning, match="use FreeSpacePropagator") as record:
+        from abtem.multislice import FresnelPropagator
+    assert FresnelPropagator is multislice.FreeSpacePropagator
+    assert record[0].filename == __file__
+
+    for old, new in multislice._RENAMED.items():
+        with pytest.warns(FutureWarning, match=f"use {new}") as record:
+            assert getattr(multislice, old) is getattr(multislice, new)
+        assert record[0].filename == __file__, old
+        # and introspecting the module does not warn
+        assert old not in dir(multislice)
+
+    with pytest.raises(AttributeError, match="no attribute 'NoSuchName'"):
+        multislice.NoSuchName  # noqa: B018

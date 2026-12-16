@@ -440,7 +440,7 @@ def test_the_slit_spectrum_is_labelled_with_the_scattering_angle(device):
     # two peaks of weights 1 and 2 at the scattering angles 300 and 900 mrad along
     # x, at wavelength * k = sin(0.3) and sin(0.9), each pixel holding the density
     # times the pixel area. The strip integration of momentum_resolved_spectrum
-    # gives these sums to about 0.5 % for this sampling in either convention.
+    # over exactly the width of the slit (#733) gives these sums to 1e-5.
     from abtem.core.axes import EnergyLossAxis
 
     gpts, grid_sampling, sigma = 480, 5.0, 10.0  # mrad on the grid
@@ -467,7 +467,7 @@ def test_the_slit_spectrum_is_labelled_with_the_scattering_angle(device):
     q = np.asarray(spectrum.q_values)
     lower, upper = q < 600.0, q >= 600.0
     np.testing.assert_allclose(
-        (values[lower].sum(), values[upper].sum()), (1.0, 2.0), rtol=1e-2
+        (values[lower].sum(), values[upper].sum()), (1.0, 2.0), rtol=1e-4
     )
     # the peaks are at their scattering angles, to the q spacing there
     for peak, angle in ((lower, 300.0), (upper, 900.0)):
