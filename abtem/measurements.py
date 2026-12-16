@@ -6103,7 +6103,12 @@ class DiffractionPatterns(_BaseMeasurement2D):
             margin = True
 
         if margin:
-            radius = radius + max(self.angular_sampling)
+            # a pixel on the grid, where the soft edge of an aperture is one pixel
+            # wide: with the exact convention a pixel spans more than its sampling
+            # in angle towards 90 degrees
+            radius = to_scattering_angle_limit(
+                to_grid_angle(radius) + max(self.angular_sampling)
+            )
 
         return self.bandlimit(radius, outer=np.inf)
 

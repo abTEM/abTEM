@@ -195,8 +195,8 @@ def to_grid_angle(angle, convention: Optional[str] = None):
     if (convention or angle_convention()) == "paraxial":
         return angle
     xp = get_array_module(angle)
-    # beyond 90 degrees every propagating beam is within the angle
-    return 1e3 * xp.sin(xp.minimum(angle / 1e3, np.pi / 2))
+    # beyond 90 degrees, of either sign, every propagating beam is within the angle
+    return 1e3 * xp.sin(xp.clip(angle / 1e3, -np.pi / 2, np.pi / 2))
 
 
 def to_scattering_angle(grid_angle, convention: Optional[str] = None):
