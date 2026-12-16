@@ -1363,6 +1363,19 @@ class TestEBSD:
             EBSD(potential.build(lazy=False), detector, energy=30e3)
 
 
+    def test_refuses_a_skewed_cell_and_names_the_way_round(self):
+        # A hexagonal cell is auto-detected as a skewed grid by Potential; the
+        # propagation here is on per-axis spatial frequencies.
+        detector = BackscatterDetector(max_angle=50, gpts=4)
+        slab = GAN * (1, 1, 2)
+        assert not abtem.Potential(slab, sampling=0.2).grid.is_orthogonal
+        with pytest.raises(NotImplementedError, match="skewed.*non_orthogonal=False"):
+            EBSD(slab, detector, energy=30e3)
+        # the way round it names is accepted (the orthogonalised potential)
+        potential = abtem.Potential(slab, sampling=0.2, non_orthogonal=False)
+        EBSD(potential, detector, energy=30e3)
+
+
 class TestEnvelopePropagator:
     """Exact propagation of the waves' periodic envelopes."""
 
