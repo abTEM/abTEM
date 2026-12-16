@@ -51,7 +51,7 @@ else:
 #: (abTEM issue #599). False builds them on the host and copies them to the
 #: device, as torch/Metal always does; kept as a switch for benchmarking and
 #: for comparing the two on a GPU.
-NATIVE_SKEW_CUDA_KERNEL = True
+_NATIVE_SKEW_CUDA_KERNEL = True
 
 if TYPE_CHECKING:
     from abtem.parametrizations import Parametrization
@@ -1634,7 +1634,7 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         xp = get_array_module(device)
 
         if skew:
-            native_cuda = xp is cp and NATIVE_SKEW_CUDA_KERNEL
+            native_cuda = xp is cp and _NATIVE_SKEW_CUDA_KERNEL
             if xp is not np and not native_cuda:
                 # The CPU skew stamping kernel is a numba routine over host
                 # memory, so on torch/Metal (which has no kernel of its own), or

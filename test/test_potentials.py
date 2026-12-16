@@ -871,6 +871,52 @@ def test_cuda_kernel_init_publishes_f64_before_the_f32_sentinel(monkeypatch, ker
 
 
 @requires_gpu
+def test_the_native_skew_cuda_kernel_switch_is_private_and_selects_the_kernel(
+    monkeypatch,
+):
+    # The switch is a benchmarking aid, not API: private name only. Off, a skewed
+    # finite projection is built on the host and copied (the native launcher is
+    # not called) and agrees with the native build within float32 rounding.
+    import abtem.integrals as integrals
+
+    assert not hasattr(integrals, "NATIVE_SKEW_CUDA_KERNEL")
+
+    atoms = Atoms(
+        "C2",
+        positions=[[0.3, 0.2, 0.5], [1.1, 0.9, 0.8]],
+        cell=[[4.0, 0.0, 0.0], [1.5, 3.0, 0.0], [0.0, 0.0, 2.0]],
+        pbc=True,
+    )
+    launches = []
+    native = integrals.interpolate_radial_functions_skew_cuda
+
+    def counting(*args, **kwargs):
+        launches.append(1)
+        return native(*args, **kwargs)
+
+    monkeypatch.setattr(integrals, "interpolate_radial_functions_skew_cuda", counting)
+
+    arrays = {}
+    for switch in (True, False):
+        monkeypatch.setattr(integrals, "_NATIVE_SKEW_CUDA_KERNEL", switch)
+        launches.clear()
+        potential = Potential(
+            atoms,
+            gpts=(40, 32),
+            slice_thickness=2.0,
+            projection="finite",
+            non_orthogonal=True,
+            device="gpu",
+        ).build(lazy=False)
+        arrays[switch] = asnumpy(potential.array)
+        assert bool(launches) is switch
+
+    scale = np.abs(arrays[False]).max()
+    assert scale > 0
+    assert np.abs(arrays[True] - arrays[False]).max() < 1e-4 * scale
+
+
+@requires_gpu
 def test_cuda_skew_kernel_launches_more_atoms_than_the_grid_limit_in_blocks(
     monkeypatch,
 ):

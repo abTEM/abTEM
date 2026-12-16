@@ -1,7 +1,7 @@
 """Benchmark the native CUDA kernel for finite projections on skewed grids (#599).
 
 Builds a skewed (hexagonal) ``Potential(..., projection="finite")`` on the GPU with
-the native kernel (``abtem.integrals.NATIVE_SKEW_CUDA_KERNEL = True``) and with the
+the native kernel (``abtem.integrals._NATIVE_SKEW_CUDA_KERNEL = True``) and with the
 host build copied to the device (``False``), and on the CPU for reference. Reports
 the best wall time of each and the largest difference of the GPU builds from the
 CPU build, relative to its maximum.
@@ -43,8 +43,8 @@ def _has_cuda_device():
 
 
 def _build(atoms, device, native, reps, **kwargs):
-    previous = abtem.integrals.NATIVE_SKEW_CUDA_KERNEL
-    abtem.integrals.NATIVE_SKEW_CUDA_KERNEL = native
+    previous = abtem.integrals._NATIVE_SKEW_CUDA_KERNEL
+    abtem.integrals._NATIVE_SKEW_CUDA_KERNEL = native
     try:
         times, array = [], None
         for _ in range(reps):
@@ -55,7 +55,7 @@ def _build(atoms, device, native, reps, **kwargs):
                 cp.cuda.Device().synchronize()
             times.append(time.perf_counter() - start)
     finally:
-        abtem.integrals.NATIVE_SKEW_CUDA_KERNEL = previous
+        abtem.integrals._NATIVE_SKEW_CUDA_KERNEL = previous
     return min(times), asnumpy(array)
 
 
