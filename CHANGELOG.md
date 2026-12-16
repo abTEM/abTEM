@@ -44,7 +44,8 @@ Features:
   parallelogram like `ImageArtist`. Not available on a skewed cell, and raising `NotImplementedError` that names the
   workaround (`non_orthogonal=False` on the potential, or an orthogonalised cell): C-PRISM (`upsample=True`),
   `Waves.crop`, `Images.crop` and windows with a margin, core-loss and PRISM-EELS (`transition_potential_scan`) and
-  BiP simulations, `GaussianProjectionIntegrals` and `QuasiDipoleProjections`, the Bloch-wave
+  BiP simulations, `EBSD`, `GaussianProjectionIntegrals` and `QuasiDipoleProjections` (the last two name
+  `non_orthogonal=False` in their error), the Bloch-wave
   `calculate_cbed_patterns`, and the separable Gaussian filters `Images.gaussian_filter` and
   `gaussian_source_size`, which are anisotropic along oblique pixel axes
   ([PR #282](https://github.com/abTEM/abTEM/pull/282))
@@ -91,8 +92,14 @@ Bugfixes:
   cell, say) is no longer orthogonalised into a supercell by default: its `Potential` is built on the skewed grid of
   its own cell, so the grid, the extent and the number of atoms of the result differ from before. Pass
   `non_orthogonal=False` for the previous supercell ([PR #282](https://github.com/abTEM/abTEM/pull/282))
-- Behaviour change: the Ewald width of `ChargeDensityPotential` is `min(3 Å, max(30 sampling, 4 density spacing, 2 mean
-  slice thickness))` instead of a fixed 3 Å, so orthogonal builds shift by up to about 5.5e-5 of the maximum
+- `ChargeDensityPotential` now chooses the width of the Ewald Gaussians from the sampling, the density spacing and the
+  slice thickness (at most the previous fixed 3 Å); orthogonal builds at fine sampling (0.05 Å and finer) differ
+  from before by up to ~5.5e-5 of the maximum, and from sampling 0.1 Å the width is unchanged
+  ([PR #282](https://github.com/abTEM/abTEM/pull/282))
+- On skewed cells, the per-element `sigmas` smoothing of the projected potential uses the reciprocal metric (it was
+  anisotropic along the oblique pixel axes), the wrap of the frozen-phonon configurations no longer depends on `pbc`
+  (atoms were lost or put into wrong slices with `pbc=False`), and the `z` of `BaseSlicedAtoms.box` is `cell[2, 2]`,
+  as for `Potential.box`, instead of the length of the c vector
   ([PR #282](https://github.com/abTEM/abTEM/pull/282))
 
 Performance:
