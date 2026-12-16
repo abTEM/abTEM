@@ -5497,13 +5497,20 @@ class DiffractionPatterns(_BaseMeasurement2D):
         (e.g. for ``.show()`` or saving). Diffraction patterns from an orthogonal grid
         are returned unchanged.
 
+        The resampling is done on the host with NumPy, whatever the array module of
+        the patterns (a GPU or lazy array is computed and returned on the host). The
+        default output grid has the shape of the input and axis-aligned pixels
+        of the lengths of the reciprocal lattice vectors, a rectangle that the corners of
+        the input's parallelogram stick out of: they are clipped. Give `gpts` and
+        `sampling` to keep them.
+
         Parameters
         ----------
         gpts : two int, optional
             Shape of the output grid. Defaults to the input shape.
         sampling : two float, optional
-            Reciprocal-space sampling of the output grid [1 / Å]. Defaults to the input
-            sampling.
+            Reciprocal-space sampling of the output grid [1 / Å]. Defaults to the
+            lengths of the two reciprocal lattice vectors.
 
         Returns
         -------

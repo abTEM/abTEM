@@ -565,3 +565,22 @@ def test_integrate_gradient_on_a_skewed_cell_recovers_the_potential(device):
     )
     actual = asnumpy(images.integrate_gradient().array)
     np.testing.assert_allclose(actual, truth - truth.min(), atol=2e-4)
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda cell: abtem.PlaneWave(energy=100e3, gpts=(24, 20), cell=cell),
+        lambda cell: abtem.Probe(energy=100e3, gpts=(24, 20), cell=cell),
+        lambda cell: abtem.Waves(
+            np.ones((24, 20), dtype=np.complex64), energy=100e3, cell=cell
+        ),
+    ],
+    ids=["PlaneWave", "Probe", "Waves"],
+)
+def test_the_extent_of_a_skewed_grid_defaults_to_the_lattice_vector_lengths(build):
+    waves = build(UNEQUAL_CELL)
+    np.testing.assert_allclose(waves.extent, (7.0, 11.0))
+    np.testing.assert_allclose(waves.sampling, (7.0 / 24, 11.0 / 20))
+    np.testing.assert_allclose(waves.grid.cell, UNEQUAL_CELL)
+    assert not waves.grid.is_orthogonal
