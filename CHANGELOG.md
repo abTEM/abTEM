@@ -32,6 +32,13 @@ Features:
   electrostatic potential, vector potential and magnetic field from the same calculator(s) in one call,
   returning a `GPAWMagneticFields` bundle with `.tile()`, `.combined_potential()` and `.show()`
   ([PR #326](https://github.com/abTEM/abTEM/pull/326))
+- Potentials have `interpolate_line` (a line through the projected potential, or with `projected=False` through
+  the 3D potential) and `interpolate_line_at_position`, as images and measurements do. Line profiles gain a public
+  `add_to_plot(ax)` (was the private `_add_to_plot`) that draws the line, or the averaging width, on an image or a
+  `Visualization`, and 1D `show` takes `logscale=` for a logarithmic value axis. On a skewed cell, the fractional
+  coordinates of `LineScan` and `interpolate_line` are fractions of the lattice vectors a1 and a2; the default `end`
+  `(0, extent[1])` is a Cartesian line along y, which on a skewed cell is not along a2
+  ([PR #352](https://github.com/abTEM/abTEM/pull/352))
 
 Bugfixes:
 
