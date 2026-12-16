@@ -835,6 +835,42 @@ def test_cuda_module_defines_the_launch_limit_once():
 
 
 @requires_gpu
+@pytest.mark.parametrize("kernel", ["radial", "radial_skew"])
+def test_cuda_kernel_init_publishes_f64_before_the_f32_sentinel(monkeypatch, kernel):
+    # The init functions test the f32 kernel for None to skip the compilation, so
+    # a thread that finds it set must also find f64: f64 is published first. The
+    # fake module records, when f64 is fetched, whether f32 is already published
+    # (the order of the fetches is that of the assignments).
+    from types import SimpleNamespace
+
+    import abtem.core._cuda as cuda
+
+    names = f"_interpolate_{kernel}_f32", f"_interpolate_{kernel}_f64"
+    init = getattr(cuda, f"_init_interpolate_{kernel}_kernels")
+    f32_published_when_f64_is_fetched = []
+
+    class FakeModule:
+        def __init__(self, code):
+            pass
+
+        def get_function(self, name):
+            if name.endswith("f64"):
+                f32_published_when_f64_is_fetched.append(
+                    getattr(cuda, names[0]) is not None
+                )
+            return object()
+
+    monkeypatch.setattr(cuda, "cp", SimpleNamespace(RawModule=FakeModule))
+    for name in names:
+        monkeypatch.setattr(cuda, name, None)
+
+    init()
+
+    assert f32_published_when_f64_is_fetched == [False]
+    assert all(getattr(cuda, name) is not None for name in names)
+
+
+@requires_gpu
 def test_cuda_skew_kernel_launches_more_atoms_than_the_grid_limit_in_blocks(
     monkeypatch,
 ):

@@ -266,8 +266,10 @@ def _init_interpolate_radial_kernels():
     global _interpolate_radial_f32, _interpolate_radial_f64
     if _interpolate_radial_f32 is None:
         mod = cp.RawModule(code=_INTERPOLATE_RADIAL_KERNEL)
-        _interpolate_radial_f32 = mod.get_function("interpolate_radial_f32")
+        # f32 is the sentinel tested above, so it is published last: a thread
+        # that sees it set must also find f64.
         _interpolate_radial_f64 = mod.get_function("interpolate_radial_f64")
+        _interpolate_radial_f32 = mod.get_function("interpolate_radial_f32")
 
 
 #: CUDA limits gridDim.y to 65535 blocks, and the atoms are on that axis: the
