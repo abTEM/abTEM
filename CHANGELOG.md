@@ -49,6 +49,18 @@ Bugfixes:
 - The spline interpolation fix of `interpolate_line` also applies to `momentum_resolved_spectrum` with a
   `SpectralSlitDetector`, whose values change by 5e-6 to 4e-5 of the maximum for random data in the cases checked
   ([PR #680](https://github.com/abTEM/abTEM/pull/680))
+- `SpectralSlitDetector` in `momentum_resolved_spectrum` integrates, and `interpolate_line` with a `width`
+  (also `interpolate_line_at_position`) averages, exactly over the requested width, centred on the line: the
+  perpendicular samples are a midpoint rule over the width, two per smallest pixel, where they spanned
+  `n = 2 floor(w / 2p) + 1` pixels and the slit weighed `n^2 / (n - 1)` pixel rows. A uniform pattern now gives
+  `w / p` rows for every width `w` of pixel size `p`. Absolute slit S(q, E) values drop by up to a factor 2.25
+  for slits wider than 2 pixels (2.24 at 2.007 pixels, 1.17 at 5.352, 1.13 at 10.703, 1.03 at 21.407). Slits of
+  1 to 2 pixels, which took one row, now take `w / p` rows, up to twice as many, and slits narrower than a pixel,
+  which took one row, now take `w / p` rows, so their values drop to `w / p` of the old ones. Relative values
+  within one detector change wherever the pattern varies across the slit, because the strip no longer reaches
+  beyond the width. A slit of width 0 stays a line cut, weighted as a strip `min(sampling)` wide (one pixel row
+  for square pixels), a negative slit width raises a `ValueError`, and so does a negative `width` in
+  `interpolate_line` and `interpolate_line_at_position`, where it was a line cut
 
 Performance:
 

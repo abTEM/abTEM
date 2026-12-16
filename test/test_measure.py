@@ -2078,20 +2078,18 @@ def test_images_interpolate_line_through_grid_nodes(lazy, device):
 
 @lazy_params
 @devices
-def test_images_interpolate_line_of_a_width_below_two_pixels_is_on_the_line(
+def test_images_interpolate_line_of_a_width_within_half_a_pixel_is_on_the_line(
     lazy, device
 ):
-    """A width under two pixels has one perpendicular sample, which belongs on
-    the line: through grid nodes it equals the line of no width. It was placed
-    half a pixel off (linspace(-0.5, 0.5, 1) is -0.5), averaging in effect the
-    node with its neighbour."""
+    """A width of at most half the smallest pixel has one perpendicular sample,
+    which is on the line: through grid nodes it equals the line of no width."""
     rng = np.random.default_rng(11)
     gpts, sampling = (24, 32), (0.2, 0.15)
     array = rng.random(gpts)
     images = _make_images(array, sampling, lazy, device)
     extent = images.extent
 
-    for width in (0.0, 0.1, 0.25):  # one sample, below 2 * min(sampling) = 0.3
+    for width in (0.0, 0.05, 0.07):  # one sample, below min(sampling) / 2 = 0.075
         line = images.interpolate_line(
             start=(7 * sampling[0], 0),
             end=(7 * sampling[0], extent[1]),
@@ -2100,6 +2098,51 @@ def test_images_interpolate_line_of_a_width_below_two_pixels_is_on_the_line(
             order=1,
         )
         _assert_matches_reference(_line_values(line), array[7])
+
+
+@pytest.mark.parametrize("perpendicular_axis", [0, 1])
+@lazy_params
+@devices
+def test_images_interpolate_line_width_averages_over_exactly_the_width(
+    perpendicular_axis, lazy, device
+):
+    """A stripe that is 1 on the nodes within K pixels of its centre line and 0
+    beyond, with the line along the stripe and a width of 2 K pixels of the
+    perpendicular axis, averages to exactly 1: every sample lies within the
+    width, where the (linear) interpolation of the stripe is 1. Samples that
+    reach beyond the width enter the stripe's edge ramp, between K and K + 1
+    pixels, and average below 1. The image is anisotropic and has gpts
+    (60, 90), so that a swapped axis or a pixel size applied to the wrong axis
+    moves the samples."""
+    gpts, sampling = (60, 90), (0.05, 0.08)
+    half_pixels, axis = 5, perpendicular_axis
+    centre = gpts[axis] // 2
+    stripe = (np.abs(np.arange(gpts[axis]) - centre) <= half_pixels).astype(float)
+    array = (
+        np.broadcast_to(stripe[:, None], gpts)
+        if axis == 0
+        else np.broadcast_to(stripe[None], gpts)
+    )
+    images = _make_images(np.array(array), sampling, lazy, device)
+    width = 2 * half_pixels * sampling[axis]
+
+    c = centre * sampling[axis]
+    if axis == 0:
+        start, end = (c, 10 * sampling[1]), (c, 80 * sampling[1])
+    else:
+        start, end = (10 * sampling[0], c), (50 * sampling[0], c)
+    line = images.interpolate_line(start=start, end=end, gpts=20, width=width, order=1)
+    np.testing.assert_allclose(_line_values(line), 1.0, rtol=0, atol=1e-5)
+
+
+def test_interpolate_line_rejects_a_negative_width():
+    images = Images(np.ones((20, 30)), sampling=(0.1, 0.1))
+    with pytest.raises(ValueError, match=r"width must be >= 0, got -0\.3"):
+        images.interpolate_line(start=(0.5, 0.5), end=(1.5, 0.5), gpts=5, width=-0.3)
+    with pytest.raises(ValueError, match=r"width must be >= 0, got -0\.3"):
+        images.interpolate_line_at_position(
+            center=(1.0, 1.0), angle=0.0, extent=1.0, gpts=5, width=-0.3
+        )
 
 
 @lazy_params
