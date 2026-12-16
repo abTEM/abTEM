@@ -26,12 +26,11 @@ def _fast_fft_rounding_mode() -> str:
     """
     value = config.get("grid.round-to-fast-fft", "auto")
 
-    if value is True:
-        return "always"
-    if value is False:
-        return "never"
-    if isinstance(value, str) and value.lower() == "auto":
-        return "auto"
+    if isinstance(value, str):
+        if value.lower() == "auto":
+            return "auto"
+    elif value in (True, False):  # also 1 and 0, as an environment variable gives
+        return "always" if value else "never"
 
     raise ValueError(
         "configuration 'grid.round-to-fast-fft' must be True, False or 'auto', "

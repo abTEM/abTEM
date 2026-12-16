@@ -1324,9 +1324,11 @@ def test_ensemble_indices_handle_a_multi_axis_potential_ensemble(device):
         # A distinct atom position per member, so a mis-addressed member
         # differs from its reference.
         x = 1.0 + 0.4 * energy_index + 0.15 * config_index
+        # z off the slice boundaries (0, 1, 2, 3, 4), so no atom's slice depends on
+        # how a tie is assigned.
         return ase.Atoms(
             "Si2",
-            positions=[(x, 2.0, 1.0), (3.0, 3.0, 3.0)],
+            positions=[(x, 2.0, 1.5), (3.0, 3.0, 3.5)],
             cell=(5, 5, 4),
             pbc=True,
         )
@@ -1335,7 +1337,15 @@ def test_ensemble_indices_handle_a_multi_axis_potential_ensemble(device):
     snapshots = [
         [snapshot(e, c) for c in range(num_configs)] for e in range(num_energies)
     ]
-    potential_kwargs = dict(gpts=32, slice_thickness=1.0, exit_planes=2, device=device)
+    # Uniform slices for both: an ensemble of several configurations is not sliced
+    # commensurately with its first frame, a lone `Atoms` would be.
+    potential_kwargs = dict(
+        gpts=32,
+        slice_thickness=1.0,
+        exit_planes=2,
+        commensurate=False,
+        device=device,
+    )
     potential = abtem.Potential(
         abtem.EnergyResolvedAtomsEnsemble(snapshots, energies=[0.0, 0.05]),
         **potential_kwargs,

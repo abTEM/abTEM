@@ -1380,7 +1380,12 @@ class SpectralSlitDetector(BaseDetector):
         equivalent integration coverage perpendicular to the q-scan direction
         as a :class:`SpectralAnnularDetector` with acceptance radius
         ``outer=r``, use ``width = 2 * r`` (the disk diameter, not the
-        radius).
+        radius).  In :func:`~abtem.measurements.momentum_resolved_spectrum`,
+        any ``width > 0`` integrates exactly that width, so a slit narrower than
+        a pixel weighs less than one pixel row; a ``width`` of 0 is a line cut,
+        weighted as a strip ``min(sampling)`` wide (one pixel row for square
+        pixels), a special case rather than the limit of small widths.  A
+        negative ``width`` raises a ``ValueError``.
     q_min : float, optional
         Start of the q-axis [mrad].  Default is 0, which includes q=0 (the
         direct beam direction) as the first point of the spectrum.  Set to a
@@ -1517,6 +1522,8 @@ class SpectralSlitDetector(BaseDetector):
             self._corners = _corners_from_slit_params(
                 slit_center, self._angle, self._extent, self._width
             )
+        if self._width < 0:
+            raise ValueError(f"width must be >= 0, got {self._width}.")
         super().__init__(to_cpu=to_cpu, url=url)
 
     @property

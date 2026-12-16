@@ -390,9 +390,11 @@ def ensure_cuda_cluster():
 
     cluster_kwargs: dict = {}
 
-    # Optional subset of GPUs to span, as a list of device indices or a
-    # comma-separated string. By default the cluster spans all visible GPUs.
+    # Optional subset of GPUs to span, as a list of device indices, a single index
+    # or a comma-separated string. By default the cluster spans all visible GPUs.
     devices = _config_get("dask.multi-gpu-devices", None)
+    if isinstance(devices, int):  # one device, as from ABTEM_DASK__MULTI_GPU_DEVICES=1
+        devices = [devices]
     if devices:
         if not isinstance(devices, str):
             devices = ",".join(str(d) for d in devices)
