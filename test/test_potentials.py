@@ -4150,3 +4150,26 @@ def test_skew_finite_projection_sigmas_multiply_the_structure_factor(device):
     np.testing.assert_allclose(
         (smooth / sharp)[strong].real, expected[strong], rtol=2e-3, atol=5e-4
     )
+
+
+def test_gaussian_projection_integrals_refuse_a_skewed_cell_and_name_the_way_round():
+    atoms = graphene(vacuum=2.0)
+
+    with pytest.raises(NotImplementedError, match="skewed.*non_orthogonal=False"):
+        Potential(
+            atoms,
+            gpts=(24, 20),
+            slice_thickness=2.0,
+            integrator=GaussianProjectionIntegrals(),
+        ).build(lazy=False)
+
+    # the workaround it names builds the old orthogonalised potential
+    workaround = Potential(
+        atoms,
+        sampling=0.2,
+        slice_thickness=2.0,
+        integrator=GaussianProjectionIntegrals(),
+        non_orthogonal=False,
+    )
+    assert workaround.grid.is_orthogonal
+    assert np.all(np.isfinite(workaround.build(lazy=False).compute().array))

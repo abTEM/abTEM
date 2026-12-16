@@ -47,15 +47,21 @@ if TYPE_CHECKING:
     from abtem.parametrizations import Parametrization
 
 
-def _require_orthogonal_cell(cell: Optional[np.ndarray]) -> None:
-    """Raise if a non-orthogonal cell is passed to an integrator that does not yet
-    support skewed grids."""
+def _require_orthogonal_cell(
+    cell: Optional[np.ndarray],
+    integrator: str = "this projection integrator",
+    workaround: str = "pass non_orthogonal=False to the potential to build it on "
+    "the orthogonalised cell, as before, or use the default "
+    "ScatteringFactorProjectionIntegrals",
+) -> None:
+    """Raise if a skewed cell is passed to an integrator that does not support
+    skewed grids, naming the integrator and the way round it."""
     if cell is None:
         return
     if not is_cell_orthogonal(cell):
         raise NotImplementedError(
-            "this projection integrator does not yet support non-orthogonal grids; "
-            "use the (default) ScatteringFactorProjectionIntegrals"
+            f"{integrator} does not support a skewed (non-orthogonal) cell; "
+            f"{workaround}"
         )
 
 
@@ -688,7 +694,7 @@ class GaussianProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         device: str = "cpu",
         cell: Optional[np.ndarray] = None,
     ) -> np.ndarray:
-        _require_orthogonal_cell(cell)
+        _require_orthogonal_cell(cell, "GaussianProjectionIntegrals")
         xp = get_array_module(device)
 
         array = xp.zeros(gpts, dtype=get_dtype(complex=True))
