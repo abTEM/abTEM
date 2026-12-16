@@ -33,7 +33,7 @@ from abtem.core.grid import (
     polar_spatial_frequencies,
     spatial_frequencies,
 )
-from abtem.core.utils import CopyMixin, EqualityMixin, get_dtype
+from abtem.core.utils import CopyMixin, EqualityMixin, _hashable_cell, get_dtype
 from abtem.parametrizations import PengParametrization, validate_parametrization
 
 if cp is not None:
@@ -212,22 +212,6 @@ def _precision_key() -> str:
     tolerances calls the wrong answer correct.
     """
     return str(np.dtype(get_dtype(complex=False)))
-
-
-def _hashable_cell(cell: Optional[np.ndarray]) -> Optional[tuple]:
-    """Convert a cell (array-like or ``None``) to a hashable, immutable form
-    suitable for use as a cache-key component.
-
-    A skewed cell changes the reciprocal metric the scattering factor is built
-    from, so a key without it would serve one cell's array to a different
-    cell's request -- the same class of bug ``_precision_key`` exists to avoid
-    elsewhere in this file. Duplicated from
-    ``abtem.measurements._hashable_cell`` rather than imported, to avoid a
-    circular import (``measurements`` sits above this module).
-    """
-    if cell is None:
-        return None
-    return tuple(tuple(float(x) for x in row) for row in np.asarray(cell))
 
 
 def _gaussian_smooth_slice(
