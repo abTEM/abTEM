@@ -30,6 +30,7 @@ from abtem.core.grid import disk_meshgrid, round_auto_derived_gpts
 from abtem.integrals import (
     GaussianProjectionIntegrals,
     QuadratureProjectionIntegrals,
+    _gaussian_smooth_slice,
     _threaded_interpolate_radial_functions,
     interpolate_radial_functions,
 )
@@ -37,6 +38,7 @@ from abtem.inelastic.phonons import FrozenPhonons
 from abtem.magnetism.gpaw import GPAWMagneticField, GPAWVectorPotential
 from abtem.magnetism.iam import MagneticField
 from abtem.potentials.charge_density import ChargeDensityPotential
+from abtem.parametrizations import LobatoParametrization
 from abtem.potentials.iam import CrystalPotential, Potential, PotentialArray
 from abtem.slicing import _validate_slice_thickness
 
@@ -4057,4 +4059,94 @@ def test_skew_potential_is_invariant_to_lattice_translations_of_the_atoms(
     # Without the fix the difference is ~0.9 of the peak; here it is rounding.
     np.testing.assert_allclose(
         arrays[1], arrays[0], atol=1e-5 * np.abs(arrays[0]).max()
+    )
+
+
+def _unequal_skew_cell():
+    """|a1| != |a2| at 70 degrees: neither an axis swap nor a 60/90 degree
+    symmetry can hide a metric error."""
+    a1, a2, angle = 3.0, 2.0, np.deg2rad(70.0)
+    return np.array(
+        [
+            [a1, 0.0, 0.0],
+            [a2 * np.cos(angle), a2 * np.sin(angle), 0.0],
+            [0.0, 0.0, 2.0],
+        ]
+    )
+
+
+@devices
+def test_skew_sigma_smoothing_is_isotropic(device):
+    """A delta smoothed with `sigma` has the Cartesian covariance sigma^2 * 1.
+
+    The oracle is the second moment of the result about the delta, in
+    Cartesian coordinates from the pixel offsets (NumPy). A per-axis pixel
+    Gaussian gives eigenvalues in the ratio 1.78 on this cell; the margin here
+    is 3 %.
+    """
+    cell = _unequal_skew_cell()
+    gpts, sigma = (96, 64), 0.12
+    delta = np.zeros(gpts, dtype=np.float64)
+    delta[0, 0] = 1.0
+    smoothed = asnumpy(
+        _gaussian_smooth_slice(
+            delta if device == "cpu" else _to_device(delta, device),
+            sigma,
+            (cell[0, 0] / gpts[0], cell[1, 1] / gpts[1]),
+            cell,
+        )
+    )
+
+    # signed pixel offsets from the delta, periodic
+    i = np.fft.fftfreq(gpts[0], 1 / gpts[0])
+    j = np.fft.fftfreq(gpts[1], 1 / gpts[1])
+    xy = (
+        i[:, None, None] * cell[0, :2] / gpts[0]
+        + j[None, :, None] * cell[1, :2] / gpts[1]
+    )
+    weights = smoothed / smoothed.sum()
+    covariance = np.einsum("ij,ijk,ijl->kl", weights, xy, xy)
+    np.testing.assert_allclose(covariance, sigma**2 * np.eye(2), atol=0.03 * sigma**2)
+
+
+def _to_device(array, device):
+    from abtem.core.backend import copy_to_device
+
+    return copy_to_device(array, device)
+
+
+@devices
+def test_skew_finite_projection_sigmas_multiply_the_structure_factor(device):
+    """Smoothing the finite projection by `sigmas` multiplies each Fourier
+    coefficient by exp(-2 pi^2 sigma^2 |G|^2), |G| from the reciprocal vectors
+    h1 b1 + h2 b2 (NumPy oracle) -- on a cell with |a1| != |a2|, where a pixel
+    Gaussian would not."""
+    cell = _unequal_skew_cell()
+    atoms = Atoms("C", cell=cell, pbc=True, positions=[(0.7, 0.4, 1.0)])
+    sigma = 0.15
+
+    def build(sigmas):
+        potential = Potential(
+            atoms,
+            gpts=(48, 40),
+            slice_thickness=2.0,
+            projection="finite",
+            parametrization=LobatoParametrization(sigmas={"C": sigmas}),
+            device=device,
+        )
+        assert not potential.grid.is_orthogonal
+        return asnumpy(potential.build(lazy=False).compute().array[0]).astype(float)
+
+    sharp, smooth = np.fft.fft2(build(0.0)), np.fft.fft2(build(sigma))
+
+    reciprocal = np.linalg.inv(cell[:2, :2]).T
+    h1 = np.fft.fftfreq(48, 1 / 48)
+    h2 = np.fft.fftfreq(40, 1 / 40)
+    k = h1[:, None, None] * reciprocal[0] + h2[None, :, None] * reciprocal[1]
+    expected = np.exp(-2 * np.pi**2 * sigma**2 * np.sum(k**2, axis=-1))
+
+    # float32 build: compare where the sharp coefficient is well above rounding
+    strong = np.abs(sharp) > 1e-3 * np.abs(sharp).max()
+    np.testing.assert_allclose(
+        (smooth / sharp)[strong].real, expected[strong], rtol=2e-3, atol=5e-4
     )
