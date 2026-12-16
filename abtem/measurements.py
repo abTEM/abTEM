@@ -67,6 +67,7 @@ from abtem.core.units import get_conversion_factor
 from abtem.core.utils import (
     CopyMixin,
     EqualityMixin,
+    _hashable_cell,
     cos_sin_deg,
     get_dtype,
     is_broadcastable,
@@ -215,6 +216,11 @@ def _scan_axes(measurement):
 
     scan_axes = scan_axes[-2:]
     return scan_axes
+
+
+def _is_skewed(cell) -> bool:
+    """Whether `cell` (2x2, or None) is a non-orthogonal cell."""
+    return cell is not None and not is_cell_orthogonal(np.asarray(cell, dtype=float))
 
 
 def _scan_sampling(measurements: BaseMeasurements | BaseWaves) -> tuple[float, ...]:
@@ -505,14 +511,6 @@ def _annular_detector_mask(
         bins = xp.fft.fftshift(bins)
 
     return bins
-
-
-def _hashable_cell(cell) -> Optional[tuple]:
-    """Convert a cell (array-like or ``None``) to a hashable, immutable form
-    suitable for use in an ``lru_cache`` key."""
-    if cell is None:
-        return None
-    return tuple(tuple(float(x) for x in row) for row in np.asarray(cell))
 
 
 def _offset_pixel_shifts(offset, sampling, cell=None, wavelength=None):
@@ -1967,6 +1965,14 @@ class _BaseMeasurement2D(BaseMeasurements):
         (HWHM) γ as their width parameter: for the same FWHM, γ = FWHM / 2
         whereas σ = FWHM / (2√(2 ln 2)) ≈ FWHM / 2.3548.
         """
+        if self._skew_cell() is not None:
+            raise NotImplementedError(
+                "gaussian_filter is not implemented for images of a "
+                "non-orthogonal (skewed) cell: the Gaussian is applied separably "
+                "along the pixel axes, which is anisotropic in physical space "
+                "when those axes are not perpendicular."
+            )
+
         xp = get_array_module(self.array)
 
         if boundary == "periodic":
@@ -2680,6 +2686,14 @@ class Images(_BaseMeasurement2D):
         cropped_images : Images
             The cropped images.
         """
+        if self._skew_cell() is not None:
+            raise NotImplementedError(
+                "crop is not supported on images of a non-orthogonal (skewed) cell: "
+                "a rectangle of the Cartesian extent is not a region of the "
+                "lattice-aligned pixels, and cropping the pixels leaves the cell "
+                "of the images inconsistent with their extent."
+            )
+
         if centered and offset == (0.0, 0.0):
             offset = (
                 self.extent[0] / 2 - extent[0] / 2,
@@ -2882,6 +2896,14 @@ class Images(_BaseMeasurement2D):
         kwargs["array"] = np.tile(
             self.array, (1,) * (len(self.array.shape) - 2) + repetitions
         )
+        cell = self.metadata.get("cell", None)
+        if cell is not None:
+            # each lattice vector spans as many tiles as its axis has repetitions
+            cell = np.asarray(cell, dtype=float) * np.array(repetitions)[:, None]
+            kwargs["metadata"] = {
+                **kwargs["metadata"],
+                "cell": tuple(tuple(float(x) for x in row) for row in cell),
+            }
         return self.__class__(**kwargs)
 
     def scan_noise(
@@ -4067,6 +4089,14 @@ def _pseudo_voigtian_source_size(
 
 
 def _gaussian_source_size(measurements, sigma: float | tuple[float, float]):
+    if _is_skewed(measurements.metadata.get("cell", None)):
+        raise NotImplementedError(
+            "gaussian_source_size is not implemented for a non-orthogonal "
+            "(skewed) scan cell: the Gaussian is applied separably along the "
+            "scan axes, which is anisotropic in physical space when those axes "
+            "are not perpendicular."
+        )
+
     if len(_scan_axes(measurements)) < 2:
         raise RuntimeError(
             "Gaussian source size not implemented for diffraction patterns with less"
@@ -5094,6 +5124,19 @@ class DiffractionPatterns(_BaseMeasurement2D):
         kwargs = self._copy_kwargs(exclude=("array",))
         kwargs["sampling"] = sampling
         kwargs["array"] = array
+        cell = self.metadata.get("cell", None)
+        if cell is not None:
+            # The pixel step of a skewed pattern is the reciprocal lattice vector
+            # b_i of its cell, so scaling it by s'_i / s_i scales the cell row a_i
+            # by the inverse.
+            factors = np.array(self.sampling, dtype=float) / np.array(
+                sampling, dtype=float
+            )
+            cell = np.asarray(cell, dtype=float) * factors[:, None]
+            kwargs["metadata"] = {
+                **kwargs["metadata"],
+                "cell": tuple(tuple(float(x) for x in row) for row in cell),
+            }
         return self.__class__(**kwargs)
 
     def _check_integration_limits(self, inner: float, outer: float):
@@ -5539,13 +5582,20 @@ class DiffractionPatterns(_BaseMeasurement2D):
         (e.g. for ``.show()`` or saving). Diffraction patterns from an orthogonal grid
         are returned unchanged.
 
+        The resampling is done on the host with NumPy, whatever the array module of
+        the patterns (a GPU or lazy array is computed and returned on the host). The
+        default output grid has the shape of the input and axis-aligned pixels
+        of the lengths of the reciprocal lattice vectors, a rectangle that the corners of
+        the input's parallelogram stick out of: they are clipped. Give `gpts` and
+        `sampling` to keep them.
+
         Parameters
         ----------
         gpts : two int, optional
             Shape of the output grid. Defaults to the input shape.
         sampling : two float, optional
-            Reciprocal-space sampling of the output grid [1 / Å]. Defaults to the input
-            sampling.
+            Reciprocal-space sampling of the output grid [1 / Å]. Defaults to the
+            lengths of the two reciprocal lattice vectors.
 
         Returns
         -------

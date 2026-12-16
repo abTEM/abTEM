@@ -499,7 +499,12 @@ class QuasiDipoleProjections(FieldIntegrator):
         device: str = "cpu",
         cell: Optional[np.ndarray] = None,
     ):
-        _require_orthogonal_cell(cell)
+        _require_orthogonal_cell(
+            cell,
+            "the quasi-dipole projection",
+            "orthogonalise the cell first (abtem.atoms.orthogonalize_cell) and "
+            "build the field on that",
+        )
         # The numba kernels run on the host; the finished slice is copied to
         # `device` so it can be added into the device-side slice stack.
         if len(atoms) == 0:

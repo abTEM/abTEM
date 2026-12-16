@@ -1185,30 +1185,54 @@ class DomainColoringArtist(Artist2D):
         abs_array = np.abs(measurement.array)
         alpha = _domain_coloring_alpha(norm, abs_array)
 
-        extent = get_extent(measurement, units=units)
-
         cmap = validate_cmap(cmap, measurement)
+        self._is_skew = _is_skew_cell(measurement)
+        interpolation = kwargs.pop("interpolation", "none")
 
-        self._phase_axes_image = ax.imshow(
-            np.angle(measurement.array).T,
-            origin="lower",
-            interpolation=kwargs.pop("interpolation", "none"),
-            alpha=alpha.T,
-            vmin=-np.pi,
-            vmax=np.pi,
-            cmap=cmap,
-            extent=extent,
-            **kwargs,
-        )
-        self._amplitude_axes_image = ax.imshow(
-            abs_array.T,
-            origin="lower",
-            interpolation=kwargs.pop("interpolation", "none"),
-            cmap="gray",
-            zorder=-1,
-            extent=extent,
-            **kwargs,
-        )
+        if self._is_skew:
+            # the pixels are parallelograms, drawn as in ImageArtist
+            X, Y = _build_skew_mesh(measurement, units=units)
+            self._phase_axes_image = ax.pcolormesh(
+                X,
+                Y,
+                np.angle(measurement.array).T,
+                alpha=alpha.T,
+                vmin=-np.pi,
+                vmax=np.pi,
+                cmap=cmap,
+                **kwargs,
+            )
+            self._amplitude_axes_image = ax.pcolormesh(
+                X,
+                Y,
+                abs_array.T,
+                cmap="gray",
+                zorder=-1,
+                **kwargs,
+            )
+            ax.set_aspect("equal")
+        else:
+            extent = get_extent(measurement, units=units)
+            self._phase_axes_image = ax.imshow(
+                np.angle(measurement.array).T,
+                origin="lower",
+                interpolation=interpolation,
+                alpha=alpha.T,
+                vmin=-np.pi,
+                vmax=np.pi,
+                cmap=cmap,
+                extent=extent,
+                **kwargs,
+            )
+            self._amplitude_axes_image = ax.imshow(
+                abs_array.T,
+                origin="lower",
+                interpolation=interpolation,
+                cmap="gray",
+                zorder=-1,
+                extent=extent,
+                **kwargs,
+            )
 
         self._amplitude_axes_image.set_norm(norm)
         self._amplitude_cbar = None
@@ -1235,9 +1259,13 @@ class DomainColoringArtist(Artist2D):
         return [array.min(), array.max()]
 
     def get_xlim(self):
+        if self._is_skew:
+            return self._ax.get_xlim()
         return self.amplitude_axes_image.get_extent()[:2]
 
     def get_ylim(self):
+        if self._is_skew:
+            return self._ax.get_ylim()
         return self.amplitude_axes_image.get_extent()[2:]
 
     @property
@@ -1292,16 +1320,21 @@ class DomainColoringArtist(Artist2D):
         self._update_alpha()
 
     def set_extent(self, extent):
-        self.phase_axes_image.set_extent(extent)
-        self.amplitude_axes_image.set_extent(extent)
+        if not self._is_skew:
+            self.phase_axes_image.set_extent(extent)
+            self.amplitude_axes_image.set_extent(extent)
 
     def set_data(self, data):
         abs_array = np.abs(data._array)
         alpha = _domain_coloring_alpha(self.amplitude_norm, abs_array)
 
         self.phase_axes_image.set_alpha(alpha.T)
-        self.phase_axes_image.set_data(np.angle(data._array).T)
-        self.amplitude_axes_image.set_data(abs_array.T)
+        if self._is_skew:
+            self.phase_axes_image.set_array(np.angle(data._array).T.ravel())
+            self.amplitude_axes_image.set_array(abs_array.T.ravel())
+        else:
+            self.phase_axes_image.set_data(np.angle(data._array).T)
+            self.amplitude_axes_image.set_data(abs_array.T)
 
     def set_cbars(self, caxes, label: str = None, **kwargs):
         if caxes is None:
