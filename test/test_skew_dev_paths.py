@@ -7,7 +7,7 @@ import pytest
 from ase import Atoms
 
 import abtem
-from abtem.core.backend import asnumpy
+from abtem.core.backend import asnumpy, copy_to_device
 from abtem.core.energy import energy2wavelength
 from abtem.core.grid import Grid
 from abtem.inelastic.core_loss import SubshellTransitions
@@ -57,10 +57,7 @@ def _numpy_k(gpts, cell):
 
 def _skewed_waves(device, gpts=(24, 20), cell=UNEQUAL_CELL):
     array = np.ones(gpts, dtype=np.complex64)
-    if device != "cpu":
-        import cupy as cp
-
-        array = cp.asarray(array)
+    array = copy_to_device(array, device)
     return abtem.Waves(
         array, energy=100e3, extent=tuple(np.linalg.norm(cell, axis=1)), cell=cell
     )
@@ -73,10 +70,7 @@ def test_paraxial_tilt_translates_by_the_physical_frequency_on_a_skewed_grid(dev
     tilt, thickness = (2.0, -3.0), 10.0
 
     array = np.ones((1,) + gpts, dtype=np.complex64)
-    if device != "cpu":
-        import cupy as cp
-
-        array = cp.asarray(array)
+    array = copy_to_device(array, device)
     actual = _apply_tilt_to_free_space_propagator_array(
         array, sampling, thickness, tilt, cell=cell
     )
@@ -268,7 +262,7 @@ def _gaussian_patterns(cell, device="cpu"):
         fftshift=False,
         metadata={"energy": 100e3, "cell": tuple(map(tuple, cell))},
     )
-    return (dp if device == "cpu" else dp.to_gpu()), alpha
+    return (dp if device == "cpu" else dp.to_gpu(device)), alpha
 
 
 def sensitivity(alpha):
@@ -355,7 +349,7 @@ def test_interpolate_rescales_the_cell_of_skewed_patterns(device, kwargs, steps)
         metadata={"energy": 100e3, "cell": tuple(map(tuple, cell))},
     )
     if device != "cpu":
-        dp = dp.to_gpu()
+        dp = dp.to_gpu(device)
 
     new = dp.interpolate(**kwargs)
     if steps is None:
@@ -422,10 +416,7 @@ def test_waves_tile_tiles_the_cell_of_a_skewed_grid(device):
     extent = tuple(np.linalg.norm(cell, axis=1))
     rng = np.random.default_rng(1)
     array = (rng.random((16, 12)) + 1j * rng.random((16, 12))).astype(np.complex64)
-    if device != "cpu":
-        import cupy as cp
-
-        array = cp.asarray(array)
+    array = copy_to_device(array, device)
     waves = abtem.Waves(array, energy=100e3, extent=extent, cell=cell)
 
     tiled = waves.tile((2, 3))
@@ -463,11 +454,7 @@ def test_gaussian_filters_refuse_a_skewed_cell():
 
 
 def _to_device(array, device):
-    if device == "cpu":
-        return array
-    import cupy as cp
-
-    return cp.asarray(array)
+    return copy_to_device(array, device)
 
 
 def _unequal_patterns(device, array=None, gpts=(24, 20), fftshift=True):
