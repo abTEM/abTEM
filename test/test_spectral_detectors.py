@@ -2,7 +2,7 @@
 
 import numpy as np
 import pytest
-from utils import gpu
+from utils import devices, gpu
 
 import abtem
 from abtem.core.axes import OrdinalAxis
@@ -110,10 +110,7 @@ def test_slit_spectrum_sums_the_pixels_of_two_gaussian_peaks(extent, device):
     weight. The slit spectrum is a sum over pixels, so its sum over q below
     and above 32.5 mrad must give 1 and 2, for square and rectangular pixels.
 
-    It used to scale the across-slit average by the number of samples alone,
-    ignoring the sample spacing (n / (n - 1) pixels across, 1.03 pixels along)
-    and the pixel shape: 0.922 / 1.845 for square pixels and 1.066 / 2.132
-    for rectangular ones. Now within 1.1e-3 (limit 3e-3)."""
+    The sums are within 1.1e-3 of the weights (limit 3e-3)."""
     from abtem.core.axes import EnergyLossAxis
     from abtem.core.energy import energy2wavelength
     from abtem.core.utils import get_dtype
@@ -151,6 +148,176 @@ def test_slit_spectrum_sums_the_pixels_of_two_gaussian_peaks(extent, device):
 
     sums = (values[q < 32.5].sum(), values[q >= 32.5].sum())
     np.testing.assert_allclose(sums, (1.0, 2.0), rtol=3e-3)
+
+
+# ---- slit spectrum: the strip integrates exactly the requested width ---------
+
+_PIXEL_MRAD = 0.75
+_SLIT_ENERGY = 60e3
+_SLIT_GPTS = 81
+_SLIT_Q_MAX_PIXELS = 30
+
+
+def _slit_dp(array, device, aspect=1.0):
+    """Diffraction patterns of pixels _PIXEL_MRAD wide along kx and
+    aspect * _PIXEL_MRAD along ky, one energy-loss slice per leading index of
+    *array* (kx and ky are the last two axes)."""
+    from abtem.core.axes import EnergyLossAxis
+    from abtem.core.energy import energy2wavelength
+    from abtem.core.utils import get_dtype
+
+    inv_ang_per_mrad = 1e-3 / energy2wavelength(_SLIT_ENERGY)
+    dp = DiffractionPatterns(
+        array.astype(get_dtype()),
+        sampling=(
+            _PIXEL_MRAD * inv_ang_per_mrad,
+            aspect * _PIXEL_MRAD * inv_ang_per_mrad,
+        ),
+        fftshift=True,
+        ensemble_axes_metadata=[
+            EnergyLossAxis(values=tuple(np.arange(1, len(array) + 1) * 0.01))
+        ],
+        metadata={"energy": _SLIT_ENERGY},
+    )
+    return dp.copy_to_device(device)
+
+
+def _slit_rows(dp, detector):
+    """The spectrum of *detector* in pixel rows: each q cell of the line holds
+    the sum of the pixels of the strip cell around it, divided by the number of
+    pixels the cell is long, so a pixel row inside the strip weighs 1 and a
+    uniform pattern of 1 gives the width in pixels. Shape (n_q, n_energy)."""
+    spectrum = momentum_resolved_spectrum(dp, detector)
+    values = np.asarray(asnumpy(spectrum.array), dtype=np.float64)
+    q_step = (detector.q_max - detector.q_min) / (len(values) - 1)
+    return values / (q_step / _PIXEL_MRAD)
+
+
+@pytest.mark.parametrize(
+    "width_pixels",
+    [0.5, 1.003, 1.5, 2.007, 2.999, 3.001, 4.0, 4.999, 5.001, 5.352, 6.999, 7.001]
+    + [8.0, 16.0],
+)
+@devices
+def test_slit_spectrum_of_a_uniform_pattern_is_the_width_in_pixels(
+    width_pixels, device
+):
+    """A uniform pattern of 1 per pixel gives width / pixel pixel rows in every
+    q cell, for widths below, between and either side of the odd pixel counts
+    where the number of samples across the slit changes. Float32 data and the
+    mean of up to 32 samples are exact to 1e-6 of the value, and a strip of the
+    wrong width (one more or fewer samples, or the spacing of the samples in
+    place of the width) differs by at least 1e-3 of it, so rtol 1e-5 separates
+    them."""
+    width = width_pixels * _PIXEL_MRAD
+    array = np.ones((1, _SLIT_GPTS, _SLIT_GPTS))
+    detector = SpectralSlitDetector(
+        width=width,
+        q_min=0.0,
+        q_max=_SLIT_Q_MAX_PIXELS * _PIXEL_MRAD,
+        angle=30.0,
+    )
+    rows = _slit_rows(_slit_dp(array, device), detector)
+    np.testing.assert_allclose(rows, width_pixels, rtol=1e-5, atol=0)
+
+
+@pytest.mark.parametrize("axis_offset_pixels", [0.0, 0.4])
+@pytest.mark.parametrize("width_pixels", [2.08, 4.5, 5.0, 5.352, 8.0])
+@devices
+def test_slit_spectrum_weight_of_a_single_pixel_row(
+    width_pixels, axis_offset_pixels, device
+):
+    """One bright pixel row (all kx, ky = r pixels) of a slit along kx, its axis
+    on the row ky = axis_offset, is weighed 0 beyond w / 2 + 1 pixel of the
+    axis, where no linear interpolation sample reaches it. The weights of all
+    rows sum to the width, and no row weighs more than 1.05 (the largest
+    weight of any row for widths of 1 to 24 pixels and axis offsets from 0 to 1
+    pixel is 1.042). The rows are the energy slices of one pattern; the sums
+    and the zeros are exact to float32 rounding (1e-5)."""
+    radii = np.arange(-10, 11)
+    array = np.zeros((len(radii), _SLIT_GPTS, _SLIT_GPTS))
+    for i, r in enumerate(radii):
+        array[i, :, _SLIT_GPTS // 2 + r] = 1.0
+    detector = SpectralSlitDetector(
+        width=width_pixels * _PIXEL_MRAD,
+        q_min=0.0,
+        q_max=_SLIT_Q_MAX_PIXELS * _PIXEL_MRAD,
+        offset=(0.0, axis_offset_pixels * _PIXEL_MRAD),
+    )
+    weights = _slit_rows(_slit_dp(array, device), detector)[_SLIT_Q_MAX_PIXELS // 2]
+
+    outside = np.abs(radii - axis_offset_pixels) >= width_pixels / 2 + 1
+    assert outside.any()
+    np.testing.assert_allclose(weights[outside], 0.0, rtol=0, atol=1e-5)
+    np.testing.assert_allclose(weights.sum(), width_pixels, rtol=1e-5)
+    assert weights.max() <= 1.05
+
+
+@pytest.mark.parametrize("q_sampling_pixels", [None, 3])
+@pytest.mark.parametrize("lazy", [False, True])
+@pytest.mark.parametrize("width_pixels", [0.5, 2.007, 5.352])
+def test_slit_spectrum_of_a_uniform_pattern_with_rectangular_pixels(
+    width_pixels, lazy, q_sampling_pixels
+):
+    """Pixels 1.5 times as long along ky as along kx, a slit at 30 degrees and
+    a uniform pattern of 1: each q cell holds width / (1.5 pixel) kx-pixel rows,
+    eager and lazy, and q_sampling = 3 pixels sums 3 cells into each bin.
+    Pinned to the CPU: the weights do not depend on the device."""
+    aspect = 1.5
+    dp = _slit_dp(np.ones((1, _SLIT_GPTS, _SLIT_GPTS)), "cpu", aspect=aspect)
+    if lazy:
+        dp = dp.ensure_lazy(chunks=(1, 41, 41))
+    q_sampling = None if q_sampling_pixels is None else q_sampling_pixels * _PIXEL_MRAD
+    detector = SpectralSlitDetector(
+        width=width_pixels * _PIXEL_MRAD,
+        q_max=_SLIT_Q_MAX_PIXELS * _PIXEL_MRAD,
+        angle=30.0,
+        q_sampling=q_sampling,
+    )
+    values = np.asarray(momentum_resolved_spectrum(dp, detector).array)[:, 0]
+    cells_per_bin = q_sampling_pixels or 1
+    expected = cells_per_bin * width_pixels / aspect
+    assert len(values) == (_SLIT_Q_MAX_PIXELS + 1) // cells_per_bin
+    np.testing.assert_allclose(values, expected, rtol=1e-5, atol=0)
+
+
+@devices
+def test_slit_of_width_zero_is_a_line_cut_of_one_pixel_row(device):
+    """A slit of width 0, also through corners with equal ky edges, integrates
+    one pixel row."""
+    dp = _slit_dp(np.ones((1, _SLIT_GPTS, _SLIT_GPTS)), device)
+    q_max = _SLIT_Q_MAX_PIXELS * _PIXEL_MRAD
+    for detector in (
+        SpectralSlitDetector(width=0.0, q_max=q_max),
+        SpectralSlitDetector(corners=(0.0, q_max, 0.0, 0.0)),
+    ):
+        np.testing.assert_allclose(_slit_rows(dp, detector), 1.0, rtol=1e-5)
+
+
+@devices
+def test_slit_of_width_zero_is_weighted_as_a_strip_of_the_smaller_pixel(device):
+    """For pixels 1.5 times as long along ky as along kx, the line cut along kx
+    is weighted as a strip one kx pixel wide: 1 / 1.5 of a ky pixel row."""
+    dp = _slit_dp(np.ones((1, _SLIT_GPTS, _SLIT_GPTS)), device, aspect=1.5)
+    detector = SpectralSlitDetector(width=0.0, q_max=_SLIT_Q_MAX_PIXELS * _PIXEL_MRAD)
+    np.testing.assert_allclose(_slit_rows(dp, detector), 1 / 1.5, rtol=1e-5)
+
+
+@devices
+def test_slit_narrower_than_a_pixel_integrates_its_fraction_of_a_row(device):
+    dp = _slit_dp(np.ones((1, _SLIT_GPTS, _SLIT_GPTS)), device)
+    detector = SpectralSlitDetector(
+        width=0.25 * _PIXEL_MRAD, q_max=_SLIT_Q_MAX_PIXELS * _PIXEL_MRAD
+    )
+    np.testing.assert_allclose(_slit_rows(dp, detector), 0.25, rtol=1e-5)
+
+
+def test_slit_detector_rejects_a_negative_width():
+    with pytest.raises(ValueError, match=r"width must be >= 0.*-1\.0"):
+        SpectralSlitDetector(width=-1.0, q_max=10.0)
+    with pytest.raises(ValueError, match=r"width must be >= 0.*-4\.0"):
+        SpectralSlitDetector(corners=(0.0, 10.0, 2.0, -2.0))
+    assert SpectralSlitDetector(corners=(0.0, 10.0, 1.0, 1.0)).width == 0.0
 
 
 # ---- SpectralAnnularDetector ------------------------------------------------
@@ -786,6 +953,9 @@ def _collected(name, dp):
             angle=_SKEW_ANGLE,
         )
     mask = region.get_detector_region(dp, fftshift=True).array
+    if name == "annular_region":
+        # the region of an annular detector is its efficiency [%]
+        mask = mask / 100.0
     return np.sum(dp.array * mask, axis=(-2, -1))
 
 
