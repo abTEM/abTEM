@@ -1023,20 +1023,22 @@ def irfft2(x, s, **kwargs):
 # in e.g. ``transition_potential_multislice_and_detect``), that FFT would
 # otherwise be recomputed once per detector even though the input and
 # normalization are identical every time. ``share_diffraction_pattern_fft``
-# below lets a caller precompute that FFT once and attach it directly to the
-# specific ``Waves`` object it was computed from, for the duration of a
-# ``with`` block; the (cheap) crop / intensity / fftshift that turns it into
-# a specific detector's diffraction pattern still runs once per call.
+# below lets a caller attach that FFT, computed once on the first read, directly
+# to the specific ``Waves`` object it belongs to, for the duration of a ``with``
+# block; the (cheap) crop / intensity / fftshift that turns it into a specific
+# detector's diffraction pattern still runs once per call. A block whose
+# detectors never read it (a ``WavesDetector``) computes nothing.
 #
 # Deliberately NOT a cache keyed by array identity: several in-place
 # multislice steps (e.g. propagating a wave with ``overwrite_x=True``)
 # legitimately reuse the exact same array object across multislice depths
 # while overwriting its contents, so identity alone cannot tell "the same
 # data" apart from "the same object, now holding different data." Attaching
-# the precomputed value as a plain attribute on one specific ``Waves``
-# instance sidesteps that: there is nothing to key or invalidate, because a
-# read only ever consults *that* object's own attribute, and the attribute
-# only exists for the lifetime of the ``with`` block that put it there.
+# the compute function and its first result as a plain attribute on one
+# specific ``Waves`` instance sidesteps that: there is nothing to key or
+# invalidate, because a read only ever consults *that* object's own attribute,
+# and the attribute only exists for the lifetime of the ``with`` block that put
+# it there.
 #
 #   * No global or thread-local state: the shared value lives on the Waves
 #     object itself, so a dask worker thread naturally only ever sees the
@@ -1054,11 +1056,12 @@ def irfft2(x, s, **kwargs):
 
 @contextlib.contextmanager
 def share_diffraction_pattern_fft(waves, normalize: bool, compute):
-    """Attach ``compute()`` to ``waves`` as its shared diffraction-pattern FFT
-    for the duration of this block, so several detectors evaluated against
-    this exact, not-yet-mutated ``waves`` object can each reuse it via
-    ``get_shared_diffraction_pattern_fft`` instead of recomputing their own.
-    See the module comment above for the full rationale.
+    """Attach ``compute`` to ``waves`` for the duration of this block, to be
+    evaluated on the first read as its shared diffraction-pattern FFT, so several
+    detectors evaluated against this exact, not-yet-mutated ``waves`` object can
+    each reuse it via ``get_shared_diffraction_pattern_fft`` instead of
+    recomputing their own. A block that is never read computes nothing. See the
+    module comment above for the full rationale.
 
     Do not mutate ``waves.array`` (e.g. run a multislice step) while this
     block is active. Safe to nest on the same ``waves`` object: an outer
@@ -1066,7 +1069,7 @@ def share_diffraction_pattern_fft(waves, normalize: bool, compute):
     rather than a nested block's exit deleting an outer block's value.
     """
     previous = getattr(waves, "_shared_diffraction_pattern_fft", None)
-    waves._shared_diffraction_pattern_fft = (normalize, compute())
+    waves._shared_diffraction_pattern_fft = [normalize, compute, None]
     try:
         yield
     finally:
@@ -1083,10 +1086,10 @@ def get_shared_diffraction_pattern_fft(waves, normalize: bool, compute):
     directly. See the module comment above ``share_diffraction_pattern_fft``.
     """
     shared = getattr(waves, "_shared_diffraction_pattern_fft", None)
-    if shared is not None:
-        shared_normalize, shared_fft = shared
-        if shared_normalize == normalize:
-            return shared_fft
+    if shared is not None and shared[0] == normalize:
+        if shared[2] is None:
+            shared[2] = shared[1]()
+        return shared[2]
 
     return compute()
 
