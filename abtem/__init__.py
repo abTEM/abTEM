@@ -51,6 +51,7 @@ from abtem.measurements import (
     momentum_resolved_spectrum,
     elastic_diffuse_diffraction_patterns,
     phonon_loss_diffraction_patterns,
+    unfold_loss_gain,
 )
 from abtem.potentials.iam import (
     CrystalPotential,
@@ -100,6 +101,7 @@ __all__ = [
     "momentum_resolved_spectrum",
     "elastic_diffuse_diffraction_patterns",
     "phonon_loss_diffraction_patterns",
+    "unfold_loss_gain",
     "PolarMeasurements",
     "IndexedDiffractionPatterns",
     "SMatrix",
