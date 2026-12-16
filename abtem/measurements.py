@@ -67,6 +67,7 @@ from abtem.core.units import get_conversion_factor
 from abtem.core.utils import (
     CopyMixin,
     EqualityMixin,
+    _hashable_cell,
     cos_sin_deg,
     get_dtype,
     is_broadcastable,
@@ -510,14 +511,6 @@ def _annular_detector_mask(
         bins = xp.fft.fftshift(bins)
 
     return bins
-
-
-def _hashable_cell(cell) -> Optional[tuple]:
-    """Convert a cell (array-like or ``None``) to a hashable, immutable form
-    suitable for use in an ``lru_cache`` key."""
-    if cell is None:
-        return None
-    return tuple(tuple(float(x) for x in row) for row in np.asarray(cell))
 
 
 def _offset_pixel_shifts(offset, sampling, cell=None, wavelength=None):

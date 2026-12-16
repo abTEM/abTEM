@@ -521,6 +521,20 @@ def get_data_path(file: str) -> str:
     return os.path.join(this_file, "data")
 
 
+def _hashable_cell(cell: Optional[np.ndarray]) -> Optional[tuple]:
+    """Convert a cell (array-like or ``None``) to a hashable, immutable form
+    suitable for a cache key or an ``lru_cache`` argument.
+
+    A skewed cell changes the reciprocal metric a cached array is built from,
+    so a key without it would serve one cell's array to a different cell's
+    request -- the same class of bug ``_precision_key`` exists to avoid in
+    ``abtem.integrals``.
+    """
+    if cell is None:
+        return None
+    return tuple(tuple(float(x) for x in row) for row in np.asarray(cell))
+
+
 def get_dtype(complex: bool = False) -> np.dtype:
     """
     Get the numpy dtype from the config precision setting.
