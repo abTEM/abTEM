@@ -270,7 +270,9 @@ def _init_interpolate_radial_kernels():
         _interpolate_radial_f64 = mod.get_function("interpolate_radial_f64")
 
 
-#: CUDA limits gridDim.y to 65535 blocks, and the atoms are on that axis.
+#: CUDA limits gridDim.y to 65535 blocks, and the atoms are on that axis: the
+#: radial and the skew kernel both launch the atoms along y, so more than this
+#: many atoms of one element in a slice go in several launches.
 _MAX_ATOMS_PER_LAUNCH = 65535
 
 
@@ -463,11 +465,6 @@ SKEW_KERNEL(interpolate_radial_skew_f64, double)
 
 _interpolate_radial_skew_f32 = None
 _interpolate_radial_skew_f64 = None
-
-# gridDim.y limit of CUDA: the atoms of the skew kernel are launched along y, so
-# more than this many atoms of one element in a slice go in several launches.
-_MAX_ATOMS_PER_LAUNCH = 65535
-
 
 def _init_interpolate_radial_skew_kernels():
     global _interpolate_radial_skew_f32, _interpolate_radial_skew_f64

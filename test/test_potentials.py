@@ -822,6 +822,19 @@ def test_cuda_skew_kernel_rounds_atoms_at_pixel_midpoints_to_even(
 
 
 @requires_gpu
+def test_cuda_module_defines_the_launch_limit_once():
+    # The orthogonal and the skew launcher share the gridDim.y limit: a second
+    # definition further down the module would silently shadow the first for one
+    # of them, and monkeypatching the name would then lower only one.
+    import inspect
+
+    import abtem.core._cuda as cuda
+
+    source = inspect.getsource(cuda)
+    assert source.count("\n_MAX_ATOMS_PER_LAUNCH = ") == 1
+
+
+@requires_gpu
 def test_cuda_skew_kernel_launches_more_atoms_than_the_grid_limit_in_blocks(
     monkeypatch,
 ):
