@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import io
 import itertools
+import numbers
 import warnings
 from abc import ABCMeta, abstractmethod
 from bisect import bisect_left
@@ -1022,19 +1023,29 @@ class TransitionPotentialArray(ArrayObject, BaseTransitionPotential):
             metadata=metadata,
         )
 
-        self._local_potential = self.local_potential(space="real").sum(0)
-        self._local_potential_device_cache = None
+        self._derive_from_array()
         # Memo for _get_site_ceiling, keyed by (max_batch, waves.shape,
         # dtype, device) -- see that method.
         self._site_ceiling_cache: dict = {}
+        self._threshold = None
+
+    def _derive_from_array(self):
+        """Derive the state that depends on the array's content; `__init__` and
+        `_replace_array` call it."""
+        self._local_potential = self.local_potential(space="real").sum(0)
+        self._local_potential_device_cache = None
         # Memo for copy_to_device, keyed by target device -- see that method.
         # Set here, on the object every _task_local view is shallow-copied
         # from, so copy.copy's shared dict reference is what makes every
         # per-task view see what any sibling view already uploaded.
         self._device_array_cache: dict = {}
-        self._threshold = None
 
-    def from_array_and_metadata(self, array, metadata):
+    def _replace_array(self, array):
+        super()._replace_array(array)
+        self._derive_from_array()
+
+    @classmethod
+    def from_array_and_metadata(cls, array, axes_metadata, metadata):
         raise NotImplementedError
 
     def local_potential(self, max_angle=None, space="reciprocal"):
@@ -1130,8 +1141,8 @@ class TransitionPotentialArray(ArrayObject, BaseTransitionPotential):
         array = abs2(waves.array)
 
         # This runs once per scattering slice; reuse the local potential
-        # computed in __init__ and its cached device copy instead of
-        # re-deriving and re-uploading both on every call.
+        # derived from the array (_derive_from_array) and its cached device
+        # copy instead of re-deriving and re-uploading both on every call.
         local_potential = self._local_potential_on_device(array)
 
         complex_dtype = get_dtype(complex=True)
@@ -1250,7 +1261,8 @@ class TransitionPotentialArray(ArrayObject, BaseTransitionPotential):
         resident array and the local potential derived from it are cached,
         and a fresh, independently-mutable wrapper is copied out each call.
 
-        The cache lives in ``_device_array_cache``, set in ``__init__`` on
+        The cache lives in ``_device_array_cache``, set by
+        ``_derive_from_array`` (``__init__`` and ``_replace_array``) on
         the object every ``_task_local`` view is shallow-copied from --
         ``copy.copy`` shares dict *references*, not contents, so every
         per-task view sees the same dict and therefore whatever a sibling
@@ -1518,7 +1530,7 @@ class TransitionPotentialArray(ArrayObject, BaseTransitionPotential):
         max_elements -- so this returns immediately without touching the
         cache or calling validate_chunks again.
         """
-        if isinstance(max_batch, int):
+        if isinstance(max_batch, numbers.Integral):
             return max_batch
 
         key = (max_batch, waves.shape, waves.dtype, self.device)
@@ -1569,7 +1581,7 @@ class TransitionPotentialArray(ArrayObject, BaseTransitionPotential):
                 return
             threshold = None
 
-        if isinstance(max_batch, int):
+        if isinstance(max_batch, numbers.Integral):
             limit = int(max_batch * np.prod(waves.shape) * len(self))
         else:
             limit = max_batch
@@ -1897,7 +1909,7 @@ def _prism_eels_common_setup(
 
     from abtem.antialias import AntialiasAperture
     from abtem.detectors import FlexibleAnnularDetector, validate_detectors
-    from abtem.multislice import FresnelPropagator, conventional_multislice_step
+    from abtem.multislice import FreeSpacePropagator, conventional_multislice_step
     from abtem.prism.utils import plane_waves
     from abtem.scan import validate_scan
     from abtem.transfer import CTF
@@ -1945,7 +1957,7 @@ def _prism_eels_common_setup(
     )
 
     antialias_aperture = AntialiasAperture()
-    propagator = FresnelPropagator()
+    propagator = FreeSpacePropagator()
 
     transmissions = [
         antialias_aperture.bandlimit(
@@ -2127,7 +2139,7 @@ def prism_transition_potential_scan(
     from abtem.core.fft import fft_interpolate
     from abtem.core.utils import safe_ceiling_int
     from abtem.multislice import (
-        FresnelPropagator,
+        FreeSpacePropagator,
         _potential_ensemble_shape_and_metadata,
         _validate_potential_ensemble_indices,
         allocate_multislice_measurements,
@@ -2259,7 +2271,7 @@ def prism_transition_potential_scan(
         _tp_real_origin, _tp_crop_corner, inelastic_window_gpts
     )
     _tp_window_k = fft2(_tp_window_real)
-    _window_propagator = FresnelPropagator()
+    _window_propagator = FreeSpacePropagator()
 
     _dummy_window_waves = Waves(
         xp.zeros((1,) + tuple(inelastic_window_gpts), dtype=complex_dtype),
@@ -2701,6 +2713,44 @@ def _check_beam_basis_options(
         )
 
 
+def _check_single_channel_detectors(detectors, double_channel):
+    """Refuse detectors that read the phase or the real-space frame of the field of a
+    single-channel beam-basis reduction.
+
+    That reduction Fourier-transforms the field of each site in the window around the
+    site, without moving it back to the cell frame the real-space driver detects in.
+    Intensities in reciprocal space do not depend on the frame; a `WavesDetector`
+    would sum fields shifted by the offsets of the sites, a real-space
+    `PixelatedDetector` would place the intensities wrongly, and the `margin` and
+    `window_func` of a `PixelatedDetector` would crop or taper the wrong pixels.
+    """
+    if double_channel:
+        return
+
+    from abtem.detectors import PixelatedDetector, WavesDetector
+
+    for detector in detectors:
+        if isinstance(detector, WavesDetector) or (
+            isinstance(detector, PixelatedDetector) and not detector.reciprocal_space
+        ):
+            reason = "reads the phase or the real-space frame of the scattered field"
+        elif isinstance(detector, PixelatedDetector) and (
+            detector.window_func is not None or np.any(np.asarray(detector.margin))
+        ):
+            reason = (
+                "crops (`margin`) or tapers (`window_func`) the real-space scattered "
+                "field before detecting"
+            )
+        else:
+            continue
+        raise NotImplementedError(
+            f"{type(detector).__name__} {reason}, which the single-channel "
+            "beam-basis reduction does not return to the cell frame. Use "
+            "`double_channel=True` or `reduction='real_space'`, or a detector of "
+            "reciprocal-space intensities without `margin` or `window_func`."
+        )
+
+
 def _check_collection_angle(s_matrix, detectors, collection_angle):
     """Refuse a ``collection_angle`` that drops beams a detector collects.
 
@@ -2890,7 +2940,11 @@ def prism_transition_potential_scan_beam_basis(
         a reverse-multislice ``S2`` before reducing. If ``False``, detect
         immediately at the scatter slice (single-channel): ``S2`` is then
         trivial — the contraction reduces to an FFT of the windowed
-        scattered field directly, no reverse multislice needed.
+        scattered field directly, no reverse multislice needed. That field stays
+        in the window around each site, not in the cell frame, so ``False``
+        raises a ``NotImplementedError`` for a ``WavesDetector``, a real-space
+        ``PixelatedDetector`` and a ``PixelatedDetector`` with ``margin`` or
+        ``window_func``.
     inelastic_crop : float or tuple of float, optional
         Real-space side length [Å] of the window on which ``H_n0`` and the
         scattered wave are evaluated. Clamped to the PRISM cell
@@ -2949,7 +3003,7 @@ def prism_transition_potential_scan_beam_basis(
         allocate_multislice_measurements,
         conventional_multislice_step,
     )
-    from abtem.multislice import _fresnel_propagator_array
+    from abtem.multislice import _free_space_propagator_array
     from abtem.prism import _bipartite as bipartite
     from abtem.prism import _eels_contract as eels_contract
     from abtem.prism._bipartite import (
@@ -2984,6 +3038,7 @@ def prism_transition_potential_scan_beam_basis(
         s_matrix, transition_potentials, scan, detectors, sites,
         s1_wave_vectors=k_par1,
     )
+    _check_single_channel_detectors(ctx.detectors, double_channel)
     _check_collection_angle(s_matrix, ctx.detectors, collection_angle)
     transition_potential = ctx.transition_potential
     Z = ctx.Z
@@ -3277,7 +3332,7 @@ def prism_transition_potential_scan_beam_basis(
                 float(fb_cumthick[slice_index]), focal_backprop
             )
             if back_distance:
-                back_kernel = _fresnel_propagator_array(
+                back_kernel = _free_space_propagator_array(
                     -back_distance, tuple(gpts), full_sampling, energy,
                     s_matrix.device,
                 )
@@ -3291,7 +3346,7 @@ def prism_transition_potential_scan_beam_basis(
                     len(pad_window(0, w, fb_margin, n)[0])
                     for w, n in zip(window_gpts, gpts)
                 )
-                fwd_kernel = _fresnel_propagator_array(
+                fwd_kernel = _free_space_propagator_array(
                     back_distance, fb_pad_gpts, full_sampling, energy,
                     s_matrix.device,
                 )
@@ -3329,7 +3384,7 @@ def prism_transition_potential_scan_beam_basis(
                 remaining_depth = float(
                     np.sum(potential.slice_thickness[slice_index + 1:])
                 )
-                kernel = _fresnel_propagator_array(
+                kernel = _free_space_propagator_array(
                     -remaining_depth, tuple(gpts), full_sampling, energy,
                     s_matrix.device,
                 )
