@@ -959,13 +959,7 @@ class TestPrismEffectiveIonization:
                 member.positions += rng.normal(scale=0.05, size=(len(member), 3))
 
         def ionization_scan(ensemble, lazy):
-            # Uniform slices for both: an AtomsEnsemble of several
-            # configurations is never sliced commensurately, an
-            # EnergyResolvedAtomsEnsemble is, and the two would then be
-            # different potentials.
-            potential = abtem.Potential(
-                ensemble, gpts=64, slice_thickness=2, commensurate=False
-            )
+            potential = abtem.Potential(ensemble, gpts=64, slice_thickness=2)
             s_matrix = abtem.SMatrix(
                 potential=potential,
                 energy=ENERGY,
