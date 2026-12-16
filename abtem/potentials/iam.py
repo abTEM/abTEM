@@ -2177,12 +2177,14 @@ class Potential(_FieldBuilderFromAtoms, BasePotential):
         determined by the user configuration file.
     non_orthogonal : bool, optional
         Whether to build the potential on a non-orthogonal (skewed) in-plane grid rather
-        than orthogonalising the cell into a supercell. The `z`-axis must be
-        perpendicular to the `xy`-plane (monoclinic-along-beam). If ``None`` (default)
-        this is detected automatically from the cell: a non-orthogonal but z-separable
-        cell (with ``plane='xy'`` and no explicit ``box``) builds a skewed grid, while an
-        orthogonal cell is unaffected. Pass ``False`` to force the legacy orthogonalising
-        behaviour, or ``True`` to require a skewed grid.
+        than orthogonalising the cell into a supercell. The lattice vectors `a` and
+        `b` must lie in the `xy`-plane; `c` may be tilted out of `z` (the atoms then
+        drift sideways with depth, and the slices are cut at `cell[2, 2]`). If ``None``
+        (default) this is detected automatically from the cell: a non-orthogonal cell
+        with `a` and `b` in the plane (with ``plane='xy'`` and no explicit ``box``)
+        builds a skewed grid, while an orthogonal cell is unaffected. Pass ``False``
+        to force the old orthogonalising behaviour, or ``True`` to require a skewed
+        grid.
     num_slices : int, optional
         Number of slices of equal thickness that the height of the potential is
         divided into, used exactly as given. Provide either `slice_thickness` or
