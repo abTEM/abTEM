@@ -381,6 +381,42 @@ def test_fourier_slice_integrals_are_exact_for_a_trigonometric_polynomial():
     )
 
 
+@pytest.mark.parametrize("builder", [GPAWMagneticField, GPAWVectorPotential])
+@pytest.mark.parametrize("projection", ["fft", "real_space"])
+def test_gpaw_projected_field_does_not_depend_on_the_slicing(builder, projection):
+    # The sum of the slices, .project(), is the field integrated through the sample,
+    # so it cannot depend on the slice thickness. A field sampled at the slices
+    # instead of integrated through them scaled as 1 / slice thickness. The field of
+    # the test calculator varies only along z and integrates to zero over the whole
+    # depth (4 A), so the first quarter of it is projected.
+    calculator = _SpinPolarizedCalculator()
+    quarter = 1.0
+
+    def projected(slice_thickness):
+        field = builder(
+            calculator,
+            gpts=(12, 14),
+            gridrefinement=2,
+            rotate_field=None,
+            projection=projection,
+            slice_thickness=slice_thickness,
+        )
+        built = field.build(last_slice=int(round(quarter / slice_thickness)))
+        assert np.isclose(sum(built.slice_thickness), quarter)
+        return asnumpy(built.project().array).astype(np.float64)
+
+    reference = projected(1.0)
+    assert np.abs(reference).max() > 1e-6
+    for slice_thickness in (0.5, 0.25):
+        # single precision here, so equal to a few parts in 1e6 of the largest value
+        assert np.allclose(
+            projected(slice_thickness),
+            reference,
+            rtol=0,
+            atol=1e-5 * np.abs(reference).max(),
+        )
+
+
 @pytest.mark.parametrize(
     "builder, raw_field",
     [
