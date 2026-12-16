@@ -46,9 +46,38 @@ Bugfixes:
   loss x configuration) ([PR #650](https://github.com/abTEM/abTEM/pull/650)), and a `GPAWPotential` of a single
   calculator with an `EnergyResolvedAtomsEnsemble` as `frozen_phonons` raises a `ValueError` at construction, as
   with an `AtomsEnsemble` ([PR #563](https://github.com/abTEM/abTEM/pull/563))
+- Behaviour change: a `Potential` of an `EnergyResolvedAtomsEnsemble` with more than one snapshot (energies times
+  configurations) is no longer sliced and gridded commensurately with its first snapshot, in the 1.1.0 package and
+  on `dev` before this fix; it is sliced like an `AtomsEnsemble` of several configurations, in equal slices on the
+  plain grid. The same count applies to an `AtomsEnsemble` given as a multi-axis array: shape `(1, 3)` was searched
+  on its first frame and is now sliced uniformly. For `bulk("Si", cubic=True) * (1, 1, 2)` with `slice_thickness=2` and `gpts=64` that is 6 slices of
+  1.81 Å where there were 9 uneven ones, so phonon-loss results change. A single snapshot is still searched. The
+  slice boundaries may now lie on atomic planes, so with several z-displaced configurations use
+  `projection="finite"` (see the `EnergyResolvedAtomsEnsemble` notes), or give `num_slices` or a sequence of slice
+  thicknesses to choose the slicing explicitly ([PR #735](https://github.com/abTEM/abTEM/pull/735))
 - The spline interpolation fix of `interpolate_line` also applies to `momentum_resolved_spectrum` with a
   `SpectralSlitDetector`, whose values change by 5e-6 to 4e-5 of the maximum for random data in the cases checked
   ([PR #680](https://github.com/abTEM/abTEM/pull/680))
+- `SpectralSlitDetector` in `momentum_resolved_spectrum` integrates, and `interpolate_line` with a `width`
+  (also `interpolate_line_at_position`) averages, exactly over the requested width, centred on the line: the
+  perpendicular samples are a midpoint rule over the width, two per smallest pixel, where they spanned
+  `n = 2 floor(w / 2p) + 1` pixels and the slit weighed `n^2 / (n - 1)` pixel rows. A uniform pattern now gives
+  `w / p` rows for every width `w` of pixel size `p`. Absolute slit S(q, E) values drop by up to a factor 2.25
+  for slits wider than 2 pixels (2.24 at 2.007 pixels, 1.17 at 5.352, 1.13 at 10.703, 1.03 at 21.407). Slits of
+  1 to 2 pixels, which took one row, now take `w / p` rows, up to twice as many, and slits narrower than a pixel,
+  which took one row, now take `w / p` rows, so their values drop to `w / p` of the old ones. Relative values
+  within one detector change wherever the pattern varies across the slit, because the strip no longer reaches
+  beyond the width. A slit of width 0 stays a line cut, weighted as a strip `min(sampling)` wide (one pixel row
+  for square pixels), a negative slit width raises a `ValueError`, and so does a negative `width` in
+  `interpolate_line` and `interpolate_line_at_position`, where it was a line cut
+
+Performance:
+
+- `ScanNoiseTransform` (`Images.scan_noise`) evaluates the raster-scan sinusoidal distortion as a blocked
+  matrix product using the separability of fast- and slow-axis pixel times, instead of broadcasting a
+  `(num_components, n_x, n_y)` array. For a 512 x 512 frame with 1000 components, peak allocation per axis
+  drops from ~4 GB to ~26 MB; values agree to float64 rounding
+  ([PR #731](https://github.com/abTEM/abTEM/pull/731))
 
 Documentation:
 
@@ -66,6 +95,16 @@ Planned for this release (not yet merged):
 
 Bugfixes:
 
+- `grid.round-to-fast-fft` takes `1` and `0` as `true` and `false`, so `ABTEM_GRID__ROUND_TO_FAST_FFT=1` works; it
+  raised a `ValueError` at every `Potential` ([PR #734](https://github.com/abTEM/abTEM/pull/734))
+- `potential.slice-chunk-size` set to a value that `int()` does not turn into a positive integer (`null`, `0`,
+  `-1`, `.inf`, a typo) chooses the size as `"auto"` does, with a `UserWarning` naming the key and the value, and
+  `"AUTO"` in any case means `"auto"`; the multislice failed with a raw `TypeError`, `ZeroDivisionError`,
+  `AssertionError`, `OverflowError` or `ValueError` ([PR #734](https://github.com/abTEM/abTEM/pull/734))
+- `dask.multi-gpu-devices` takes a single device index, so `ABTEM_DASK__MULTI_GPU_DEVICES=1` starts the cluster on
+  GPU 1 and `0` on GPU 0; `1` raised a `TypeError` and `0` was ignored, spanning every GPU. `false` no longer spans
+  every GPU either: it reaches dask-cuda's own error about `CUDA_VISIBLE_DEVICES`
+  ([PR #734](https://github.com/abTEM/abTEM/pull/734))
 - A built `CrystalPotential` that corrects its surfaces (a `PotentialArray` from `build()`) is marked with the
   metadata key `slab_surfaces`, and using it as the unit of a `CrystalPotential` stacked along z, or tiling it along
   z with `PotentialArray.tile`, raises the `ValueError` that the unbuilt chain raises, instead of putting the

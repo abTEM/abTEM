@@ -27,7 +27,7 @@ import pytest
 from ase import Atoms
 from ase.build import bcc100, bcc110, bulk, fcc100, fcc110, fcc111, mx2
 from ase.spacegroup import crystal
-from utils import gpu
+from utils import gpu, jittered_snapshots
 
 import abtem
 from abtem.atoms import rotate_atoms_to_plane
@@ -638,6 +638,68 @@ def test_atoms_ensemble_single_config_still_uses_commensurate_search():
 
     assert ensemble_pot.gpts == plain_pot.gpts
     assert ensemble_pot.slice_thickness == plain_pot.slice_thickness
+
+
+def _perturbed_si():
+    base = bulk("Si", cubic=True) * (1, 1, 2)
+    # Off the target sampling, so the commensurate and plain grids differ.
+    base.cell[0, 0] += 0.13
+    return base
+
+
+@pytest.mark.parametrize("device", ["cpu", gpu])
+@pytest.mark.parametrize("extra_kwargs", [{"gpts": 64}, {"sampling": 0.05}])
+@pytest.mark.parametrize("shape", [(2, 3), (2, 1)])
+def test_energy_resolved_ensemble_slices_like_atoms_ensemble(
+    device, extra_kwargs, shape
+):
+    """`EnergyResolvedAtomsEnsemble` and per-energy `AtomsEnsemble` runs hold the
+    same independent snapshots, so they are sliced (and gridded) the same way:
+    neither searches for commensurate planes in the first frame. This holds for
+    several energies with one displaced snapshot each, too."""
+    base = _perturbed_si()
+    snapshots = jittered_snapshots(shape, base=base)
+
+    kwargs = dict(slice_thickness=2, device=device, **extra_kwargs)
+    resolved = abtem.Potential(
+        abtem.EnergyResolvedAtomsEnsemble(
+            snapshots, energies=[10.0, 20.0], ensemble_mean=True
+        ),
+        **kwargs,
+    )
+
+    cell_z = float(base.cell[2, 2])
+    n_slices = int(np.ceil(cell_z / 2))
+    assert resolved.num_slices == n_slices
+    assert np.allclose(resolved.slice_thickness, cell_z / n_slices)
+    for row in snapshots:
+        # A lone snapshot is a structure of its own and would be searched, so the
+        # per-energy reference has to hold several.
+        per_energy = abtem.Potential(
+            abtem.AtomsEnsemble([*row, row[0].copy()], ensemble_mean=True), **kwargs
+        )
+        assert per_energy.num_slices == resolved.num_slices
+        assert np.allclose(per_energy.slice_thickness, resolved.slice_thickness)
+        assert per_energy.gpts == resolved.gpts
+
+
+@pytest.mark.parametrize("device", ["cpu", gpu])
+def test_energy_resolved_ensemble_single_snapshot_still_uses_commensurate_search(
+    device,
+):
+    """One energy and one configuration is a single structure, as for a
+    single-configuration `AtomsEnsemble`: the commensurate search stays on."""
+    base = _perturbed_si()
+
+    plain = abtem.Potential(base, slice_thickness=2, device=device)
+    resolved = abtem.Potential(
+        abtem.EnergyResolvedAtomsEnsemble([[base]], energies=[10.0]),
+        slice_thickness=2,
+        device=device,
+    )
+
+    assert resolved.gpts == plain.gpts
+    assert np.allclose(resolved.slice_thickness, plain.slice_thickness)
 
 
 # ── the defaults are commensurate targets that yield to the waves ────────────
