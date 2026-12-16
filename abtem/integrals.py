@@ -18,17 +18,16 @@ from scipy.optimize import brentq  # type: ignore
 from scipy.special import erf  # type: ignore
 
 from abtem.atoms import is_cell_orthogonal
-from abtem.core import backend
+from abtem.core import _numba_threads, backend
 from abtem.core.backend import (
     asnumpy,
     copy_to_device,
     cp,
-    cupyx,
     device_name_from_array_module,
     get_array_module,
     get_ndimage_module,
 )
-from abtem.core.fft import fft2, ifft2
+from abtem.core.fft import fft2, ifft2, irfft2, real_fft2_available, rfft2
 from abtem.core.grid import (
     disk_meshgrid,
     polar_spatial_frequencies,
@@ -202,10 +201,8 @@ class _DeviceArrayCache(Mapping):
     def __eq__(self, other) -> bool:
         # A cache is incidental state, never identity: two integrators with the
         # same parametrization are the same integrator whether or not either
-        # has been used. Comparing contents would compare numpy arrays, which
-        # safe_equality turns into an unequal verdict via its ValueError guard,
-        # so a used integrator would stop comparing equal to an identical fresh
-        # one.
+        # has been used. Comparing contents would make a used integrator differ
+        # from an identical fresh one.
         #
         # This fixes the comparison at the *integrator* level only. A built
         # Potential still compares unequal to an identical unbuilt one, because
@@ -397,19 +394,19 @@ def gaussian_projection_weights(symbol, a, b, parametrization="peng"):
     return weights
 
 
-def _sinc_on_device(gpts, sampling, device, device_key):
+def _sinc_on_device(gpts, sampling, device, device_key, cell=None):
     """``sinc`` built inside the context of the device its key names."""
     if device_key == "cpu":
-        return sinc(gpts, sampling, "cpu")
+        return sinc(gpts, sampling, "cpu", cell=cell)
 
     if device_key == "mps":
         # one Metal device, and no context to enter
-        return sinc(gpts, sampling, "mps")
+        return sinc(gpts, sampling, "mps", cell=cell)
 
     import cupy as cp  # noqa: PLC0415 -- optional dependency
 
     with cp.cuda.Device(device_key[1]):
-        return sinc(gpts, sampling, "gpu")
+        return sinc(gpts, sampling, "gpu", cell=cell)
 
 
 # Largest scale-relative deviation between a Gaussian-form parametrization and
@@ -717,6 +714,26 @@ class GaussianProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         return ifft2(array / sinc_array).real
 
 
+def _emulates_float64_on_metal(xp, gpts, device=None) -> bool:
+    """Whether float64 work on the host is to run on the Metal GPU, in emulated
+    double precision (the device 'mps' with precision float64): on a grid the
+    GPU's FFT can do, and the host does the others."""
+    if not (
+        xp is np
+        and backend.emulates_float64(device if isinstance(device, str) else None)
+        and get_dtype(complex=False) == np.float64
+    ):
+        return False
+
+    from abtem.core import _double_float
+
+    try:
+        _double_float.check_transform(tuple(gpts))
+    except ValueError:
+        return False
+    return True
+
+
 def sinc(
     gpts: tuple[int, int],
     sampling: tuple[float, float],
@@ -813,15 +830,8 @@ def superpose_deltas(
 
     if weights is not None:
         v = v * weights[None]
-    
-    try:
-        xp.add.at(array, (i, j), v)
-    except AttributeError:
-        
-        if device_name_from_array_module(xp) == "gpu":
-            cupyx.scatter_add(array, (i, j), v)
-        else:
-            raise RuntimeError()
+
+    xp.add.at(array, (i, j), v)
 
     return array
 
@@ -844,12 +854,16 @@ class ScatteringFactorProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
     doi:10.1016/j.ultramic.2015.07.005.
     """
 
-    _cache_attributes = ("_scattering_factors",)
+    _cache_attributes = ("_scattering_factors", "_emulated_kernels", "_sinc_cache")
 
     def __init__(self, parametrization: str | Parametrization = "lobato"):
         self._parametrization = validate_parametrization(parametrization)
         # See _DeviceArrayCache for why this is not a functools.lru_cache.
         self._scattering_factors = _DeviceArrayCache()
+        self._emulated_kernels = _DeviceArrayCache()
+        # One array per grid, not per element: rebuilding it for every slice and
+        # element cost about as much as an FFT of the slice.
+        self._sinc_cache = _DeviceArrayCache()
         super().__init__(periodic=True, finite=False)
 
     @property
@@ -945,7 +959,9 @@ class ScatteringFactorProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
             # Metal has one device and no context to enter, so the allocation
             # needs no steering -- the concern this method exists for does not
             # arise there.
-            return self._calculate_scattering_factor(symbol, gpts, sampling, "mps")
+            return self._calculate_scattering_factor(
+                symbol, gpts, sampling, "mps", cell=cell
+            )
 
         import cupy as cp  # noqa: PLC0415 -- optional dependency
 
@@ -954,11 +970,71 @@ class ScatteringFactorProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
                 symbol, gpts, sampling, "gpu", cell=cell
             )
 
+    def _get_sinc(self, gpts, sampling, device, like, cell=None):
+        """The `sinc` of the grid, built once on the device of `like` (the key names
+        the device as `get_scattering_factor`'s does)."""
+        device_key = _device_cache_key(device, like)
+        key = (
+            tuple(gpts),
+            tuple(sampling),
+            device_key,
+            _precision_key(),
+            _hashable_cell(cell),
+        )
+        sinc_array = self._sinc_cache.get(key)
+        if sinc_array is None:
+            sinc_array = self._sinc_cache.put(
+                key, _sinc_on_device(gpts, sampling, device, device_key, cell=cell)
+            )
+        return sinc_array
+
     @property
     def scattering_factors(self) -> Mapping[tuple, np.ndarray]:
         """Cached projected scattering factors, keyed by element, grid and
         device."""
         return self._scattering_factors
+
+    def _emulated_kernel(self, symbol: str, gpts, sampling):
+        """The Fourier-space factor ``scattering_factor / sinc`` of an element,
+        in float64 on the host, as a double-float array on the device."""
+        from abtem.core import _double_float as double_float
+
+        key = (symbol, tuple(gpts), tuple(sampling))
+        kernel = self._emulated_kernels.get(key)
+        if kernel is None:
+            factor = self.get_scattering_factor(
+                symbol, gpts, sampling, "cpu", like=np.zeros(gpts)
+            )
+            kernel = self._emulated_kernels.put(
+                key,
+                double_float.from_numpy(
+                    np.asarray(factor, dtype=np.float64)
+                    / np.asarray(sinc(gpts, sampling, "cpu"), dtype=np.float64)
+                ),
+            )
+        return kernel
+
+    def _integrate_on_grid_emulated(self, atoms: Atoms, gpts, sampling) -> np.ndarray:
+        """The same projection as :meth:`integrate_on_grid` on the host, with the
+        two transforms of each element run in emulated double precision on the
+        Metal GPU. The atoms are placed on the host, where float64 is native."""
+        from abtem.core import _double_float as double_float
+
+        array = np.zeros(gpts, dtype=np.float64)
+        for number in np.unique(atoms.numbers):
+            positions = atoms.positions[atoms.numbers == number]
+            positions = (positions[:, :2] / sampling).astype(np.float64)
+            deltas = superpose_deltas(positions, np.zeros(gpts, dtype=np.float64))
+
+            # The factor rides on the stores of the forward transform.
+            spectrum = double_float.fft2(
+                double_float.from_numpy(deltas),
+                post=self._emulated_kernel(chemical_symbols[number], gpts, sampling),
+            )
+            array += double_float.to_numpy(
+                double_float.fft2(spectrum, inverse=True)
+            ).real
+        return array
 
     def integrate_on_grid(
         self,
@@ -976,15 +1052,22 @@ class ScatteringFactorProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
 
         inverse_cell = None if cell is None else np.linalg.inv(np.asarray(cell, float))
 
-        array = xp.zeros(gpts, dtype=get_dtype(complex=False))
-        for number in np.unique(atoms.numbers):
-            # Anchor the cache's device key on an array the scattering factor
-            # will actually be combined with, rather than on the ambient CUDA
-            # context, which can name a different device under multi-GPU use.
-            scattering_factor = self.get_scattering_factor(
-                chemical_symbols[number], gpts, sampling, device, cell=cell, like=array
-            )
+        # The emulated-double-precision path places atoms on the orthogonal grid
+        # only: a skewed cell takes the ordinary path below.
+        if cell is None and _emulates_float64_on_metal(xp, gpts, device):
+            return self._integrate_on_grid_emulated(atoms, gpts, sampling)
 
+        fp_dtype = get_dtype(complex=False)
+        # The real transforms sum the elements as half spectra and transform the sum
+        # once; the complex ones transform each element and add the real slices.
+        # The half spectrum assumes the factor is even under k -> -k, also on the
+        # Nyquist rows and columns, where it is not for the cross term of the metric
+        # of a skewed cell: the skewed grid takes the complex transforms, so that
+        # every device agrees.
+        real = cell is None and real_fft2_available(xp.zeros(1, dtype=fp_dtype))
+        array = None if real else xp.zeros(gpts, dtype=fp_dtype)
+        spectrum = None
+        for number in np.unique(atoms.numbers):
             positions = atoms.positions[atoms.numbers == number]
 
             if inverse_cell is None:
@@ -992,22 +1075,53 @@ class ScatteringFactorProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
             else:
                 # skewed grid: place atoms in fractional grid coordinates
                 positions = (positions[:, :2] @ inverse_cell) * np.array(gpts)
-            positions = positions.astype(get_dtype(complex=False))
+            positions = positions.astype(fp_dtype)
 
-            temp_array = xp.zeros(gpts, dtype=get_dtype(complex=False))
+            temp_array = xp.zeros(gpts, dtype=fp_dtype)
 
-            temp_array = superpose_deltas(positions, temp_array).astype(
-                get_dtype(complex=True)
+            temp_array = superpose_deltas(positions, temp_array)
+
+            # Anchor the cache's device key on an array the scattering factor
+            # will actually be combined with, rather than on the ambient CUDA
+            # context, which can name a different device under multi-GPU use.
+            scattering_factor = self.get_scattering_factor(
+                chemical_symbols[number],
+                gpts,
+                sampling,
+                device,
+                cell=cell,
+                like=temp_array,
             )
+            sinc_array = self._get_sinc(
+                gpts, sampling, device, like=temp_array, cell=cell
+            )
+
+            if real:
+                # The deltas are real and the factor is real and even, so the
+                # spectrum is Hermitian and its half holds all of it: the same
+                # transform for half the work and memory.
+                temp_array = rfft2(temp_array)
+                half = temp_array.shape[-1]
+                temp_array *= scattering_factor[:, :half] / sinc_array[:, :half]
+                if spectrum is None:
+                    spectrum = temp_array
+                else:
+                    spectrum += temp_array
+                continue
+
+            temp_array = temp_array.astype(get_dtype(complex=True))
 
             temp_array = fft2(temp_array, overwrite_x=True)
 
-            temp_array *= scattering_factor / sinc(gpts, sampling, device, cell=cell)
+            temp_array *= scattering_factor / sinc_array
 
             # if not fourier_space:
             temp_array = ifft2(temp_array, overwrite_x=True).real
 
             array += temp_array
+
+        if real:
+            return irfft2(spectrum, s=tuple(gpts))
 
         return array
 
@@ -1134,11 +1248,16 @@ _INTERPOLATION_BUFFER_BUDGET = 256 * 1024**2
 def _interpolation_threads() -> int:
     """The thread count of the interpolation pool.
 
-    Numba's launch-time thread count rather than ``os.cpu_count()``: abTEM
-    seeds it from ``OMP_NUM_THREADS`` (see abtem.core._numba_threads), so a
-    job limited to a few cores, e.g. by an HPC scheduler or one pytest-xdist
-    worker among many, is not oversubscribed by this pool.
+    The cap abTEM derives from ``OMP_NUM_THREADS`` (see
+    abtem.core._numba_threads) when there is one, so a job limited to a few
+    cores, e.g. by an HPC scheduler or one pytest-xdist worker among many, is
+    not oversubscribed by this pool, and the potential does not depend on
+    the order in which Numba and abTEM were imported. Otherwise
+    ``numba.config.NUMBA_NUM_THREADS``, rather than ``os.cpu_count()``.
     """
+    cap = _numba_threads.thread_cap
+    if cap is not None:
+        return cap
     return max(int(numba.config.NUMBA_NUM_THREADS), 1)
 
 
