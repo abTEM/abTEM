@@ -583,43 +583,63 @@ def test_skew_potential_reduces_to_orthogonal():
     assert np.allclose(ortho.array, skew.array, atol=1e-4)
 
 
-def test_skew_potential_non_orthogonal_cell():
-    """A genuinely non-orthogonal (hexagonal) cell builds a skewed-grid potential."""
-    import numpy as np
-    from ase import Atoms
+def _assert_single_slice_structure_factors(potential, cell, positions, num=3):
+    """The Fourier coefficients of a one-slice, infinite-projection potential of
+    carbon, relative to the (0, 0) one, equal
+    f(|G|) / f(0) * mean_a exp(-2 pi i G . r_a) with G = h b1 + k b2 from the
+    reciprocal vectors b of the in-plane cell (NumPy oracle). Measured agreement
+    is 7e-5; the tolerance 1e-3 is far below the O(1) error of a misplaced atom
+    or a wrong metric."""
+    array = potential.build(lazy=False).compute().array
+    assert array.shape[0] == 1
+    coefficients = np.fft.fft2(asnumpy(array[0]).astype(np.float64))
+    reciprocal = np.linalg.inv(np.asarray(cell, dtype=float)[:2, :2]).T
+    scattering_factor = LobatoParametrization().projected_scattering_factor("C")
+    f0 = scattering_factor(np.array(0.0))
+    for h in range(-num, num + 1):
+        for k in range(-num, num + 1):
+            g = h * reciprocal[0] + k * reciprocal[1]
+            structure = np.mean(np.exp(-2j * np.pi * (positions[:, :2] @ g)))
+            expected = scattering_factor(np.array(g @ g)) / f0 * structure
+            assert abs(coefficients[h, k] / coefficients[0, 0] - expected) < 1e-3, (
+                h,
+                k,
+            )
 
+
+def test_skew_potential_non_orthogonal_cell():
+    """A genuinely non-orthogonal (hexagonal) cell builds a skewed-grid potential
+    whose Fourier coefficients are those of the atoms on the skewed lattice."""
     a, c = 2.46, 4.0
     b = a / (2 * np.sqrt(3))
     cell = np.array(
         [[a, 0, 0], [a * np.cos(np.deg2rad(60)), a * np.sin(np.deg2rad(60)), 0], [0, 0, c]]
     )
-    atoms = Atoms("C2", cell=cell, pbc=True, positions=[(0, 0, c / 2), (a / 2, b, c / 2)])
+    positions = np.array([(0, 0, c / 2), (a / 2, b, c / 2)])
+    atoms = Atoms("C2", cell=cell, pbc=True, positions=positions)
 
     pot = Potential(atoms, gpts=(60, 60), slice_thickness=c, non_orthogonal=True)
     assert not pot.grid.is_orthogonal
     assert pot.cell is not None
-    parr = pot.build(lazy=False).compute()
-    assert parr.array.shape == (1, 60, 60)
-    assert np.all(np.isfinite(parr.array))
+    _assert_single_slice_structure_factors(pot, cell, positions)
 
 
 def test_non_orthogonal_requires_ab_in_plane():
     """A tilted c-axis (with a, b in the xy-plane) is supported; an a- or b-axis with a
     z-component is rejected."""
-    import numpy as np
-    from ase import Atoms
-
-    # a, b in-plane (b skewed), c tilted out of z -> supported (full triclinic)
+    # a, b in-plane (b skewed), c tilted out of z -> supported (full triclinic).
+    # The potential is one slice, so the atoms project at their (x, y).
     cell = np.array([[4.0, 0, 0], [1.0, 4.0, 0], [0.5, 0.0, 6.0]])
-    atoms = Atoms("C", cell=cell, pbc=True, positions=[(0, 0, 0)])
-    pot = Potential(atoms, gpts=(40, 40), slice_thickness=6.0, non_orthogonal=True)
+    positions = np.array([(1.0, 0.5, 1.0), (3.0, 2.5, 4.0)])
+    atoms = Atoms("C2", cell=cell, pbc=True, positions=positions)
+    pot = Potential(atoms, gpts=(80, 80), slice_thickness=6.0, non_orthogonal=True)
     assert not pot.grid.is_orthogonal
-    assert np.all(np.isfinite(pot.build(lazy=False).compute().array))
+    _assert_single_slice_structure_factors(pot, cell, positions, num=2)
 
     # a-axis has a z-component -> not sliceable along the beam -> rejected
     bad = np.array([[4.0, 0, 0.5], [0.0, 4.0, 0], [0.0, 0.0, 6.0]])
     atoms_bad = Atoms("C", cell=bad, pbc=True, positions=[(0, 0, 0)])
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(NotImplementedError, match="a- and b-axes in the xy-plane"):
         Potential(atoms_bad, gpts=(40, 40), slice_thickness=6.0, non_orthogonal=True)
 
 
