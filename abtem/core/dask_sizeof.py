@@ -58,13 +58,14 @@ def _sizeof_object_ndarray(x: np.ndarray) -> int:
     """Sum ``sizeof`` of an object-dtype array's elements.
 
     Follows dask's own handlers: a broadcast view is reduced to its base, as in
-    ``sizeof_numpy_ndarray``; for more than a handful of elements a random sample
-    stands for the array, as in ``sizeof_python_collection``, since an object array
-    can carry thousands of scan positions or similar. An element seen once in the
-    sample stands for its share of the array, and one seen several times for
-    itself, so an object referenced by many elements is counted once (as dask does
-    for the objects of a pandas column) while distinct large objects among a
-    repeated filler such as ``None`` are still scaled up to the array.
+    ``sizeof_numpy_ndarray``; for more than 100 elements (as for the objects of a
+    pandas column) a random sample of 100 stands for the array, since an object array
+    can carry thousands of scan positions or similar, and an array of 100 elements or
+    fewer is weighed exactly. An element seen once in the sample stands for its share
+    of the array, and one seen several times for itself, so an object referenced by
+    many elements is counted once while distinct large objects among a repeated
+    filler such as ``None`` are still scaled up to the array. With very many
+    heavy objects that each repeat rarely, an estimate can still fall short.
     """
     if 0 in x.strides:  # a broadcast view holds the references of its base only
         x = x[tuple(slice(None) if s != 0 else slice(1) for s in x.strides)]
@@ -73,7 +74,7 @@ def _sizeof_object_ndarray(x: np.ndarray) -> int:
     if n == 0:
         return int(x.nbytes)
 
-    num_samples = 10
+    num_samples = 100
     if n > num_samples:
         import random
 
