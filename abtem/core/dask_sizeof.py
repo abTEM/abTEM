@@ -46,6 +46,7 @@ module, so there is no window in which one of their instances could reach
 from __future__ import annotations
 
 import sys
+from collections import Counter
 from typing import Any
 
 import numpy as np
@@ -59,9 +60,11 @@ def _sizeof_object_ndarray(x: np.ndarray) -> int:
     Follows dask's own handlers: a broadcast view is reduced to its base, as in
     ``sizeof_numpy_ndarray``; for more than a handful of elements a random sample
     stands for the array, as in ``sizeof_python_collection``, since an object array
-    can carry thousands of scan positions or similar; and an element referenced
-    more than once is counted once, as for the objects of a pandas column, with the
-    sample scaled up only when most of it is distinct.
+    can carry thousands of scan positions or similar. An element seen once in the
+    sample stands for its share of the array, and one seen several times for
+    itself, so an object referenced by many elements is counted once (as dask does
+    for the objects of a pandas column) while distinct large objects among a
+    repeated filler such as ``None`` are still scaled up to the array.
     """
     if 0 in x.strides:  # a broadcast view holds the references of its base only
         x = x[tuple(slice(None) if s != 0 else slice(1) for s in x.strides)]
@@ -77,11 +80,15 @@ def _sizeof_object_ndarray(x: np.ndarray) -> int:
         samples = [flat[i] for i in random.sample(range(n), num_samples)]
     else:
         samples = list(flat)
+    counts = Counter(id(element) for element in samples)
     unique = {id(element): element for element in samples}
-    elements_size = sum(sizeof(element) for element in unique.values())
-    if n > num_samples and len(unique) > num_samples // 2:
-        # mostly distinct: the sample stands for the whole array
-        elements_size = int(n / num_samples * elements_size)
+    scale = n / len(samples)
+    elements_size = int(
+        sum(
+            sizeof(element) * (scale if counts[key] == 1 else 1)
+            for key, element in unique.items()
+        )
+    )
 
     return int(x.nbytes) + elements_size
 

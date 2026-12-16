@@ -23,6 +23,7 @@ ndarray *before* abtem is imported needs a process of its own.
 from __future__ import annotations
 
 import json
+import statistics
 import subprocess
 import sys
 
@@ -46,6 +47,7 @@ def _run(script: str) -> dict:
 _COLD_SCRIPT = """
 import importlib
 import json
+import statistics
 
 import numpy as np
 from ase import Atoms
@@ -113,6 +115,16 @@ distinct = np.empty((100,), dtype=object)
 for i in range(100):
     distinct[i] = np.zeros(1000)
 out["distinct_object_sizeof"] = int(sizeof(distinct))
+# 300 distinct 8 kB arrays among 700 None: the size is that of the arrays, and the
+# sample of 10 slots holds 3 of them in the median
+mixed = np.empty((1000,), dtype=object)
+for i in range(1000):
+    if i % 10 < 3:
+        mixed[i] = np.zeros(1000)
+out["mixed_object_true"] = int(mixed.nbytes + 300 * sizeof(np.zeros(1000)))
+out["mixed_object_sizeof_median"] = int(
+    statistics.median(sizeof(mixed) for _ in range(101))
+)
 
 # Last: reloading re-registers abtem's implementations.
 out["before_reload"] = int(sizeof(np.zeros(10)))
@@ -183,6 +195,15 @@ def test_object_array_of_distinct_elements_is_scaled_from_its_sample(cold):
     assert cold["distinct_object_sizeof"] == 100 * 8 + 100 * 1000 * 8
 
 
+def test_object_array_of_distinct_elements_among_a_repeated_filler_is_scaled(cold):
+    """Distinct objects among None, 30 % of the slots: the sample stands for the
+    array, so the size is of the order of the objects' total, not of the few of
+    them that the sample holds. The median over 101 weighings is within a factor
+    2 for every outcome but a vanishing share of draws."""
+    true = cold["mixed_object_true"]
+    assert true / 2 <= cold["mixed_object_sizeof_median"] <= 2 * true
+
+
 def test_ordinary_ndarray_sizeof_unchanged(cold):
     """The fix must not touch dask's own accounting for non-object arrays,
     including its 0-in-strides broadcast-view special case (a broadcast
@@ -201,6 +222,7 @@ def test_ordinary_ndarray_sizeof_unchanged_even_if_dask_registers_first():
     ran."""
     script = """
 import json
+import statistics
 import numpy as np
 from dask.sizeof import sizeof
 
