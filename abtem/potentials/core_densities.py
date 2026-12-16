@@ -18,9 +18,9 @@ with atomic number and with how much of the atom the frozen core covers. Slater'
 rules are also non-relativistic, while a heavy element's inner shells contract
 relativistically. Where accuracy matters for a heavy element, the remedy is not a
 better model but a smaller frozen core: a pseudopotential keeping the semicore states
-in the valence hands those shells to the DFT calculation. For molybdenum in MoS2,
-modelling 36 core electrons leaves its projected potential 7.3% high against a
-converged GPAW reference, against 2.2% when only 28 are modelled.
+in the valence hands those shells to the DFT calculation, as for molybdenum, whose
+36-electron core is harder to model than the 28-electron one of a setup keeping 4s
+and 4p in the valence.
 """
 from __future__ import annotations
 

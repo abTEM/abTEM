@@ -766,10 +766,8 @@ class ChargeDensityPotential(_PotentialBuilder):
         that model is weakest for the outermost, most diffuse core shells -- which are
         also the ones reaching furthest into the bonding region. Choosing a setup that
         keeps those shells in the valence hands them to the DFT calculation instead.
-        For MoS2 against a converged :class:`.GPAWPotential` reference, molybdenum's
-        projected potential is 7.3% high with VASP's default `Mo` (6 valence
-        electrons, so 36 to model) and 2.2% high with 14 valence electrons (28 to
-        model) -- whole-map agreement improves from 1.05% to 0.20% RMS of peak.
+        Molybdenum, with 36 core electrons to model for VASP's default `Mo` (6
+        valence electrons) against 28 with 14 valence electrons, is the hard case.
         VASP offers `Mo_pv` and `Mo_sv` for this; GPAW's default Mo setup already
         uses 14.
     non_orthogonal : bool, optional
