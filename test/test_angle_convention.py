@@ -607,3 +607,49 @@ def test_an_offset_centre_beyond_the_grid_has_no_pixel():
         reference = 1e3 * np.arccos(np.clip(nx * c[0] + ny * c[1] + nz * c[2], -1, 1))
         assert alpha.min() > 100.0
         np.testing.assert_allclose(alpha, reference, atol=0.2)
+
+
+def test_a_grid_angle_beyond_90_degrees_of_either_sign_is_90_degrees():
+    assert to_grid_angle(2000.0, "exact") == pytest.approx(1e3)
+    assert to_grid_angle(-2000.0, "exact") == pytest.approx(-1e3)
+    np.testing.assert_allclose(
+        to_grid_angle(np.array([-np.inf, -1600.0, 1600.0, np.inf]), "exact"),
+        [-1e3, -1e3, 1e3, 1e3],
+    )
+
+
+def test_a_large_paraxial_sweep_of_the_spectral_annular_detector_warns():
+    with abtem.config.set({"angles": "paraxial"}):
+        with pytest.warns(UserWarning, match="'angles' configuration"):
+            abtem.SpectralAnnularDetector(outer=50.0, q_max=600.0)
+    with abtem.config.set({"angles": "exact"}):
+        abtem.SpectralAnnularDetector(outer=50.0, q_max=600.0)
+
+
+@pytest.mark.parametrize("convention", ["paraxial", "exact"])
+def test_the_margin_of_block_direct_is_a_pixel_on_the_grid(convention):
+    # a uniform pattern at 200 eV and a direct-beam radius of 1200 mrad: the margin
+    # covers one more pixel on the grid, where the soft edge of an aperture is one
+    # pixel wide. With the exact convention a pixel near 90 degrees spans almost
+    # three times its sampling in angle, so a margin of one sampling in the angle
+    # stops short of that pixel.
+    patterns = abtem.DiffractionPatterns(
+        np.ones((96, 96), dtype=get_dtype()),
+        sampling=0.04,
+        fftshift=True,
+        metadata={"energy": ENERGY},
+    )
+    radius = 1200.0
+    with abtem.config.set({"angles": convention}):
+        blocked = np.asarray(patterns.block_direct(radius, margin=True).array) == 0
+        grid_x, grid_y = patterns.angular_coordinates
+        sampling = max(patterns.angular_sampling)
+        grid_radius = 1e3 * np.sin(radius / 1e3) if convention == "exact" else radius
+        edge = grid_radius + sampling
+    grid = np.hypot(np.asarray(grid_x)[:, None], np.asarray(grid_y)[None])
+    clear = np.abs(grid - edge) > 1e-3 * sampling
+    expected = grid <= edge
+    if convention == "exact":
+        # beyond wavelength * |k| = 1 nothing is kept: the evanescent beams
+        expected |= grid > 1e3
+    np.testing.assert_array_equal(blocked[clear], expected[clear])
