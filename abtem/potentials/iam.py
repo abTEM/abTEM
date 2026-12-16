@@ -719,7 +719,7 @@ def _resolve_grid_and_slicing(
     # (`FrozenPhonons` displaces one reference structure, so it is searched.)
     has_multiple_configs = (
         isinstance(frozen_phonons, (AtomsEnsemble, EnergyResolvedAtomsEnsemble))
-        and int(np.prod(frozen_phonons.ensemble_shape)) > 1
+        and np.prod(frozen_phonons.ensemble_shape) > 1
     )
     atoms = frozen_phonons.atoms
     search = commensurate and not has_multiple_configs and isinstance(atoms, Atoms)
@@ -1906,10 +1906,10 @@ class Potential(_FieldBuilderFromAtoms, BasePotential):
         plain commensurate grid). The realized sampling is never coarser than
         requested. Where the commensurate grid would need more than 15 % more grid
         points than the plain grid, or along an axis on which the atoms are not
-        periodic (`pbc`), or for an `AtomsEnsemble` or `EnergyResolvedAtomsEnsemble` of
-        several independent snapshots (e.g. an MD trajectory), the plain grid is used, rounded up to
-        a fast FFT size. With `commensurate=False` the sampling gives the plain grid,
-        as for the waves.
+        periodic (`pbc`), or for an `AtomsEnsemble` or `EnergyResolvedAtomsEnsemble`
+        of several independent snapshots (e.g. an MD trajectory), the plain grid is
+        used, rounded up to a fast FFT size. With `commensurate=False` the sampling
+        gives the plain grid, as for the waves.
         If neither `sampling` nor `gpts` is given, the configured default
         ('potential.sampling', 0.05 Å) is used, but only as a default: waves that
         are matched to the potential adopt it, unless they have a `gpts` or

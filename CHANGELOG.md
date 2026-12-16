@@ -49,7 +49,8 @@ Bugfixes:
 - Behaviour change: a `Potential` of an `EnergyResolvedAtomsEnsemble` with more than one snapshot (energies times
   configurations) is no longer sliced and gridded commensurately with its first snapshot, in the 1.1.0 package and
   on `dev` before this fix; it is sliced like an `AtomsEnsemble` of several configurations, in equal slices on the
-  plain grid. For `bulk("Si", cubic=True) * (1, 1, 2)` with `slice_thickness=2` and `gpts=64` that is 6 slices of
+  plain grid. The same count applies to an `AtomsEnsemble` given as a multi-axis array: shape `(1, 3)` was searched
+  on its first frame and is now sliced uniformly. For `bulk("Si", cubic=True) * (1, 1, 2)` with `slice_thickness=2` and `gpts=64` that is 6 slices of
   1.81 Å where there were 9 uneven ones, so phonon-loss results change. A single snapshot is still searched. The
   slice boundaries may now lie on atomic planes, so with several z-displaced configurations use
   `projection="finite"` (see the `EnergyResolvedAtomsEnsemble` notes), or give `num_slices` or a sequence of slice
