@@ -846,7 +846,10 @@ class EnergyResolvedAtomsEnsemble(BaseFrozenPhonons):
     padded slicing (:class:`~abtem.slicing.SlicedAtoms`) where such atoms
     blend gradually into the neighbouring slice instead. With a single
     slice there is no boundary to cross, so this does not arise regardless
-    of projection method.
+    of projection method. An ensemble of several snapshots is sliced in equal
+    slices, not commensurately with its first snapshot, so slice boundaries can
+    fall on atomic planes; give ``num_slices`` or a sequence of thicknesses to
+    choose the slicing explicitly.
 
     Parameters
     ----------

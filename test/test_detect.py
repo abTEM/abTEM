@@ -914,7 +914,7 @@ def test_real_space_pixelated_detector_multislice(lazy):
     )
     result = result.compute(scheduler="synchronous") if lazy else result
 
-    assert result.shape == expected.shape == (128, 221)
+    assert result.shape == expected.shape == (128, 240)
     np.testing.assert_allclose(
         result.array, expected, rtol=0, atol=1e-12 * expected.max()
     )
@@ -1603,6 +1603,28 @@ def test_a_detector_applies_to_waves_in_increasing_order_as_to_any_array_object(
     assert result.axes_metadata == expected.axes_metadata
 
 
+@lazy_params
+@devices
+@pytest.mark.parametrize(
+    "detector",
+    _REDUCING_DETECTORS + [d for d, _ in _KEEPING_DETECTORS],
+    ids=lambda d: type(d).__name__,
+)
+@pytest.mark.parametrize("item", [(slice(2, 2),), (_FULL, slice(1, 1))])
+def test_a_detector_of_scanned_waves_sliced_to_no_positions_gives_an_empty_result(
+    detector, item, lazy, device
+):
+    """A scan axis of length 0 has one empty chunk; the result has the shape and
+    axes of the eager detection of the same selection (0 by 4 and 5 by 0
+    positions)."""
+    result = detector.detect(_scanned_waves(device, lazy)[item])
+    expected = detector.detect(_scanned_waves(device, lazy=False)[item])
+
+    assert 0 in expected.shape
+    assert result.shape == expected.shape
+    assert result.axes_metadata == expected.axes_metadata
+
+
 @pytest.mark.parametrize(
     "transform",
     [abtem.AnnularDetector(inner=0, outer=40), abtem.CTF(defocus=50)],
@@ -1624,3 +1646,24 @@ def test_apply_transform_of_reversed_waves_passes_max_batch_on(transform, monkey
     _scanned_waves("cpu", lazy=False)[::-1].apply_transform(transform, max_batch=3)
 
     assert calls[-1] == 3
+
+
+def test_new_detector_parameters_follow_the_positional_ones_of_the_last_release():
+    # `sensitivity` was inserted before `to_cpu`, so a positional `to_cpu` named a
+    # parameter the caller never passed (or went to `sensitivity` silently).
+    annular = abtem.AnnularDetector(50, 150, (0.0, 0.0), False, "file")
+    assert (annular.to_cpu, annular.url, annular.sensitivity) == (False, "file", None)
+
+    flexible = abtem.FlexibleAnnularDetector(2.0, 50, 150, False, "file")
+    assert (flexible.to_cpu, flexible.url, flexible.sensitivity) == (
+        False,
+        "file",
+        None,
+    )
+
+    segmented = abtem.SegmentedDetector(2, 3, 50, 150, 0.0, (0.0, 0.0), False, "file")
+    assert (segmented.to_cpu, segmented.url, segmented.sensitivity) == (
+        False,
+        "file",
+        None,
+    )

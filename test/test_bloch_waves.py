@@ -24,6 +24,7 @@ from abtem.bloch.dynamical import (
     _COMPLEX_EIGH_NEEDS_EVR,
     BlochwaveEnsemble,
     _eigh,
+    _warn_if_rocm_eigh_is_slow,
     calculate_dynamical_scattering,
     calculate_structure_factors,
     calculate_structure_matrix,
@@ -2232,12 +2233,26 @@ def test_eigh_factorizes_a_fortran_matrix_in_place(device, dtype):
         in_place = False
     if device == "cpu":
         assert np.shares_memory(v, a) == in_place
+    elif xp.cuda.runtime.is_hip:  # ROCm has no in-place syevd, see _eigh
+        assert v.data.ptr != a.data.ptr
     else:
         assert v.data.ptr == a.data.ptr
     w, v = asnumpy(w), asnumpy(v)
     tol = 40 * (1e-4 if single else 1e-12)
     np.testing.assert_allclose(w, np.linalg.eigvalsh(matrix.astype(complex)), atol=tol)
     np.testing.assert_allclose(matrix @ v, v * w, atol=tol)
+
+
+def test_rocm_eigh_warns_once_from_a_thousand_beams(monkeypatch):
+    monkeypatch.setattr("abtem.bloch.dynamical._rocm_eigh_warned", False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _warn_if_rocm_eigh_is_slow(999)
+    with pytest.warns(UserWarning, match="1000 beams on a ROCm GPU is slower"):
+        _warn_if_rocm_eigh_is_slow(1000)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _warn_if_rocm_eigh_is_slow(3000)
 
 
 @pytest.mark.parametrize("blas", [True, False])
@@ -2508,6 +2523,38 @@ def test_band_solver_in_single_precision_is_as_accurate_as_eigh():
     # numpy solves a single-precision eigh in double precision, so the error of the
     # GPU's single-precision eigh (~3e-5 at these sizes) is the yardstick
     assert np.abs(single - reference).max() < 3e-5 * np.abs(reference).max()
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64])
+@pytest.mark.parametrize("threads", [1, 4])
+def test_band_solver_of_a_single_precision_host_matrix_is_solved_in_double(
+    dtype, threads
+):
+    # reduced in single precision, the band form of a 960-beam matrix was off by
+    # 1e-5 to 3e-5 of the largest amplitude, by an amount that depended on how the
+    # BLAS split its products between threads; the rounding of the matrix itself
+    # (the floor, taken out here by solving the rounded matrix exactly) is 1e-6
+    from threadpoolctl import threadpool_limits
+
+    rng = np.random.default_rng(3)
+    n = 400
+    couplings = rng.normal(size=(n, n)) * 0.002
+    if dtype == np.complex64:
+        couplings = couplings + 1j * rng.normal(size=(n, n)) * 0.002
+    diagonal = np.diag(np.sort(rng.uniform(-2.0, 2.0, n)))
+    A = (diagonal + (couplings + couplings.conj().T) / 2).astype(dtype)
+    scales = np.array([8.0, 80.0])
+
+    values, vectors = np.linalg.eigh(A.astype(np.complex128))
+    phases = np.exp(1j * np.outer(values, scales))
+    exact = vectors @ (phases * vectors[0].conj()[:, None])
+
+    with threadpool_limits(threads):
+        result = propagate_incident_beam(A, scales)
+
+    assert result.dtype == np.complex64
+    # beyond the rounding of the result to single precision: the solve was in double
+    assert np.abs(result - exact).max() < 2e-7 * np.abs(exact).max()
 
 
 def test_band_solver_through_lazy_rotation_series():
@@ -2796,3 +2843,20 @@ def test_ensemble_beams_contain_those_of_every_rotated_member_on_the_boundary():
     for sg_max in boundary[:3]:
         patterns = ensemble(sg_max).calculate_diffraction_patterns([50.0], lazy=False)
         assert np.isfinite(patterns.array).all()
+
+
+def test_structure_factor_array_takes_the_positional_arguments_of_the_last_release():
+    # `inversion_center` was inserted before `ensemble_axes_metadata` and
+    # `metadata`, so a positional call of 1.0.12 passed the metadata into it.
+    from abtem.bloch.dynamical import StructureFactorArray
+
+    hkl = np.array([[0, 0, 0], [1, 0, 0]])
+    array = np.ones((2, 2), dtype=np.complex64)
+    axes = [abtem.core.axes.OrdinalAxis(label="x", values=(0, 1))]
+    metadata = {"energy": 100e3}
+
+    s = StructureFactorArray(array, hkl, np.eye(3) * 4.0, 1.0, "P", axes, metadata)
+
+    assert s.ensemble_axes_metadata == axes
+    assert s.metadata["energy"] == 100e3
+    assert s.inversion_center is None

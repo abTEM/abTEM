@@ -38,7 +38,8 @@ dask:
   # null disables the RMM pool.
   multi-gpu-rmm-pool: null
   # Optional subset of GPUs for the multi-gpu cluster, as a list of device
-  # indices (e.g. [0, 1]) or a comma-separated string (e.g. "0,1").
+  # indices (e.g. [0, 1]), a single index (e.g. 1) or a comma-separated string
+  # (e.g. "0,1").
   # null spans all visible GPUs.
   multi-gpu-devices: null
 cupy:
@@ -101,9 +102,12 @@ grid:
   # Bluestein FFT fallback on GPU and speed up CPU FFTs as well. Rounding is
   # upward only, so a grid derived from a numeric sampling never comes out
   # coarser than requested. gpts given explicitly are never altered.
-  #   'auto'  round only grids abTEM derives on its own (sampling='auto')
-  #   true    additionally round gpts derived from a numeric sampling
-  #   false   never round
+  #   'auto'  round only grids abTEM derives on its own (the grid of a Potential
+  #           from atoms, also when a numeric sampling is its target; not with
+  #           commensurate=False)
+  #   true    additionally round gpts that Grid derives from a numeric sampling
+  #           elsewhere (1 is read as true)
+  #   false   never round (0 is read as false)
   round-to-fast-fft: auto
 warnings:
   # Show the dask warning about the blockwise performance when the number are increased dramatically
@@ -112,7 +116,18 @@ warnings:
   overspecified-grid: true
 potential:
   # Number of slices to build at once during multislice. "auto" = memory-budget-aware.
+  # A number or numeric string is truncated to an integer (2.5 is 2, "4" is 4) and
+  # used when positive. "auto" in any case, and any other value (null, 0, -1, a
+  # typo), chooses the size from the memory budget, the latter with a warning.
   slice-chunk-size: "auto"
+  # The largest sampling [Å] of a Potential (and of the other fields built from
+  # atoms) that is given neither `sampling` nor `gpts`; its grid is chosen
+  # commensurate with the atoms and no coarser than this.
+  sampling: 0.05
+  # The largest slice thickness [Å] of a Potential given neither `slice_thickness`
+  # nor `num_slices`; each atomic plane lies inside its own slice (except a plane on
+  # a cell face, which the face cuts), and no slice is thicker than this.
+  slice-thickness: 1.0
 bloch:
   # How Bloch waves compute the beam amplitudes from the structure matrix.
   #   'eigh'  its eigendecomposition

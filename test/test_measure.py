@@ -2078,20 +2078,18 @@ def test_images_interpolate_line_through_grid_nodes(lazy, device):
 
 @lazy_params
 @devices
-def test_images_interpolate_line_of_a_width_below_two_pixels_is_on_the_line(
+def test_images_interpolate_line_of_a_width_within_half_a_pixel_is_on_the_line(
     lazy, device
 ):
-    """A width under two pixels has one perpendicular sample, which belongs on
-    the line: through grid nodes it equals the line of no width. It was placed
-    half a pixel off (linspace(-0.5, 0.5, 1) is -0.5), averaging in effect the
-    node with its neighbour."""
+    """A width of at most half the smallest pixel has one perpendicular sample,
+    which is on the line: through grid nodes it equals the line of no width."""
     rng = np.random.default_rng(11)
     gpts, sampling = (24, 32), (0.2, 0.15)
     array = rng.random(gpts)
     images = _make_images(array, sampling, lazy, device)
     extent = images.extent
 
-    for width in (0.0, 0.1, 0.25):  # one sample, below 2 * min(sampling) = 0.3
+    for width in (0.0, 0.05, 0.07):  # one sample, below min(sampling) / 2 = 0.075
         line = images.interpolate_line(
             start=(7 * sampling[0], 0),
             end=(7 * sampling[0], extent[1]),
@@ -2100,6 +2098,51 @@ def test_images_interpolate_line_of_a_width_below_two_pixels_is_on_the_line(
             order=1,
         )
         _assert_matches_reference(_line_values(line), array[7])
+
+
+@pytest.mark.parametrize("perpendicular_axis", [0, 1])
+@lazy_params
+@devices
+def test_images_interpolate_line_width_averages_over_exactly_the_width(
+    perpendicular_axis, lazy, device
+):
+    """A stripe that is 1 on the nodes within K pixels of its centre line and 0
+    beyond, with the line along the stripe and a width of 2 K pixels of the
+    perpendicular axis, averages to exactly 1: every sample lies within the
+    width, where the (linear) interpolation of the stripe is 1. Samples that
+    reach beyond the width enter the stripe's edge ramp, between K and K + 1
+    pixels, and average below 1. The image is anisotropic and has gpts
+    (60, 90), so that a swapped axis or a pixel size applied to the wrong axis
+    moves the samples."""
+    gpts, sampling = (60, 90), (0.05, 0.08)
+    half_pixels, axis = 5, perpendicular_axis
+    centre = gpts[axis] // 2
+    stripe = (np.abs(np.arange(gpts[axis]) - centre) <= half_pixels).astype(float)
+    array = (
+        np.broadcast_to(stripe[:, None], gpts)
+        if axis == 0
+        else np.broadcast_to(stripe[None], gpts)
+    )
+    images = _make_images(np.array(array), sampling, lazy, device)
+    width = 2 * half_pixels * sampling[axis]
+
+    c = centre * sampling[axis]
+    if axis == 0:
+        start, end = (c, 10 * sampling[1]), (c, 80 * sampling[1])
+    else:
+        start, end = (10 * sampling[0], c), (50 * sampling[0], c)
+    line = images.interpolate_line(start=start, end=end, gpts=20, width=width, order=1)
+    np.testing.assert_allclose(_line_values(line), 1.0, rtol=0, atol=1e-5)
+
+
+def test_interpolate_line_rejects_a_negative_width():
+    images = Images(np.ones((20, 30)), sampling=(0.1, 0.1))
+    with pytest.raises(ValueError, match=r"width must be >= 0, got -0\.3"):
+        images.interpolate_line(start=(0.5, 0.5), end=(1.5, 0.5), gpts=5, width=-0.3)
+    with pytest.raises(ValueError, match=r"width must be >= 0, got -0\.3"):
+        images.interpolate_line_at_position(
+            center=(1.0, 1.0), angle=0.0, extent=1.0, gpts=5, width=-0.3
+        )
 
 
 @lazy_params
@@ -4423,6 +4466,10 @@ _RADIAL_OPERATIONS = {
     "azimuthal_average_gaussian": lambda m: m.azimuthal_average(
         weighting_function="gaussian"
     ),
+    "polar_binning": lambda m: m.polar_binning(2, 4, inner=0, outer=10),
+    "polar_binning_weighted": lambda m: m.polar_binning(
+        2, 4, inner=0, outer=10, sensitivity=lambda r: 1.0 + 0.0 * r
+    ),
 }
 
 
@@ -4444,10 +4491,10 @@ def test_radial_integrals_and_averages_declare_the_dtype_they_compute(
 
     assert lazy.array.dtype == computed.dtype == eager.array.dtype
     if not np.issubdtype(dtype, np.inexact):
-        if "weighted" in operation or "average" in operation:
-            assert computed.dtype == np.dtype(precision)
-        else:
+        if operation == "integrate_radial":
             assert computed.dtype == np.int64  # integer counts sum exactly
+        else:
+            assert computed.dtype == np.dtype(precision)
     else:
         assert computed.dtype == np.dtype(dtype)  # floating point counts keep theirs
     np.testing.assert_allclose(asnumpy(computed), asnumpy(eager.array), rtol=1e-5)
@@ -4518,3 +4565,298 @@ def test_azimuthal_average_of_small_integer_counts_does_not_overflow(
     occupied = values != 0  # a bin with no pixel is zero
     assert occupied.sum() > 5
     np.testing.assert_allclose(values[occupied], value, rtol=1e-6)
+
+
+@devices
+@pytest.mark.parametrize("lazy", [False, True], ids=["eager", "lazy"])
+@pytest.mark.parametrize(
+    "sensitivity", [None, lambda r: 1.0 + 0.0 * r], ids=["unweighted", "weighted"]
+)
+@pytest.mark.parametrize(
+    "dtype, value",
+    [
+        (np.uint8, 200),
+        (np.int16, 16383),
+        (np.uint16, 60000),
+        (np.int32, 2**30),  # the integer type of the torch backend
+    ],
+)
+def test_polar_binning_of_integer_counts_does_not_overflow(
+    dtype, value, sensitivity, lazy, device
+):
+    # The bins were summed in the type of the counts, which wraps around; the
+    # exact int64 sum of integrate_radial over the same pixels is the reference.
+    patterns = DiffractionPatterns(
+        np.full((1, 64, 64), value, dtype=dtype),
+        sampling=(0.05, 0.05),
+        metadata={"energy": 100e3},
+        ensemble_axes_metadata=[OrdinalAxis(values=(0,))],
+    )
+    expected = asnumpy(patterns.integrate_radial(0, 40).array)
+    try:
+        patterns = patterns.copy_to_device(device)
+    except RuntimeError as error:
+        # the torch backend holds no 8 or 16 bit integers
+        if "is not supported on Metal" not in str(error):
+            raise
+        pytest.skip(str(error))
+    if lazy:
+        patterns = patterns.ensure_lazy(chunks=(1, -1, -1))
+
+    binned = patterns.polar_binning(
+        1, 1, inner=0, outer=40, sensitivity=sensitivity
+    ).compute()
+
+    assert_array_matches_device(binned.array, device)
+    assert binned.array.dtype == np.dtype(get_dtype())
+    assert expected[0] > np.iinfo(dtype).max  # the sum overflows the counts' type
+    np.testing.assert_allclose(asnumpy(binned.array)[:, 0, 0], expected, rtol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "shape, kwargs, num_panels, num_points",
+    [
+        ((3,), {}, (1, 1), 3),
+        ((3, 4), {}, (1, 1), 4),
+        ((3, 4), {"explode": (0,)}, (3, 1), 4),
+        ((3, 4, 2), {}, (1, 1), 2),
+    ],
+)
+def test_show_of_a_measurement_ensemble_plots_along_its_last_free_axis(
+    shape, kwargs, num_panels, num_points
+):
+    # without base axes, show() found no axis to plot along and raised IndexError
+    import matplotlib.pyplot as plt
+
+    from abtem.core.axes import OrdinalAxis
+    from abtem.measurements import MeasurementsEnsemble
+
+    axes = [
+        OrdinalAxis(values=tuple(range(n)), label=f"a{i}") for i, n in enumerate(shape)
+    ]
+    ensemble = MeasurementsEnsemble(
+        np.random.default_rng(0).random(shape), ensemble_axes_metadata=axes
+    )
+
+    visualization = ensemble.show(**kwargs)
+    try:
+        assert visualization.axes.shape == num_panels
+        assert len(visualization.axes[0, 0].lines[0].get_xdata()) == num_points
+    finally:
+        plt.close("all")
+
+
+def test_show_of_a_measurement_ensemble_with_every_axis_exploded_explains_itself():
+    from abtem.core.axes import OrdinalAxis
+    from abtem.measurements import MeasurementsEnsemble
+
+    ensemble = MeasurementsEnsemble(
+        np.zeros(3), ensemble_axes_metadata=[OrdinalAxis(values=(0, 1, 2))]
+    )
+    with pytest.raises(ValueError, match="none is left to plot along"):
+        ensemble.show(explode=True)
+
+
+@pytest.mark.parametrize("logscale", [True, False])
+def test_line_profiles_show_with_a_logscale_keyword(logscale):
+    # the keyword reached matplotlib's Line2D, which does not know it
+    import matplotlib.pyplot as plt
+
+    from abtem.core.axes import LinearAxis
+
+    profiles = RealSpaceLineProfiles(
+        np.array([1.0, 10.0, 100.0, 1000.0]),
+        sampling=0.1,
+        metadata={},
+    )
+    visualization = profiles.show(logscale=logscale)
+    try:
+        assert visualization.axes[0, 0].get_yscale() == ("log" if logscale else "linear")
+    finally:
+        plt.close("all")
+
+
+@pytest.mark.parametrize(
+    "y",
+    [
+        np.linspace(100, 1000, 50),
+        np.linspace(10, 1000, 50),
+        np.logspace(-3, 0, 50),
+        np.linspace(-1, 1, 50),
+        np.full(50, 3.0),
+    ],
+    ids=["100-1000", "10-1000", "decades", "with negatives", "constant"],
+)
+def test_log_scale_line_profiles_have_one_margin_rule(y):
+    # two rules set the limits, with a lower margin of a factor 1.82 for 100 to 1000
+    # and 1.1 for 10 to 1000; the margin is now the same factor at both ends
+    import matplotlib.pyplot as plt
+
+    visualization = RealSpaceLineProfiles(y, sampling=0.1).show(logscale=True)
+    try:
+        low, high = visualization.axes[0, 0].get_ylim()
+        shown = y[y > 0]
+        assert low < shown.min() and high > shown.max()
+        np.testing.assert_allclose(shown.min() / low, high / shown.max(), rtol=1e-6)
+        assert shown.min() / low < 1.5 or shown.max() == shown.min()
+        # the artist reports the same limits as it sets
+        np.testing.assert_allclose(
+            visualization.artists[0, 0].get_ylim(), [low, high], rtol=1e-6
+        )
+    finally:
+        plt.close("all")
+
+
+@pytest.mark.parametrize("y", [np.zeros(5), -np.ones(5)], ids=["zeros", "negative"])
+def test_log_scale_line_profiles_without_a_positive_value_warn(y):
+    import matplotlib.pyplot as plt
+
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            RealSpaceLineProfiles(y, sampling=0.1).show(logscale=True)
+        messages = [str(w.message) for w in caught]
+        # abTEM's own message; matplotlib's "Data has no positive values" comes for
+        # these data whatever abTEM does
+        assert any("to show on a logarithmic axis" in m for m in messages), messages
+    finally:
+        plt.close("all")
+
+
+def _exploded_log_profiles(members):
+    return RealSpaceLineProfiles(
+        np.array(members, dtype=float),
+        sampling=0.1,
+        ensemble_axes_metadata=[
+            OrdinalAxis(label="member", values=tuple(range(len(members))))
+        ],
+        metadata={},
+    )
+
+
+@pytest.mark.parametrize(
+    "members",
+    [
+        [np.append(np.linspace(1, 10, 9), 0.0), np.linspace(100, 1000, 10)],
+        [np.linspace(1, 10, 10), np.linspace(100, 1000, 10), np.zeros(10)],
+    ],
+    ids=["one_zero", "all_zero_member"],
+)
+def test_common_log_limits_of_exploded_profiles_cover_every_panel(members):
+    # each panel took the limits of its own smallest positive value, and the shared
+    # axis kept those of the last: the first member was drawn outside its axis
+    import matplotlib.pyplot as plt
+
+    visualization = _exploded_log_profiles(members).show(
+        explode=True, logscale=True, common_scale=True
+    )
+    try:
+        # the extremes of the positive values of all the members, with one margin
+        margin = (1000 / 1) ** 0.05
+        for i in np.ndindex(visualization.axes.shape):
+            np.testing.assert_allclose(
+                visualization.axes[i].get_ylim(), [1 / margin, 1000 * margin]
+            )
+    finally:
+        plt.close("all")
+
+
+def test_common_log_limits_of_complex_profiles_cover_the_real_and_imaginary_lines():
+    # the limits came from the real part of the array, with a ComplexWarning, and the
+    # imaginary line of the first member was drawn outside its panel
+    import matplotlib.pyplot as plt
+
+    x = np.linspace(1, 10, 10)
+    profiles = RealSpaceLineProfiles(
+        np.array([x + 1000j * x, 2 * x + 1j * x]),
+        sampling=0.1,
+        ensemble_axes_metadata=[OrdinalAxis(label="m", values=(0, 1))],
+        metadata={},
+    )
+    visualization = profiles.show(explode=True, logscale=True, common_scale=True)
+    try:
+        # the lines drawn span 1 to 10000, with one margin
+        margin = (10000 / 1) ** 0.05
+        for i in np.ndindex(visualization.axes.shape):
+            np.testing.assert_allclose(
+                visualization.axes[i].get_ylim(), [1 / margin, 10000 * margin]
+            )
+    finally:
+        plt.close("all")
+
+
+@devices
+@pytest.mark.parametrize("lazy", [False, True], ids=["eager", "lazy"])
+@pytest.mark.parametrize("binning", ["polar_binning", "radial_binning"])
+@pytest.mark.parametrize(
+    "dtype, value",
+    [
+        (np.uint8, 200),
+        (np.uint16, 60000),
+        (np.int16, 30000),
+        (np.int32, 2**30),
+    ],
+)
+def test_binning_of_integer_counts_does_not_overflow(
+    dtype, value, binning, lazy, device
+):
+    # The bin sums were accumulated in the type of the counts, which wraps around
+    # (uint8, uint16) without a warning, eagerly and lazily alike; 1.0.12 summed in
+    # the configured precision.
+    patterns = DiffractionPatterns(
+        np.full((1, 64, 64), value, dtype=dtype),
+        sampling=(0.05, 0.05),
+        fftshift=True,
+        metadata={"energy": 100e3},
+        ensemble_axes_metadata=[OrdinalAxis(values=(0,))],
+    )
+    try:
+        patterns = patterns.copy_to_device(device)
+    except RuntimeError as error:
+        # the torch backend holds no 8 or 16 bit integers
+        if "is not supported on Metal" not in str(error):
+            raise
+        pytest.skip(str(error))
+    if lazy:
+        patterns = patterns.ensure_lazy(chunks=(1, -1, -1))
+
+    if binning == "polar_binning":
+        binned = getattr(patterns, binning)(1, 1, inner=0, outer=40)
+    else:
+        binned = getattr(patterns, binning)(1, inner=0, outer=40)
+    binned = binned.compute()
+
+    assert_array_matches_device(binned.array, device)
+    assert binned.array.dtype == np.dtype(get_dtype())
+    # every pixel inside the outer angle counts once, whatever the dtype
+    n_pixels = asnumpy(patterns.integrate_radial(0, 40).compute().array)[0] / value
+    assert n_pixels * value > np.iinfo(dtype).max  # the sum overflows the counts' type
+    np.testing.assert_allclose(asnumpy(binned.array).sum(), n_pixels * value, rtol=1e-5)
+
+
+@requires_gpu
+@pytest.mark.parametrize("lazy", [False, True], ids=["eager", "lazy"])
+def test_azimuthal_average_of_patterns_detected_on_a_gpu_but_held_on_the_host(lazy):
+    # `apply_transform` labels every output of a GPU source with the GPU, also when
+    # the detector's `to_cpu` has moved the array to NumPy; the step bins were then
+    # built on the GPU and met the host pattern, which CuPy refuses to convert.
+    values = np.random.default_rng(7).random((2, 32, 32)).astype(np.float32)
+
+    def patterns():
+        dp = DiffractionPatterns(
+            values.copy(),
+            sampling=(0.1, 0.1),
+            fftshift=True,
+            metadata={"energy": 100e3},
+            ensemble_axes_metadata=[OrdinalAxis(values=(0, 1))],
+        )
+        return dp.ensure_lazy(chunks=(1, -1, -1)) if lazy else dp
+
+    expected = patterns().azimuthal_average().compute()
+
+    labelled = patterns()
+    labelled._device = "gpu"
+    assert isinstance(labelled.array, (np.ndarray, da.Array))
+    actual = labelled.azimuthal_average().compute()
+
+    np.testing.assert_allclose(actual.array, expected.array, rtol=1e-6)

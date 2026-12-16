@@ -342,7 +342,7 @@ class TestScatteringFactorIntegratorIsAPlainObject:
         return abtem.Potential(
             ase.build.bulk("Si", cubic=True),
             gpts=(64, 64),
-            slice_thickness=1.0,
+            num_slices=6,
             **kwargs,
         )
 
@@ -593,7 +593,7 @@ class TestInfiniteProjectionUsesRealFFTs:
     def test_matches_the_complex_transforms(self, device, precision, gpts, monkeypatch):
         import abtem.integrals as integrals
 
-        if precision == "float64" and device == gpu.values[0]:
+        if precision == "float64" and device == gpu.values[0] == "mps":
             pytest.skip("on Metal, float64 is the emulation, with its own transforms")
         real_calls, inverse_calls = [], []
         rfft2, irfft2 = integrals.rfft2, integrals.irfft2
@@ -1356,7 +1356,7 @@ class TestGaussianProjectionIntegralsUsable:
             with abtem.config.set({"precision": "float32", "fft": "numpy"}):
                 return np.asarray(
                     abtem.Potential(
-                        atoms, gpts=(64, 64), slice_thickness=1.0,
+                        atoms, gpts=(64, 64), num_slices=4,
                         integrator=integrator,
                     ).build(lazy=False).array
                 )

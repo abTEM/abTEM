@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import itertools
+import numbers
 import warnings
 from abc import abstractmethod
 from copy import copy
@@ -68,6 +69,7 @@ from abtem.multislice import (
     _FULL_EXPANSION_SCOPE_MESSAGE,
     MultisliceTransform,
     _is_full_expansion_scope,
+    _uses_phase_scramble_mixing,
     transition_potential_multislice_and_detect,
 )
 from abtem.potentials.iam import BasePotential, PotentialArray, validate_potential
@@ -205,10 +207,15 @@ def _prebuild_reused_potential(
     within the same per-chunk memory budget that ``generate_chunked_slices``
     already uses, so this never risks exceeding memory for potentials too
     large to build in one piece.
+
+    A phase-scrambled crystal is not built (`CrystalPotential.build` refuses it):
+    every chunk generates its mixed slices itself, from the same seeds (see
+    `CrystalPotential._draw_scramble_phases`).
     """
     if (
         potential is None
         or isinstance(potential, PotentialArray)
+        or _uses_phase_scramble_mixing(potential)
         or not waves.is_lazy
     ):
         return potential
@@ -827,7 +834,7 @@ class Waves(BaseWaves, ArrayObject):
     @property
     def base_tilt(self) -> tuple[float, float]:
         """The base small-angle beam tilt (i.e. the beam tilt not associated with an
-        ensemble axis) applied to the Fresnel propagator [mrad]."""
+        ensemble axis) applied to the free-space propagator [mrad]."""
         return (
             self.metadata.get("base_tilt_x", 0.0),
             self.metadata.get("base_tilt_y", 0.0),
@@ -2405,7 +2412,7 @@ class WavesBuilder(BaseWaves, Ensemble, CopyMixin, EqualityMixin):
 
     @property
     def tilt(self):
-        """The small-angle tilt of applied to the Fresnel propagator [mrad]."""
+        """The small-angle tilt of applied to the free-space propagator [mrad]."""
         return self._tilt
 
     @tilt.setter
@@ -2614,7 +2621,7 @@ class WavesBuilder(BaseWaves, Ensemble, CopyMixin, EqualityMixin):
         lazy = validate_lazy(lazy)
         array: np.ndarray | da.core.Array
         if lazy:
-            if isinstance(max_batch, int):
+            if isinstance(max_batch, numbers.Integral):
                 max_batch = int(max_batch * np.prod(self._valid_gpts))
             elif max_batch == "auto" and self.device == "gpu":
                 # Query free CUDA memory to pick a probe batch that fits in
@@ -2678,10 +2685,12 @@ class WavesBuilder(BaseWaves, Ensemble, CopyMixin, EqualityMixin):
                 if result.shape != expected_shape:
                     non1_result = tuple(d for d in result.shape if d != 1)
                     non1_expected = tuple(d for d in expected_shape if d != 1)
-                    assert non1_result == non1_expected, (
-                        f"cannot safely reshape {result.shape} to "
-                        f"{expected_shape}: non-size-1 dimensions differ"
-                    )
+                    if non1_result != non1_expected:
+                        # not an assert, which `python -O` removes
+                        raise RuntimeError(
+                            f"cannot safely reshape {result.shape} to "
+                            f"{expected_shape}: non-size-1 dimensions differ"
+                        )
                     result = result.reshape(expected_shape)
                 return result
 
@@ -2763,7 +2772,7 @@ class PlaneWave(WavesBuilder):
 
     @property
     def tilt(self):
-        """The small-angle tilt of applied to the Fresnel propagator [mrad]."""
+        """The small-angle tilt of applied to the free-space propagator [mrad]."""
         return self._tilt
 
     @tilt.setter
@@ -2831,7 +2840,12 @@ class PlaneWave(WavesBuilder):
                 )
                 single_waves = waves_builder.tilt.apply(single_waves)
                 arrays.append(single_waves._eager_array)
-            return xp.stack(arrays, axis=0)
+            # Energy is the last ensemble axis: insert it after the other ensemble
+            # dims, which is not the first when the tilt is an ensemble.
+            stack_axis = len(waves_builder.ensemble_shape) - len(
+                waves_builder._energy.ensemble_shape
+            )
+            return xp.stack(arrays, axis=stack_axis)
 
         if waves_builder.normalize:
             array = xp.full(

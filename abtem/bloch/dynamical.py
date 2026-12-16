@@ -116,9 +116,11 @@ def _warn_if_single_precision() -> None:
 
     message = (
         "Bloch waves are computed in single precision because the 'precision' "
-        "setting is 'float32'. Beams "
+        "setting is 'float32'. On the CPU, beams "
         "down to 1e-3 of the strongest typically agree with double precision to "
-        "within about 2e-4 relative, but weaker diffraction intensities may be "
+        "within about 2e-4 relative; on a GPU, where the eigenproblem is also "
+        "solved in single precision, the error grows with thickness, to a few "
+        "1e-3 at several thousand Å. Weaker diffraction intensities may be "
         "inaccurate, increasingly so for thick samples and many beams "
         "(scattering matrices are exponentiated in double precision "
         "regardless). Check the result against precision 'float64', e.g. with "
@@ -760,15 +762,15 @@ class StructureFactorArray(ArrayObject, BaseStructureFactor):
         Maximum scattering vector length [1/Å].
     centering : str
         The lattice centering.
+    ensemble_axes_metadata : list of AxisMetadata
+        Metadata for the ensemble axes.
+    metadata : dict
+        Metadata for the ArrayObject.
     inversion_center : sequence of float, optional
         A center of inversion symmetry of the crystal in scaled coordinates, about
         which the structure factors are real up to the phase exp(2 pi i g.t). If
         given, the Bloch-wave eigenproblem is solved as a real symmetric one; it must
         be a true center of these structure factors.
-    ensemble_axes_metadata : list of AxisMetadata
-        Metadata for the ensemble axes.
-    metadata : dict
-        Metadata for the ArrayObject.
     """
 
     _base_dims = 1
@@ -780,9 +782,9 @@ class StructureFactorArray(ArrayObject, BaseStructureFactor):
         cell: np.ndarray | Cell,
         g_max: float,
         centering: str = "P",
-        inversion_center: Optional[Sequence[float] | np.ndarray] = None,
         ensemble_axes_metadata: Optional[list[AxisMetadata]] = None,
         metadata: Optional[dict] = None,
+        inversion_center: Optional[Sequence[float] | np.ndarray] = None,
     ):
         if not array.shape[-1] == len(hkl):
             raise ValueError(
@@ -1178,6 +1180,30 @@ def _eigh_evr(a: np.ndarray, overwrite_a: bool) -> tuple[np.ndarray, np.ndarray]
     return (w, v) if double else (w.astype(a.real.dtype), v.astype(a.dtype))
 
 
+# From this many beams the eigendecomposition on a ROCm GPU is slow enough to warn
+# about (measured from 1000 beams on an MI250X, see `_eigh`).
+_ROCM_EIGH_WARN_BEAMS = 1000
+_rocm_eigh_warned = False
+
+
+def _warn_if_rocm_eigh_is_slow(n: int) -> None:
+    # Once per process, as for the precision warning: the warning registry is
+    # invalidated by the filters abTEM and dask change on every call.
+    global _rocm_eigh_warned
+    if n < _ROCM_EIGH_WARN_BEAMS or _rocm_eigh_warned:
+        return
+    _rocm_eigh_warned = True
+    warnings.warn(
+        f"Diagonalizing the structure matrix of {n} beams on a ROCm GPU is slower than "
+        "on the CPU: CuPy's ROCm build solves it with rocSOLVER's QR-iteration "
+        "eigensolver, which took 9 s for 1000 beams and 193 s for 3000 on an MI250X, "
+        "35 to 55 times longer than LAPACK on a 12-core CPU. Compute on the CPU "
+        "device for this size.",
+        UserWarning,
+        stacklevel=3,
+    )
+
+
 def _eigh(a: np.ndarray, overwrite_a: bool = False) -> tuple[np.ndarray, np.ndarray]:
     """The eigenvalues and eigenvectors of a Hermitian matrix, from its lower triangle.
 
@@ -1190,6 +1216,12 @@ def _eigh(a: np.ndarray, overwrite_a: bool = False) -> tuple[np.ndarray, np.ndar
     A single-precision matrix on the CPU is still copied: `numpy.linalg.eigh` solves
     it in double precision, an order of magnitude more accurately than LAPACK's
     single-precision solver, and the results do not change with this function.
+
+    On a ROCm GPU the solve goes through `cupy.linalg.eigh`, which copies the matrix and
+    reaches rocSOLVER's QR-iteration eigensolver through `cupyx.cusolver.syevj`:
+    accurate, but much slower than the host at 1000 to 3000 beams (60.8 s for 2000
+    beams on an MI250X, against 0.5 s for the host's eigenvalues alone), which
+    is why a warning is issued from 1000 beams.
     """
     xp = get_array_module(a)
     if xp is np and _COMPLEX_EIGH_NEEDS_EVR and np.iscomplexobj(a):
@@ -1199,7 +1231,17 @@ def _eigh(a: np.ndarray, overwrite_a: bool = False) -> tuple[np.ndarray, np.ndar
         return scipy.linalg.eigh(
             a, lower=True, overwrite_a=True, check_finite=False, driver="evd"
         )
-    if overwrite_a and cp is not None and xp is cp and a.flags.f_contiguous:
+    # ROCm: the HIP binding of cupy has no syevd, so cupy.linalg.eigh itself goes
+    # through cupyx.cusolver.syevj, which copies the matrix.
+    if cp is not None and xp is cp and cp.cuda.runtime.is_hip:
+        _warn_if_rocm_eigh_is_slow(len(a))
+    if (
+        overwrite_a
+        and cp is not None
+        and xp is cp
+        and a.flags.f_contiguous
+        and not cp.cuda.runtime.is_hip
+    ):
         try:
             # the function behind cupy.linalg.eigh, which takes overwrite_a
             from cupy.linalg._eigenvalue import _syevd  # type: ignore
@@ -1324,8 +1366,8 @@ _SOLVERS = ("auto", "eigh", "band")
 # On a Mac, from this many beams 'auto' takes the band solver over the host
 # eigendecomposition (Accelerate's LAPACK; the band reduction runs on its BLAS3). Measured
 # on an Apple M2 for quartz at 1000 Å (see benchmarks/benchmark_metal_float64.py):
-# 319 beams take 28 ms against 22 ms, 759 beams 122 against 176 ms, 1299 beams 0.31
-# against 0.69 s and 3233 beams 2.9 against 13 s. Other platforms are not measured and
+# 319 beams take 28 ms against 22 ms, 759 beams 0.097 against 0.20 s, 1299 beams 0.23
+# against 0.69 s and 3233 beams 2.1 against 11 s. Other platforms are not measured and
 # keep the eigendecomposition.
 _HOST_BAND_MIN_BEAMS = 500
 

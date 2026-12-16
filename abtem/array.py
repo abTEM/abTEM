@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import importlib
 import json
+import numbers
 import operator
 import warnings
 from abc import ABCMeta, abstractmethod
@@ -48,6 +49,7 @@ from abtem.core.axes import (
 )
 from abtem.core.backend import (
     asnumpy,
+    canonical_device_name,
     check_cupy_is_installed,
     copy_to_device,
     cp,
@@ -728,7 +730,7 @@ class ComputableList(list):
         is_gpu = config.get("device") == "gpu" or any(
             _is_gpu_array_object(obj) for obj in self
         )
-        is_mps = config.get("device") == "mps" or any(
+        is_mps = canonical_device_name(config.get("device")) == "mps" or any(
             _is_mps_array_object(obj) for obj in self
         )
         _push_config_to_active_client()
@@ -1110,7 +1112,7 @@ def _compute(
     is_gpu = config.get("device") == "gpu" or any(
         _is_gpu_array_object(obj) for obj in array_objects
     )
-    is_mps = config.get("device") == "mps" or any(
+    is_mps = canonical_device_name(config.get("device")) == "mps" or any(
         _is_mps_array_object(obj) for obj in array_objects
     )
 
@@ -2489,7 +2491,7 @@ class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
             | tuple[np.ndarray, ...]
         )
         if self.is_lazy:
-            if isinstance(max_batch, int):
+            if isinstance(max_batch, numbers.Integral):
                 max_batch = int(max_batch * np.prod(self.base_shape))
             elif max_batch == "auto" and self.device == "gpu":
                 from abtem.core.chunks import estimate_scan_batch_size
