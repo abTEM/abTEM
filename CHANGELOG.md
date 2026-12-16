@@ -28,6 +28,13 @@ Features:
   at zero the whole signal is on the loss side. `momentum_resolved_spectrum` takes the diffuse component from a
   stacked result and raises a `ValueError` for the total or elastic component, which contain the Bragg
   intensity ([PR #484](https://github.com/abTEM/abTEM/pull/484))
+- `VASPPotential` builds a potential from VASP's valence density (`AECCAR2`, written with `LAECHG = .TRUE.`) and
+  the `POTCAR` of the calculation: each species' core-electron density is read from its `POTCAR` entry and added
+  in reciprocal space, so no GPAW or other auxiliary calculation is needed for the core correction. It takes the
+  geometry and slicing arguments of `ChargeDensityPotential` plus the required `potcar`; `parse_potcar` and
+  `get_core_density_fourier_interpolator` are exposed as building blocks. For SrTiO3, hBN and MoS2 the
+  projected potential agrees with a converged `GPAWPotential` to 0.02 % of the peak or better (whole-map RMS), and
+  the low-order structure factors to 0.1 to 0.6 % ([PR #395](https://github.com/abTEM/abTEM/pull/395))
 - Magnetic potentials and fields from collinear GPAW calculations: `gpaw_magnetic_fields` builds the
   electrostatic potential, vector potential and magnetic field from the same calculator(s) in one call,
   returning a `GPAWMagneticFields` bundle with `.tile()`, `.combined_potential()` and `.show()`
@@ -35,6 +42,28 @@ Features:
 
 Bugfixes:
 
+- `GPAWPotential(gridrefinement=...)` is applied: the argument was accepted and silently ignored. The electrostatic
+  potential of the calculator is refined to `gridrefinement` times its density grid by Fourier zero-padding (never
+  below the fine grid GPAW already uses; 1 and 2 change nothing, the default 4 is converged for hBN), which assumes
+  the potential is periodic along every axis, so a non-periodic cell may ring along z. Potentials built with the
+  default change at low spatial frequency: the heaviest atom's peak projected potential moved by about 5 %, and
+  the (10) structure factor of hBN was 93 % too high (19.2 against 10.0), while high frequencies are unaffected.
+  The docstring no longer restricts the value to 2 and 4 ([PR #395](https://github.com/abTEM/abTEM/pull/395))
+- `ChargeDensityPotential` warns when its charge density looks like an all-electron density (the sum of VASP's
+  `AECCAR0` and `AECCAR2`), which double-counts the core electrons: it integrates to more than 0.9 of the total
+  atomic number and has a very large peak. The input must be the valence density. `VASPPotential` also compares the
+  density with the valence electron count of the `POTCAR`
+  ([PR #395](https://github.com/abTEM/abTEM/pull/395))
+- Behaviour change: `ChargeDensityPotential` takes a `reference` argument for the constant that a periodic
+  Poisson solve leaves free. The default `"mean"` subtracts the same constant from every slice, the average of the
+  long-range part and the analytic average of the short-range part, so the vacuum of a neutral cell is slightly
+  negative and the profile along z is kept; `"vacuum"` subtracts the planar average of the emptiest slice (zero in
+  vacuum, as `Potential`) and raises a `ValueError` without a vacuum slice; `"slice_min"` is the per-slice minimum
+  subtraction of earlier releases and of `dev` before this change. Default potentials shift by a constant per slice,
+  intensities of Fourier multislice are unchanged (1e-14 of the maximum) and the exit-wave phase shifts by one
+  constant, but `RealSpaceMultislice(expansion_scope="full")` changes since the constant enters its propagator.
+  The `POTCAR` core density of `VASPPotential` goes into the long-range part and does not change the reference
+  ([PR #395](https://github.com/abTEM/abTEM/pull/395))
 - EBSD: the errors of a missing spglib or h5py carry the import error, and an EBSD reference pattern or an EMsoft
   master pattern made without an importable spglib warns or raises that spglib "could not be imported", with the
   cause, where it said spglib was not installed. An error of the symmetry search of an EBSD reference pattern other
