@@ -872,13 +872,14 @@ def test_a_change_without_a_shape_leaves_a_shape_row_untouched(
     first, second = report.accepted
     assert first.matched == first.exceeded == first.dominated == []
     assert second.exceeded == [SID] and report.stale_accepted == [first]
-    # and it is not dominated by a change that accepts the row
+    # next to a change that accepts the row, it is dominated, not stale
     report = _compare_shape(
         tmp_path, registry_with_shape, ref, cand, old_style, _shape_entry()
     )
     assert report.rows[0].verdict == cmp.ACCEPTED
     first, second = report.accepted
-    assert first.matched == first.dominated == [] and second.matched == [SID]
+    assert first.matched == [] and first.dominated == [SID]
+    assert second.matched == [SID] and report.stale_accepted == []
 
 
 @pytest.mark.parametrize("bad", [np.nan, np.inf])

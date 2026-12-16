@@ -950,9 +950,11 @@ def _pair_row(
         changes: dict[str, list[Accepted]] = {}
         for a in matching:
             changes.setdefault(a.change, []).append(a)
+        shapeless: list[Accepted] = []
         if worst == SHAPE:
             # only a change that declares a shape takes part in a SHAPE row
             changes = {c: g for c, g in changes.items() if any(a.shape for a in g)}
+            shapeless = [a for a in matching if a.change not in changes]
             matching = [a for a in matching if a.change in changes]
         held = {
             commit
@@ -967,6 +969,8 @@ def _pair_row(
                     a.record(cand_id, row.outputs)
                 else:
                     a.dominated.append(cand_id)
+            for entry in shapeless:
+                entry.dominated.append(cand_id)
         elif matching:
             over = [
                 v for g in changes.values() for v in _change_violations(g, row.outputs)
