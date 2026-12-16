@@ -4173,3 +4173,14 @@ def test_gaussian_projection_integrals_refuse_a_skewed_cell_and_name_the_way_rou
     )
     assert workaround.grid.is_orthogonal
     assert np.all(np.isfinite(workaround.build(lazy=False).compute().array))
+
+
+def test_sliced_atoms_box_takes_z_from_the_cell_thickness_not_the_c_vector_length():
+    """c = (3, 0, 5) is 5.83 long but 5 thick: the slicing and `Potential.box`
+    use cell[2, 2]. In-plane the box is the lengths of a and b."""
+    from abtem.slicing import SliceIndexedAtoms
+
+    cell = np.array([[4.0, 0.0, 0.0], [1.0, 3.0, 0.0], [3.0, 0.0, 5.0]])
+    atoms = Atoms("C", cell=cell, pbc=True, positions=[(0.5, 0.5, 2.0)])
+    box = SliceIndexedAtoms(atoms, 1.0).box
+    assert box == pytest.approx((4.0, np.hypot(1.0, 3.0), 5.0), rel=1e-12)

@@ -736,11 +736,14 @@ class BaseSlicedAtoms(EqualityMixin):
 
     @property
     def box(self) -> tuple[float, float, float]:
-        """The simulation box [Å]: the lengths of the three lattice vectors. For an
+        """The simulation box [Å]: the lengths of the in-plane lattice vectors a and
+        b, and the thickness along z, `cell[2, 2]` -- the extent the slicing and
+        `Potential.box` use, so a tilted c vector does not lengthen it. For an
         orthogonal cell this is the same as the diagonal; for a skewed in-plane cell
-        (a, b) the lattice-vector length differs from the diagonal entry."""
-        lengths = np.linalg.norm(np.asarray(self._atoms.cell, dtype=float), axis=1)
-        return float(lengths[0]), float(lengths[1]), float(lengths[2])
+        the lattice-vector length differs from the diagonal entry."""
+        cell = np.asarray(self._atoms.cell, dtype=float)
+        lengths = np.linalg.norm(cell[:2], axis=1)
+        return float(lengths[0]), float(lengths[1]), float(cell[2, 2])
 
     @property
     def num_slices(self) -> int:
