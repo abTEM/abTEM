@@ -253,7 +253,7 @@ def test_compressed_prism_refuses_a_skewed_grid():
         s_matrix.build()
 
 
-def _gaussian_patterns(cell):
+def _gaussian_patterns(cell, device="cpu"):
     """Diffraction patterns of a skewed cell holding one centred Gaussian blob."""
     gpts = (48, 48)
     extent = tuple(np.linalg.norm(cell, axis=1))
@@ -268,41 +268,43 @@ def _gaussian_patterns(cell):
         fftshift=False,
         metadata={"energy": 100e3, "cell": tuple(map(tuple, cell))},
     )
-    return dp, alpha
+    return (dp if device == "cpu" else dp.to_gpu()), alpha
 
 
 def sensitivity(alpha):
     return 0.2 + 0.8 * np.clip(alpha / 60.0, 0.0, 1.0)
 
 
-def test_detector_sensitivity_uses_the_physical_angle_on_a_skewed_grid():
+@pytest.mark.parametrize("device", ["cpu", gpu])
+def test_detector_sensitivity_uses_the_physical_angle_on_a_skewed_grid(device):
     cell = CELL_2D * 3
-    dp, alpha = _gaussian_patterns(cell)
+    dp, alpha = _gaussian_patterns(cell, device)
     inner, outer = 10.0, 50.0
 
     inside = (alpha >= inner) & (alpha < outer)
-    expected = np.sum(dp.array * np.where(inside, sensitivity(alpha), 0.0))
+    host = asnumpy(dp.array)
+    expected = np.sum(host * np.where(inside, sensitivity(alpha), 0.0))
 
     actual = dp.integrate_radial(inner, outer, sensitivity=sensitivity).array
-    np.testing.assert_allclose(actual, expected, rtol=2e-5)
+    np.testing.assert_allclose(asnumpy(actual), expected, rtol=2e-5)
 
     binned = dp.polar_binning(2, 1, inner, outer, sensitivity=sensitivity)
     edges = np.linspace(inner, outer, 3)
     expected_bins = [
         np.sum(
-            dp.array
+            host
             * np.where((alpha >= lo) & (alpha < hi), sensitivity(alpha), 0.0)
         )
         for lo, hi in zip(edges[:-1], edges[1:])
     ]
     np.testing.assert_allclose(
-        np.ravel(binned.array), expected_bins, rtol=2e-5
+        np.ravel(asnumpy(binned.array)), expected_bins, rtol=2e-5
     )
 
     # the region of the detector is its efficiency [%]
     detector = abtem.AnnularDetector(inner, outer, sensitivity=sensitivity)
-    region = detector.get_detector_region(dp, fftshift=False).array / 100.0
-    np.testing.assert_allclose(np.sum(dp.array * region), expected, rtol=2e-5)
+    region = asnumpy(detector.get_detector_region(dp, fftshift=False).array) / 100.0
+    np.testing.assert_allclose(np.sum(host * region), expected, rtol=2e-5)
 
 
 def test_bloch_cbed_refuses_a_skewed_probe_grid():
@@ -458,3 +460,108 @@ def test_gaussian_filters_refuse_a_skewed_cell():
     with pytest.raises(NotImplementedError, match="skewed"):
         patterns(UNEQUAL_CELL).gaussian_source_size(0.6)
     patterns(np.diag([7.0, 11.0])).gaussian_source_size(0.6)
+
+
+def _to_device(array, device):
+    if device == "cpu":
+        return array
+    import cupy as cp
+
+    return cp.asarray(array)
+
+
+def _unequal_patterns(device, array=None, gpts=(24, 20), fftshift=True):
+    """Diffraction patterns on UNEQUAL_CELL (|a1| = 7, |a2| = 11, 70 degrees)."""
+    from abtem.measurements import DiffractionPatterns
+
+    extent = np.linalg.norm(UNEQUAL_CELL, axis=1)
+    if array is None:
+        array = np.ones(gpts, dtype=np.float32)
+    return DiffractionPatterns(
+        _to_device(array, device),
+        sampling=tuple(1 / extent),
+        fftshift=fftshift,
+        metadata={"energy": 100e3, "cell": tuple(map(tuple, UNEQUAL_CELL))},
+    )
+
+
+def _shifted_k(gpts):
+    """Cartesian frequency [1/Å] of every pixel of an fftshifted pattern."""
+    kx, ky = _numpy_k(gpts, UNEQUAL_CELL)
+    return np.fft.fftshift(kx), np.fft.fftshift(ky)
+
+
+@pytest.mark.parametrize("device", ["cpu", gpu])
+@pytest.mark.parametrize("units", ["1/Å", "mrad"])
+def test_center_of_mass_of_skewed_patterns_is_the_cartesian_centroid(device, units):
+    gpts = (24, 20)
+    rng = np.random.default_rng(3)
+    array = rng.random(gpts).astype(np.float32) ** 4
+    kx, ky = _shifted_k(gpts)
+
+    com = _unequal_patterns(device, array).center_of_mass(units=units).array
+    scale = 1.0 if units == "1/Å" else energy2wavelength(100e3) * 1e3
+    expected = (np.sum(array * kx) + 1j * np.sum(array * ky)) / array.sum() * scale
+
+    # the two components differ by an order of magnitude, so a swap cannot pass
+    assert abs(abs(expected.real) - abs(expected.imag)) > 0.1 * abs(expected)
+    np.testing.assert_allclose(asnumpy(com), expected, rtol=1e-4)
+
+
+@pytest.mark.parametrize("device", ["cpu", gpu])
+def test_max_angles_of_skewed_patterns_are_the_inscribed_circle(device):
+    gpts = (24, 20)
+    patterns = _unequal_patterns(device, gpts=gpts)
+
+    # the Nyquist parallelogram h_i in [-n_i/2, n_i/2] has the edges k . a_i = n_i/2
+    # at the distance n_i / (2 |a_i|) from the origin
+    lengths = np.linalg.norm(UNEQUAL_CELL, axis=1)
+    distances = np.array(gpts) / (2 * lengths)
+    assert abs(distances[0] - distances[1]) > 0.1 * distances.min()
+    expected = distances.min() * energy2wavelength(100e3) * 1e3
+    np.testing.assert_allclose(patterns.max_angles, (expected, expected), rtol=1e-6)
+
+
+@pytest.mark.parametrize("device", ["cpu", gpu])
+def test_bandlimit_of_skewed_patterns_keeps_the_physical_annulus(device):
+    gpts = (24, 20)
+    kx, ky = _shifted_k(gpts)
+    alpha = np.sqrt(kx**2 + ky**2) * energy2wavelength(100e3) * 1e3
+    inner, outer = 12.0, 25.0
+    expected = ((alpha > inner) & (alpha < outer)).astype(np.float32)
+    assert 0.1 < expected.mean() < 0.9
+
+    limited = _unequal_patterns(device, gpts=gpts).bandlimit(inner, outer)
+    np.testing.assert_array_equal(asnumpy(limited.array), expected)
+
+
+@pytest.mark.parametrize("device", ["cpu", gpu])
+def test_integrate_gradient_on_a_skewed_cell_recovers_the_potential(device):
+    gpts = (24, 20)
+    b = np.linalg.inv(UNEQUAL_CELL).T
+    extent = np.linalg.norm(UNEQUAL_CELL, axis=1)
+    i, j = np.meshgrid(np.arange(gpts[0]), np.arange(gpts[1]), indexing="ij")
+    positions = (
+        i[..., None] * UNEQUAL_CELL[0] / gpts[0]
+        + j[..., None] * UNEQUAL_CELL[1] / gpts[1]
+    )
+    # two lattice harmonics with different indices and amplitudes
+    harmonics = [((1, 0), 1.0), ((1, 2), 0.4)]
+    truth = np.zeros(gpts)
+    gradient = np.zeros(gpts, dtype=complex)
+    for (h1, h2), amplitude in harmonics:
+        g = h1 * b[0] + h2 * b[1]
+        phase = 2 * np.pi * positions @ g
+        truth += amplitude * np.cos(phase)
+        slope = -2 * np.pi * amplitude * np.sin(phase)
+        gradient += slope * g[0] + 1j * slope * g[1]
+
+    from abtem.measurements import Images
+
+    images = Images(
+        _to_device(gradient.astype(np.complex64), device),
+        sampling=tuple(extent / np.array(gpts)),
+        metadata={"cell": tuple(map(tuple, UNEQUAL_CELL))},
+    )
+    actual = asnumpy(images.integrate_gradient().array)
+    np.testing.assert_allclose(actual, truth - truth.min(), atol=2e-4)
