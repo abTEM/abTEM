@@ -2356,7 +2356,10 @@ class FieldArray(BaseField, ArrayObject):
             The tiled potential. The exit planes of a lateral tiling are unchanged. A
             tiling along `z` repeats them for each repetition, offset by the slices of
             the repetitions before it, and keeps the exit surface of a potential that
-            has only that as the last slice.
+            has only that as the last slice. An integer `exit_planes` is not kept
+            after `build()`: one that does not divide the number of slices gives the
+            planes of each repetition, including its last slice, not every n-th slice
+            of the stack.
         """
         if len(repetitions) == 2:
             repetitions = (repetitions[0], repetitions[1], 1)
