@@ -2329,8 +2329,9 @@ class FieldArray(BaseField, ArrayObject):
         repetitions: two or three int
             The number of repetitions of the potential along each axis. NOTE: if three
             integers are given, the last represents the number of repetitions along the
-            `z`-axis. A built `CrystalPotential` that corrects its surfaces cannot be
-            tiled along `z`, since every junction would have the surfaces of a slab.
+            `z`-axis. A built `CrystalPotential` that corrects its surfaces, or a slice
+            range of it, cannot be tiled along `z`, since its surfaces are those of a
+            slab.
 
         Returns
         -------
@@ -2813,10 +2814,10 @@ def _surface_units(
 _SLAB_SURFACES = "slab_surfaces"
 
 _SLAB_SURFACES_STACKED_ALONG_Z = (
-    "A potential stacked along z from a CrystalPotential that corrects its "
-    "surfaces, or from its build, would have the surfaces of a slab at every "
-    "junction between its repetitions. Pass correct_surfaces=False to the crystal "
-    "that corrects them."
+    "A CrystalPotential that corrects its surfaces, its build, or a slice range or "
+    "tile of its build, has the surfaces of a slab and cannot be stacked or tiled "
+    "along z. Build the crystal with correct_surfaces=False to stack it; the stack "
+    "is exact for the slices away from the surfaces."
 )
 
 

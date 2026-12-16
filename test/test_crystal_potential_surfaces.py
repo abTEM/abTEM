@@ -381,6 +381,17 @@ def test_a_built_correcting_crystal_tiled_laterally_is_still_a_slab(silicon):
         tiled.tile((1, 1, 2))
 
 
+def test_a_slice_range_of_a_built_correcting_crystal_stacked_along_z_raises(silicon):
+    """A slice range keeps the mark, even one without a surface slice."""
+    built = CrystalPotential(_unit(silicon), (1, 1, 2)).build(lazy=False)
+    interior = built[2:6]
+    assert len(interior) == 4
+    with pytest.raises(ValueError, match="slice range"):
+        CrystalPotential(interior, (1, 1, 2))
+    with pytest.raises(ValueError, match="slice range"):
+        interior.tile((1, 1, 2))
+
+
 def test_a_built_crystal_without_correction_stacked_along_z_is_the_stack(silicon):
     unit = _unit(silicon)
     built = CrystalPotential(unit, (1, 1, 2), correct_surfaces=False).build(lazy=False)
