@@ -61,3 +61,17 @@ def test_magnetic_field_3d_follows_the_atom_along_the_lattice_vectors(cell):
         after[axis + 1] = slice(1, n)
         error = np.abs(shifted[tuple(after)] - field[tuple(before)]).max() / peak
         assert error < 1e-6, f"shift along lattice vector {axis}: {error:.2e}"
+
+
+def test_the_quasi_dipole_projection_refuses_a_skewed_cell_and_names_the_way_round():
+    from abtem.atoms import orthogonalize_cell
+    from abtem.magnetism.iam import MagneticField
+
+    atoms = _fe_atoms(_CELLS["hexagonal"], position=(0.0, 0.0, 1.0))
+    with pytest.raises(NotImplementedError, match="skewed.*orthogonalize_cell"):
+        MagneticField(atoms, gpts=(16, 16), slice_thickness=3.0).build(lazy=False)
+
+    # the workaround it names builds
+    orthogonal = orthogonalize_cell(atoms)
+    field = MagneticField(orthogonal, sampling=0.4, slice_thickness=3.0)
+    assert np.all(np.isfinite(field.build(lazy=False).compute().array))

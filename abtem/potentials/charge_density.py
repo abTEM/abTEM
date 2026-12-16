@@ -174,10 +174,6 @@ def _add_point_charges_real_space(array, atoms):
     return array
 
 
-def _fourier_space_delta(kx, ky, kz, x, y, z):
-    return np.exp(-2 * np.pi * 1j * (kx * x + ky * y + kz * z))
-
-
 def _fourier_space_gaussian(k2, width):
     a = np.sqrt(1 / (2 * width**2)) / (2 * np.pi)
     return np.exp(-1 / (4 * a**2) * k2)

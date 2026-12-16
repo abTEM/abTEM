@@ -1072,6 +1072,11 @@ class SMatrixArray(BaseSMatrix, ArrayObject):
     metadata : dict
         A dictionary defining wave function metadata. All items will be added to the
         metadata of measurements derived from the waves.
+    cell : array_like of shape (2, 2), optional
+        Real-space in-plane cell [Å] of a non-orthogonal (skewed) grid, the rows
+        being the lattice vectors a1 and a2 (see :class:`.Waves`); `extent` is
+        then their lengths. The plane waves are those of the reciprocal lattice,
+        and `scan` positions are Cartesian. Default is None, an orthogonal grid.
     """
 
     def __init__(
