@@ -114,10 +114,12 @@ Bugfixes:
   `correct_surfaces=False` to the crystal for such a stack. Tiling it laterally, and stacking a build made with
   `correct_surfaces=False`, are allowed as before
 - `dask.sizeof.sizeof` of an object array counts a broadcast view by its base, as dask does for numpy arrays, and an
-  object that several elements reference once, as dask does for pandas object columns, and still scales distinct
-  objects among a repeated filler such as `None` up to the array. Counted per element, one 10 kB string referenced
-  1000 times weighed 10 MB, which misled the spill and rebalance decisions of any dask computation in the process,
-  abTEM's or not. The size of abTEM's wrapped payloads is unchanged
+  object that several elements reference once, as dask does for pandas object columns: an array of more than 100
+  elements is weighed from a random sample of 100, an element seen once in it standing for its share of the array,
+  so that distinct objects among a repeated filler such as `None` are still scaled up to the array, and one seen
+  several times for itself. With very many heavy objects that each repeat rarely, an estimate can still fall short.
+  Counted per element, one 10 kB string referenced 1000 times weighed 10 MB, which misled the spill and rebalance
+  decisions of any dask computation in the process, abTEM's or not. The size of abTEM's wrapped payloads is unchanged
 - A multislice that detects only `WavesDetector` no longer computes a diffraction-pattern FFT for every detected exit
   plane (13 FFTs for 5 exit planes of a 64 x 64 wave, where the 8 of the propagator are needed); with detectors that
   read the diffraction pattern, one FFT per plane is still shared between them. The results are identical
@@ -128,7 +130,9 @@ Bugfixes:
   their defaults, so a thickness series (`exit_planes=1`) tiled laterally or along z became its last plane. A lateral
   tiling keeps the exit planes, a tiling along z repeats them per repetition, offset by the slices of the repetitions
   before it, with the entrance plane (-1) kept once, and a potential with only its last slice as an exit plane keeps
-  a single exit plane, the new last slice
+  a single exit plane, the new last slice. An integer `exit_planes` is not kept after `build()`, so one that does not
+  divide the number of slices gives the planes of each repetition, including its last slice, rather than every n-th
+  slice of the stack
 - `ScanNoiseTransform` and `Images.scan_noise` raise a `ValueError` for `num_components` below 1, where 0 gave an
   out-of-bounds error from the interpolator after NaN displacements and negative values a NumPy error
 - The sdist ships the test helpers (`conftest.py`, `utils.py`, `gpu_groups.py`, `strategies/`), so that the tests
