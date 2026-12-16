@@ -128,6 +128,12 @@ potential:
   # nor `num_slices`; each atomic plane lies inside its own slice (except a plane on
   # a cell face, which the face cuts), and no slice is thicker than this.
   slice-thickness: 1.0
+# How angles that you give (detector limits, apertures, crops) relate to spatial frequencies k:
+#   paraxial  the angle is wavelength * k, as in the small-angle relation
+#   exact     the angle is the scattering angle, arcsin(wavelength * k)
+# The two differ by less than 0.2 % up to 100 mrad. The axes of diffraction patterns are
+# always uniform in wavelength * k; with 'exact' they are labelled so.
+angles: paraxial
 bloch:
   # How Bloch waves compute the beam amplitudes from the structure matrix.
   #   'eigh'  its eigendecomposition
