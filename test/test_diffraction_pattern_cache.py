@@ -47,7 +47,7 @@ from abtem.core.fft import (
 )
 from abtem.inelastic.core_loss import TransitionPotentialArray
 from abtem.multislice import (
-    FresnelPropagator,
+    FreeSpacePropagator,
     conventional_multislice_step,
     transition_potential_multislice_and_detect,
 )
@@ -216,8 +216,7 @@ def si_atoms():
 
 
 def _make_potential(atoms, device, gpts=48, num_slices=3):
-    slice_thickness = atoms.cell[2, 2] / num_slices
-    return Potential(atoms, gpts=gpts, slice_thickness=slice_thickness, device=device)
+    return Potential(atoms, gpts=gpts, num_slices=num_slices, device=device)
 
 
 def _make_transition_potential(potential, device, n_transitions=4, seed=0):
@@ -359,7 +358,7 @@ def test_multislice_step_array_identity_and_contents(si_atoms, device):
     * The wave data really does change at every multislice depth (both
       devices). Without this, the "did a stale value leak across depths?"
       tests below would pass trivially.
-    * On CPU, ``FresnelPropagator.propagate(..., in_place=True)`` (used by
+    * On CPU, ``FreeSpacePropagator.propagate(..., in_place=True)`` (used by
       every ``conventional_multislice_step``) reuses the very same
       ``waves.array`` Python object across depths while overwriting its
       contents -- so array identity does NOT imply identical data, which is
@@ -376,7 +375,7 @@ def test_multislice_step_array_identity_and_contents(si_atoms, device):
     potential = _make_potential(si_atoms, device)
     waves = _make_probe_waves_no_scan(potential, device)
 
-    propagator = FresnelPropagator()
+    propagator = FreeSpacePropagator()
     aperture = AntialiasAperture()
 
     w = waves.copy()
@@ -398,7 +397,8 @@ def test_multislice_step_array_identity_and_contents(si_atoms, device):
             "below to be meaningful"
         )
 
-    if device == "cpu":
+    # pyFFTW transforms in place; NumPy's and MKL's FFTs return a new array
+    if device == "cpu" and abtem.config.get("fft") == "fftw":
         assert len(array_ids) == 1, (
             "the CPU in-place propagate path is expected to reuse one array "
             "object across depths -- if this changed, revisit the rationale "
@@ -419,7 +419,7 @@ def test_unshared_loop_survives_in_place_mutation_across_depths(si_atoms, device
     potential = _make_potential(si_atoms, device, gpts=48, num_slices=3)
     waves = _make_probe_waves_no_scan(potential, device)
 
-    propagator = FresnelPropagator()
+    propagator = FreeSpacePropagator()
     aperture = AntialiasAperture()
     detector = AnnularDetector(inner=0, outer=20)
 
@@ -457,7 +457,7 @@ def test_share_per_depth_shares_within_but_not_across_depths(si_atoms, device):
     potential = _make_potential(si_atoms, device, gpts=48, num_slices=3)
     waves = _make_probe_waves_no_scan(potential, device)
 
-    propagator = FresnelPropagator()
+    propagator = FreeSpacePropagator()
     aperture = AntialiasAperture()
     d1 = AnnularDetector(inner=0, outer=20)
     d2 = AnnularDetector(inner=20, outer=40)
