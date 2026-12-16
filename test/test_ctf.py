@@ -94,7 +94,8 @@ def test_nyquist_sampling(angles, semiangle, energy):
     # this semiangle passes, with two samples per period: alpha / lambda, or
     # sin(alpha) / lambda for a scattering angle.
     with config.set({"angles": angles}):
-        expected = energy2wavelength(energy) / (4 * grid_angle_by_hand(semiangle) * 1e-3)
+        k_max = grid_angle_by_hand(semiangle) * 1e-3 / energy2wavelength(energy)
+        expected = 1 / (4 * k_max)
         assert np.isclose(nyquist_sampling(semiangle, energy), expected, rtol=1e-12)
         assert np.isclose(
             Aperture(semiangle, energy=energy).nyquist_sampling, expected, rtol=1e-12
