@@ -649,8 +649,17 @@ class TestDeprecatedExpansionScope:
             assert FourierMultislice() == FourierMultislice(
                 expansion_scope="propagator"
             )
-        assert RealSpaceMultislice().expansion_scope == "propagator"
-        assert FourierMultislice().expansion_scope == "propagator"
+        assert RealSpaceMultislice().expansion_scope is None
+        assert FourierMultislice().expansion_scope is None
+
+    @pytest.mark.filterwarnings("error::FutureWarning")
+    @pytest.mark.parametrize("algorithm", [RealSpaceMultislice, FourierMultislice])
+    def test_replace_warns_only_about_an_argument_given(self, algorithm):
+        with pytest.warns(FutureWarning):
+            given = algorithm(expansion_scope="propagator")
+        # the split step is stored as None, which replace passes on silently
+        assert dataclasses.replace(algorithm(), order=2) == algorithm(order=2)
+        assert dataclasses.replace(given, order=2) == algorithm(order=2)
 
     @pytest.mark.parametrize(
         "make",

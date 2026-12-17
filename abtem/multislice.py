@@ -960,7 +960,7 @@ class FourierMultislice:
         If True, reverse the order of propagation and transmission (default is False)
     expansion_scope : str, optional
         Deprecated, and without effect: the Fourier multislice always takes the split
-        step (``"propagator"``, the only value it takes).
+        step (``"propagator"``, the only value it takes). Stored as None.
     """
 
     order: Literal[1, 2, "exact"] = "exact"
@@ -981,8 +981,9 @@ class FourierMultislice:
                 FutureWarning,
                 stacklevel=_stacklevel_outside_package(),
             )
-        # equal to an instance given "propagator", as before the deprecation
-        object.__setattr__(self, "expansion_scope", "propagator")
+        # None, as when it is left out: so the instances compare equal, and
+        # dataclasses.replace passes on no argument to warn about
+        object.__setattr__(self, "expansion_scope", None)
 
 
 @dataclass(frozen=True)
@@ -1007,7 +1008,8 @@ class RealSpaceMultislice:
         Deprecated. ``"full"`` expands the transmission operator too, with the
         backscatter correction of each slice (Eq. 10 in Micron 190 (2025) 103778):
         the series of the full operator, which diverges below about 5 keV and will be
-        removed. ``LanczosMultislice`` evaluates that operator exactly.
+        removed. ``LanczosMultislice`` evaluates that operator exactly. The split step
+        (``"propagator"``, or the argument left out) is stored as None.
     """
 
     order: int = 1
@@ -1034,9 +1036,10 @@ class RealSpaceMultislice:
                 "removed in abTEM 1.2; 'propagator' is what RealSpaceMultislice does, "
                 "so leave it out."
             )
+            # None, as when it is left out: so the instances compare equal, and
+            # dataclasses.replace passes on no argument to warn about
+            object.__setattr__(self, "expansion_scope", None)
         else:
-            # equal to an instance given "propagator", as before the deprecation
-            object.__setattr__(self, "expansion_scope", "propagator")
             return
         warnings.warn(message, FutureWarning, stacklevel=_stacklevel_outside_package())
 
