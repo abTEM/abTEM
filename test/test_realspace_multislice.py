@@ -1,8 +1,17 @@
+import os
+from pathlib import Path
+
 import ase
 import ase.build
 import numpy as np
 import pytest
-from utils import devices, gpu, requires_gpu, to_host_array
+from utils import (
+    devices,
+    gpu,
+    requires_gpu,
+    skip_float64_on_single_precision_arrays,
+    to_host_array,
+)
 
 import abtem
 from abtem.core.energy import energy2wavelength
@@ -163,8 +172,11 @@ class TestFourierMultislice:
         # - transpose=True is P then t, so P (t_n P ... t_1 P) = t_0 P (t_n P ...)
         #   with t_0 = 1: the transposed run with a trailing vacuum slice is the
         #   plain run.
-        # Measured: <= 2.4e-7 and 0 against the 1e-6 bound; ignoring the flag
-        # gives 4.1e-2 and 1.4e-3.
+        # Measured: the conjugate difference is <= 2.4e-7 on every device, against the
+        # 1e-6 bound. The transpose difference is 0 on the CPU, and on a GPU in float32
+        # at most 4.8e-7 (A100), 1.4e-6 (MI250X) and 1.4e-6 (Radeon 8050S), since the
+        # transposed run does one more FFT round trip than the plain run; its bound is
+        # 3e-6. Ignoring either flag gives 4.1e-2 and 1.4e-3.
         rng = np.random.default_rng(0)
         array = 10 * rng.random((3, 32, 28)).astype(np.float32)
         vacuum = np.zeros_like(array[:1])
@@ -195,7 +207,7 @@ class TestFourierMultislice:
                 run(np.concatenate([array, vacuum]), order=order, transpose=True),
                 plain,
                 rtol=0,
-                atol=1e-6,
+                atol=3e-6,
                 err_msg=f"transpose, order {order}",
             )
 
@@ -456,6 +468,33 @@ class TestBackscattering:
         # the kept waves, and one more for the two annular outputs
         assert batch == unreduced // (potential.num_slices + 1)
 
+    def test_the_automatic_batch_counts_the_krylov_basis_of_lanczos(self):
+        # the Lanczos iteration keeps up to max_iterations + 1 waves for every wave
+        from abtem.core.chunks import estimate_scan_batch_size
+        from abtem.multislice import LanczosMultislice
+        from abtem.waves import _max_batch_with_exit_planes
+
+        potential = abtem.Potential(
+            ase.build.bulk("Si", cubic=True), gpts=64, projection="finite"
+        )
+        probe = abtem.Probe(energy=100e3, semiangle_cutoff=20).match_grid(potential)
+        annular = abtem.AnnularDetector(0, 20)
+        algorithm = LanczosMultislice(max_iterations=59)
+        unreduced = estimate_scan_batch_size(probe.gpts, probe.dtype, "cpu")
+        batch = _max_batch_with_exit_planes(
+            probe, potential, [annular], "auto", algorithm
+        )
+        # one wave for the annular output, and 60 basis waves in units of six
+        assert batch == unreduced // (1 + 10)
+        # and the scan passes the algorithm on: its chunks hold at most that batch
+        scan = abtem.GridScan(start=(0, 0), end=(5.43, 5.43), gpts=(48, 48))
+        assert len(scan) > batch
+        measurement = probe.scan(
+            potential, scan=scan, detectors=annular, algorithm=algorithm, lazy=True
+        )
+        positions = [max(c) for c in measurement.array.chunks[-2:]]
+        assert positions[0] * positions[1] <= batch
+
     @pytest.mark.parametrize("device", ["cpu", gpu])
     @pytest.mark.parametrize("lazy", [False, True])
     def test_a_reflected_detector_has_no_exit_plane_axis(self, lazy, device):
@@ -503,7 +542,10 @@ class TestBackscattering:
         algorithm = LanczosMultislice()
         with abtem.config.set({"device": device}):
             potential = abtem.Potential(
-                atoms, gpts=(24, 20), slice_thickness=5.43 / 3, exit_planes=1
+                atoms,
+                gpts=(24, 20),
+                num_slices=3,
+                exit_planes=1,
             )
             probe = abtem.Probe(energy=100e3, semiangle_cutoff=20)
             kwargs = dict(scan=scan, detectors=detectors, algorithm=algorithm)
@@ -717,7 +759,7 @@ class TestBackscatteringEnsemble:
         frozen_phonons = abtem.FrozenPhonons(atoms, num_configs, sigmas=0.1, seed=1)
         kwargs = dict(
             gpts=(24, 20),
-            slice_thickness=atoms.cell[2, 2] / slices_per_cell,
+            num_slices=slices_per_cell,
             exit_planes=1,
         )
 
@@ -803,22 +845,27 @@ class TestBackscatteringEnsemble:
 
 def _reflecting_potentials():
     atoms = ase.build.bulk("Si", cubic=True)
-    grid = dict(gpts=(24, 20), slice_thickness=atoms.cell[2, 2] / 3)  # 6 slices
+    # three equal slices per cell (a single configuration given a slice thickness
+    # is sliced at its atomic planes)
+    grid = dict(gpts=(24, 20))
 
     def displaced(atoms):
         return list(abtem.FrozenPhonons(atoms, 1, sigmas=0.1, seed=1))[0]
 
     return {
         "potential": lambda exit_planes: abtem.Potential(
-            displaced(atoms * (1, 1, 2)), exit_planes=exit_planes, **grid
+            displaced(atoms * (1, 1, 2)), num_slices=6, exit_planes=exit_planes, **grid
         ),
         "frozen_phonons": lambda exit_planes: abtem.Potential(
             abtem.FrozenPhonons(atoms * (1, 1, 2), 4, sigmas=0.1, seed=1),
+            num_slices=6,
             exit_planes=exit_planes,
             **grid,
         ),
         "crystal_potential": lambda exit_planes: abtem.CrystalPotential(
-            abtem.Potential(abtem.FrozenPhonons(atoms, 4, sigmas=0.1, seed=1), **grid),
+            abtem.Potential(
+                abtem.FrozenPhonons(atoms, 4, sigmas=0.1, seed=1), num_slices=3, **grid
+            ),
             (1, 1, 2),
             num_frozen_phonons=3,
             seeds=(1, 2, 3),
@@ -903,10 +950,7 @@ class TestReflectedChunking:
         displaced = list(abtem.FrozenPhonons(atoms, 1, sigmas=0.1, seed=1))[0]
         with abtem.config.set({"device": device}):
             potential = abtem.Potential(
-                displaced * (1, 1, 3),
-                gpts=(24, 20),
-                slice_thickness=atoms.cell[2, 2],
-                exit_planes=1,
+                displaced * (1, 1, 3), gpts=(24, 20), num_slices=3, exit_planes=1
             )
             transmitted, backscattered = _multislice_arrays(potential, lazy)
             (alone,) = _multislice_arrays(potential, lazy, backscattered=False)
@@ -968,9 +1012,7 @@ class TestReflectedChunking:
             # the same slices of the slab, with more or less vacuum behind it
             behind = slab.copy()
             behind.cell[2, 2] = cells * atoms.cell[2, 2]
-            potential = abtem.Potential(
-                behind, gpts=(24, 20), slice_thickness=atoms.cell[2, 2] / 3
-            )
+            potential = abtem.Potential(behind, gpts=(24, 20), num_slices=3 * cells)
             return _multislice_arrays(potential, False, backscattered=backscattered)
 
         with abtem.config.set({"device": device}):
@@ -1145,6 +1187,26 @@ class TestStencilNumericalAccuracy:
             to_host_array(result), reference, rtol=1e-5, atol=1e-5
         )
 
+    @devices
+    @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+    def test_stencil_of_an_empty_batch_is_empty(self, device, dtype):
+        """Lazy waves sliced to no positions reach the stencil with a batch of 0,
+        for which a GPU launch would have a grid of depth 0."""
+        from abtem.core.backend import get_array_module
+        from abtem.finite_difference import _laplace_operator_stencil
+
+        if dtype == np.complex128:
+            skip_float64_on_single_precision_arrays(device)
+        xp = get_array_module(device)
+        stencil = _laplace_operator_stencil(
+            4, 1.0, mode="wrap", dtype=dtype, device=device
+        )
+
+        result = stencil(xp.zeros((0, 2, 36, 28), dtype=dtype))
+
+        assert result.shape == (0, 2, 36, 28)
+        assert result.dtype == dtype
+
     @requires_gpu
     def test_gpu_stencil_rejects_non_complex_dtype(self):
         """The raw GPU kernel only ships complex specializations; a real array
@@ -1163,3 +1225,62 @@ class TestStencilNumericalAccuracy:
         )
         with pytest.raises(TypeError, match="complex64 or complex128"):
             stencil(cp.ones((8, 8), dtype=cp.float32))
+
+    def test_cpu_stencil_survives_concurrent_launches_from_threads(self):
+        """dask's threaded scheduler calls the stencil from several threads at once.
+        Numba's workqueue threading layer, the only one on many macOS installations,
+        aborts the process on concurrent launches of a parallel kernel, so the
+        launches take turns."""
+        import subprocess
+        import sys
+
+        code = (
+            "import threading\n"
+            "import numpy as np\n"
+            "from abtem.finite_difference import _laplace_operator_stencil\n"
+            "stencil = _laplace_operator_stencil(\n"
+            "    4, 1.0 + 0.5j, mode='wrap', dtype=np.complex64\n"
+            ")\n"
+            "a = np.ones((4, 128, 128), np.complex64)\n"
+            "stencil(a)\n"
+            "barrier = threading.Barrier(8)\n"
+            "def work():\n"
+            "    barrier.wait()\n"
+            "    for _ in range(40):\n"
+            "        stencil(a)\n"
+            "threads = [threading.Thread(target=work) for _ in range(8)]\n"
+            "[t.start() for t in threads]\n"
+            "[t.join() for t in threads]\n"
+        )
+        env = {**os.environ, "NUMBA_THREADING_LAYER": "workqueue"}
+        env["PYTHONPATH"] = os.pathsep.join(
+            [str(Path(abtem.__file__).parents[1])]
+            + [p for p in [env.get("PYTHONPATH")] if p]
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        assert result.returncode == 0, result.stderr[-1000:]
+
+    @pytest.mark.parametrize(
+        "layer, needs_lock", [("workqueue", True), ("omp", False), ("tbb", False)]
+    )
+    def test_cpu_stencil_takes_turns_only_under_the_workqueue_layer(
+        self, layer, needs_lock, monkeypatch
+    ):
+        """The threadsafe layers keep their concurrent launches."""
+        import numba
+
+        import abtem.finite_difference as finite_difference
+
+        monkeypatch.setattr(finite_difference, "_cpu_stencil_needs_lock", None)
+        monkeypatch.setattr(numba, "threading_layer", lambda: layer)
+        stencil = finite_difference._laplace_operator_stencil(
+            4, 1.0, mode="wrap", dtype=np.complex64
+        )
+        stencil(np.ones((2, 16, 16), np.complex64))
+        assert finite_difference._cpu_stencil_needs_lock is needs_lock

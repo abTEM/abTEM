@@ -8,8 +8,12 @@
 # ABTEM_DASK__CHUNK_SIZE="256 MB".
 
 # The device can be 'cpu', 'gpu' (CUDA, via CuPy) or 'mps' -- the experimental
-# Metal backend on Apple silicon, which needs PyTorch (https://pytorch.org)
-# and single precision. PyTorch is only imported once 'mps' is first used.
+# Metal backend on Apple silicon, which needs PyTorch (https://pytorch.org).
+# PyTorch is only imported once 'mps' is first used. Metal holds no float64, so
+# with precision 'float32' the arrays live on the GPU, and with precision
+# 'float64' the data are float64 arrays on the host while the heavy loops (the
+# multislice, the potential, large FFTs) run on the GPU in emulated double
+# precision, ~1e-14 relative accuracy (see emulate-float64 under torch below).
 device: cpu
 # The fft library to use. Options are 'numpy', 'fftw' or 'mkl'
 fft: fftw
@@ -34,7 +38,8 @@ dask:
   # null disables the RMM pool.
   multi-gpu-rmm-pool: null
   # Optional subset of GPUs for the multi-gpu cluster, as a list of device
-  # indices (e.g. [0, 1]) or a comma-separated string (e.g. "0,1").
+  # indices (e.g. [0, 1]), a single index (e.g. 1) or a comma-separated string
+  # (e.g. "0,1").
   # null spans all visible GPUs.
   multi-gpu-devices: null
 cupy:
@@ -64,6 +69,19 @@ torch:
   # backend's tests on any machine). Metal's single-precision rules apply on either. The
   # key is read once, when the backend loads; changing it afterwards has no effect.
   device: mps
+  # Emulated double precision on the Metal GPU (pairs of float32, ~1e-14 relative
+  # accuracy) for the float64 work on the host: this is what the device 'mps'
+  # means with precision 'float64', and this key asks for it with the device
+  # 'cpu'. It does nothing in single precision. The data stay float64 on the
+  # host, and the multislice (also the core-loss one), the potential and the host
+  # float64 FFTs of large arrays (at least 128 x 128 per image, 256 x 256 in all)
+  # run on the GPU, where they can: the Fourier multislice (tilt axes and
+  # frozen-phonon ensembles included) on grids whose sides have no prime factor
+  # above 7 (slower above 2048). Anything else runs on the host, in the same
+  # float64, with a SlowFFTSizeWarning. Like every configuration key, it is read
+  # when the computation runs, so set it around compute(), not only around
+  # building the graph.
+  emulate-float64: false
 mkl:
   # The number of threads to use for mkl
   threads: 2
@@ -84,9 +102,12 @@ grid:
   # Bluestein FFT fallback on GPU and speed up CPU FFTs as well. Rounding is
   # upward only, so a grid derived from a numeric sampling never comes out
   # coarser than requested. gpts given explicitly are never altered.
-  #   'auto'  round only grids abTEM derives on its own (sampling='auto')
-  #   true    additionally round gpts derived from a numeric sampling
-  #   false   never round
+  #   'auto'  round only grids abTEM derives on its own (the grid of a Potential
+  #           from atoms, also when a numeric sampling is its target; not with
+  #           commensurate=False)
+  #   true    additionally round gpts that Grid derives from a numeric sampling
+  #           elsewhere (1 is read as true)
+  #   false   never round (0 is read as false)
   round-to-fast-fft: auto
 warnings:
   # Show the dask warning about the blockwise performance when the number are increased dramatically
@@ -95,7 +116,18 @@ warnings:
   overspecified-grid: true
 potential:
   # Number of slices to build at once during multislice. "auto" = memory-budget-aware.
+  # A number or numeric string is truncated to an integer (2.5 is 2, "4" is 4) and
+  # used when positive. "auto" in any case, and any other value (null, 0, -1, a
+  # typo), chooses the size from the memory budget, the latter with a warning.
   slice-chunk-size: "auto"
+  # The largest sampling [Å] of a Potential (and of the other fields built from
+  # atoms) that is given neither `sampling` nor `gpts`; its grid is chosen
+  # commensurate with the atoms and no coarser than this.
+  sampling: 0.05
+  # The largest slice thickness [Å] of a Potential given neither `slice_thickness`
+  # nor `num_slices`; each atomic plane lies inside its own slice (except a plane on
+  # a cell face, which the face cuts), and no slice is thicker than this.
+  slice-thickness: 1.0
 bloch:
   # How Bloch waves compute the beam amplitudes from the structure matrix.
   #   'eigh'  its eigendecomposition

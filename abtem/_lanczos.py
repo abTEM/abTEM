@@ -21,13 +21,20 @@ def inner(a, b, xp):
     return xp.sum(xp.conj(a) * b, axis=(-2, -1))
 
 
-def _check_propagating(argument: np.ndarray) -> None:
-    if argument.min() <= 0.0:
-        raise NotImplementedError(
-            "The operator has eigenvalues at or below the edge of the propagating "
-            "band (an exceptionally strong potential); lower propagating_cutoff or "
-            "use a finer slicing."
-        )
+_NOT_PROPAGATING_MESSAGE = (
+    "The operator has eigenvalues at or below the edge of the propagating "
+    "band (an exceptionally strong potential); lower propagating_cutoff or "
+    "use a finer slicing."
+)
+
+
+def _check_propagating(argument) -> None:
+    """Refuse eigenvalues outside the propagating band. Eigenvalues on a device are
+    not checked here, which would wait for the device at every iteration: there the
+    function is NaN or infinite beyond the band, and `_lanczos_device` checks that the
+    coefficients are finite with the transfer it makes anyway."""
+    if isinstance(argument, np.ndarray) and argument.min() <= 0.0:
+        raise NotImplementedError(_NOT_PROPAGATING_MESSAGE)
 
 
 def _root(values, k):
@@ -129,9 +136,12 @@ def lanczos_function(
     which is what an iteration costs there. Each is converged to its own entry of
     ``tolerance``, a sequence of ``outputs`` numbers (or one number for all).
 
-    One application of the Hermitian operator ``apply`` per iteration, with full
-    reorthogonalisation (the number of iterations is small). The small tridiagonal
-    matrices are diagonalised on the host, in double precision.
+    One application of the Hermitian operator ``apply`` per iteration. On the host the
+    basis is fully reorthogonalised (the number of iterations is small); on a device
+    the three-term recurrence alone gives the same result to rounding
+    (:func:`_lanczos_device`). The small tridiagonal matrices are diagonalised in
+    double precision, on the host, or with CuPy on the device for a batch of at least
+    32 members.
 
     The iteration stops when the coefficients on the Krylov basis change by less than
     ``tolerance``.
@@ -376,9 +386,19 @@ def _lanczos_device(
                     xp.linalg.norm(difference, axis=2).max(axis=1) / device_tolerances
                 ).max()
             largest_beta = beta_device.max()
+            # the eigenvalues of the device are checked here (see _check_propagating)
+            finite = xp.isfinite(coefficients).all()
             stats = asnumpy(
-                xp.stack([change.astype(np.float64), largest_beta.astype(np.float64)])
+                xp.stack(
+                    [
+                        change.astype(np.float64),
+                        largest_beta.astype(np.float64),
+                        finite.astype(np.float64),
+                    ]
+                )
             )
+            if not stats[2]:
+                raise NotImplementedError(_NOT_PROPAGATING_MESSAGE)
             converged, closed = stats[0] < 1.0, stats[1] < 1e-14
         else:
             host = asnumpy(xp.stack([alpha, beta_device])).astype(np.float64)
