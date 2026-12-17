@@ -3,13 +3,23 @@
 import gc
 import sys
 import types
+import warnings
 import weakref
 
 import ase
 import numpy as np
 import pytest
+from dask.utils import parse_bytes
 
-from utils import devices, requires_gpu, si_cubic_atoms
+from utils import (
+    INSUFFICIENT_DRIVER_ERROR,
+    NO_DEVICE_ERROR,
+    CUDARuntimeErrorStandIn,
+    cupy_cuda_stand_in,
+    devices,
+    requires_gpu,
+    si_cubic_atoms,
+)
 from ase.build import bulk
 
 import abtem
@@ -74,7 +84,8 @@ def _install_fake_cupy(monkeypatch, free, total, pool_used=0, pool_free=0):
         free_bytes=lambda: pool_free,
     )
     fake.cuda = types.SimpleNamespace(
-        Device=lambda: types.SimpleNamespace(mem_info=(free, total))
+        Device=lambda: types.SimpleNamespace(mem_info=(free, total)),
+        runtime=cupy_cuda_stand_in(lambda: 1).runtime,
     )
     monkeypatch.setitem(sys.modules, "cupy", fake)
 
@@ -88,6 +99,44 @@ class TestEstimatePotentialChunkSize:
 
         with config.set({"potential.slice-chunk-size": 7}):
             assert estimate_potential_chunk_size((64, 64)) == 7
+
+    @pytest.mark.parametrize(
+        "value, expected", [("4", 4), (" 4 ", 4), (2.5, 2)], ids=repr
+    )
+    def test_config_takes_numbers_and_numeric_strings(self, value, expected):
+        """Config values from the environment are strings; ``int`` truncates floats."""
+        from abtem.core import config
+
+        with config.set({"potential.slice-chunk-size": value}):
+            assert estimate_potential_chunk_size((64, 64), device="cpu") == expected
+
+    @pytest.mark.parametrize("value", ["auto", "AUTO", "Auto"])
+    def test_auto_in_any_case_estimates_without_a_warning(self, value):
+        """Device-independent: the setting is parsed before the device is used."""
+        from abtem.core import config
+
+        with config.set({"potential.slice-chunk-size": "auto"}):
+            expected = estimate_potential_chunk_size((64, 64), device="cpu")
+        with config.set({"potential.slice-chunk-size": value}):
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                assert estimate_potential_chunk_size((64, 64), device="cpu") == expected
+
+    @pytest.mark.parametrize(
+        "value", [None, 0, -1, False, 0.5, float("inf"), "abc", "", [2]], ids=repr
+    )
+    def test_invalid_config_values_estimate_like_auto_with_a_warning(self, value):
+        """Device-independent: the setting is parsed before the device is used."""
+        from abtem.core import config
+
+        with config.set({"potential.slice-chunk-size": "auto"}):
+            expected = estimate_potential_chunk_size((64, 64), device="cpu")
+        with config.set({"potential.slice-chunk-size": value}):
+            with pytest.warns(
+                UserWarning, match="potential.slice-chunk-size"
+            ) as record:
+                assert estimate_potential_chunk_size((64, 64), device="cpu") == expected
+        assert repr(value) in str(record[0].message)
 
     def test_cpu_returns_positive_int(self):
         assert estimate_potential_chunk_size((64, 64), device="cpu") >= 1
@@ -213,6 +262,79 @@ class TestEstimateScanBatchSize:
 
     def test_cpu_falls_back_to_chunk_size(self):
         assert estimate_scan_batch_size((2048, 2048), np.complex128, "cpu") >= 1
+
+
+def _install_cupy_with_device_count(monkeypatch, get_device_count, mem_info=None):
+    """Install a cupy stand-in whose device count comes from ``get_device_count``
+    and whose ``Device().mem_info`` is ``mem_info`` (a callable) or raises."""
+
+    class Device:
+        @property
+        def mem_info(self):
+            if mem_info is None:
+                raise AssertionError("memory probed on a machine without a device")
+            return mem_info()
+
+    fake = types.ModuleType("cupy")
+    fake.get_default_memory_pool = lambda: types.SimpleNamespace(
+        used_bytes=lambda: 0, free_bytes=lambda: 0
+    )
+    fake.cuda = cupy_cuda_stand_in(get_device_count)
+    fake.cuda.Device = Device
+    monkeypatch.setitem(sys.modules, "cupy", fake)
+
+
+_ESTIMATORS = [
+    lambda: estimate_scan_batch_size((480, 512), np.complex64, "gpu"),
+    lambda: estimate_potential_chunk_size((480, 512), "gpu", np.dtype(np.float32)),
+]
+
+
+class TestMemoryProbeErrors:
+    """The device estimators raise what CuPy raises, except when there is no device
+    to ask."""
+
+    @pytest.mark.parametrize("estimate", _ESTIMATORS, ids=["scan batch", "potential"])
+    def test_a_failing_device_count_raises_every_time(self, monkeypatch, estimate):
+        """CuPy's ``is_available()`` would answer False from the second call on."""
+
+        def failing_count():
+            raise CUDARuntimeErrorStandIn(*INSUFFICIENT_DRIVER_ERROR)
+
+        _install_cupy_with_device_count(monkeypatch, failing_count)
+        for _ in range(2):
+            with pytest.raises(CUDARuntimeErrorStandIn, match="InsufficientDriver"):
+                estimate()
+
+    @pytest.mark.parametrize("estimate", _ESTIMATORS, ids=["scan batch", "potential"])
+    def test_a_failing_memory_probe_raises(self, monkeypatch, estimate):
+        def failing_mem_info():
+            raise CUDARuntimeErrorStandIn(
+                700, "cudaErrorIllegalAddress: an illegal memory access"
+            )
+
+        _install_cupy_with_device_count(monkeypatch, lambda: 1, failing_mem_info)
+        with pytest.raises(CUDARuntimeErrorStandIn, match="IllegalAddress"):
+            estimate()
+
+    @pytest.mark.parametrize("no_device", ["missing", "no device"])
+    def test_without_a_device_the_configured_chunk_size_is_used(
+        self, monkeypatch, no_device
+    ):
+        if no_device == "missing":
+            monkeypatch.setitem(sys.modules, "cupy", None)
+        else:
+
+            def no_device_count():
+                raise CUDARuntimeErrorStandIn(*NO_DEVICE_ERROR)
+
+            _install_cupy_with_device_count(monkeypatch, no_device_count)
+        configured = parse_bytes(abtem.config.get("dask.chunk-size-gpu"))
+
+        scan_batch, potential_chunk = (estimate() for estimate in _ESTIMATORS)
+
+        assert scan_batch == configured // (480 * 512 * 8)
+        assert potential_chunk == min(4096, configured // (480 * 512 * 4 * 2))
 
 
 class TestChunkedSlicesCorrectness:
@@ -381,6 +503,33 @@ class TestMultisliceWithChunking:
 
         assert np.allclose(ref.array, result.array)
 
+    @devices
+    @pytest.mark.parametrize("lazy", [False, True], ids=["eager", "lazy"])
+    @pytest.mark.parametrize("value", [None, -1], ids=repr)
+    def test_multislice_with_an_invalid_slice_chunk_size_matches_auto(
+        self, value, lazy, device
+    ):
+        """An invalid ``potential.slice-chunk-size`` chooses the size as "auto" does."""
+        atoms = bulk("Si", cubic=True) * (1, 1, 2)
+        potential = Potential(atoms, sampling=0.2, commensurate=False, device=device)
+
+        def exit_wave():
+            return (
+                PlaneWave(energy=100e3, device=device)
+                .multislice(potential, lazy=lazy)
+                .compute()
+                .array
+            )
+
+        expected = asnumpy(exit_wave())
+        with abtem.config.set({"potential.slice-chunk-size": value}):
+            with pytest.warns(UserWarning, match="potential.slice-chunk-size"):
+                result = asnumpy(exit_wave())
+
+        np.testing.assert_allclose(
+            result, expected, rtol=0, atol=1e-6 * np.abs(expected).max()
+        )
+
 
 class TestDiskMeshgridIter:
     """Verify that disk_meshgrid_iter produces the same indices as disk_meshgrid."""
@@ -493,7 +642,7 @@ def _frozen_phonon_crystal(
     unit = Potential(
         abtem.FrozenPhonons(atoms, num_configs, sigmas=0.1, seed=unit_seed),
         gpts=(16, 16),
-        slice_thickness=atoms.cell[2, 2] / 4,  # 4 slices per unit
+        num_slices=4,  # 4 slices per unit
         projection=projection,
         device=device,
     )
@@ -612,11 +761,11 @@ class TestCrystalPotentialChunking:
     def test_crystal_matches_explicit_supercell(self):
         """CrystalPotential multislice result must match an explicit supercell Potential."""
         atoms_unit = si_cubic_atoms()
-        unit = Potential(atoms_unit, gpts=(32, 32), slice_thickness=2.0)
+        unit = Potential(atoms_unit, gpts=(32, 32), num_slices=3)
         crys = CrystalPotential(unit, repetitions=(2, 2, 3))
 
         atoms_full = si_cubic_atoms() * (2, 2, 3)
-        full = Potential(atoms_full, gpts=(64, 64), slice_thickness=2.0)
+        full = Potential(atoms_full, gpts=(64, 64), num_slices=9)
 
         waves = PlaneWave(energy=200e3, gpts=crys.gpts)
         waves.grid.match(crys)
@@ -1381,7 +1530,7 @@ class TestCrystalPotentialChunking:
         held = crystal._member_pools = (
             crystal._build_member_pool(
                 crystal.potential_unit,
-                crystal._n_lateral_tiles,
+                crystal._min_pool_size,
                 7,
                 crystal._surface_repetitions,
             ),
@@ -2002,7 +2151,7 @@ class TestAutoChunkSizeCountsTheComponentAxis:
     @pytest.mark.parametrize("builder", [MagneticField, VectorPotential])
     def test_field_builder_and_array(self, builder, monkeypatch):
         shapes = self._record_estimates(monkeypatch)
-        field = builder(_fe_atoms_with_moments(), gpts=(16, 20), slice_thickness=1.5)
+        field = builder(_fe_atoms_with_moments(), gpts=(16, 20), num_slices=4)
         built = field.build()
 
         assert field.base_shape[1:] == built.base_shape[1:] == (3, 16, 20)
@@ -2069,7 +2218,7 @@ class TestAutoChunkSizeCountsTheEnsembleAxis:
             phonons = FrozenPhonons(
                 bulk("Si", cubic=True), num_configurations, sigmas=0.05, seed=3
             )
-            builder = Potential(phonons, gpts=(16, 20), slice_thickness=0.34)
+            builder = Potential(phonons, gpts=(16, 20), num_slices=16)
             return [len(c) for c in builder.generate_chunked_slices()]
 
         assert max(chunk_lengths(1)) == 8
@@ -2160,7 +2309,7 @@ class TestAtomBasedFieldsWithFrozenPhonons:
         phonons = FrozenPhonons(
             _fe_atoms_with_moments(), 2, sigmas=0.05, seed=3
         )
-        return cls(phonons, gpts=(16, 20), slice_thickness=1.5, exit_planes=2)
+        return cls(phonons, gpts=(16, 20), num_slices=4, exit_planes=2)
 
     def test_built_array_iterates_and_chunks_its_first_member(self, cls):
         full = self._field(cls).build()
