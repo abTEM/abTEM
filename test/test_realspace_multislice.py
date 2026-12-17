@@ -21,7 +21,7 @@ from abtem.finite_difference import (
     full_series,
     propagator_taylor_series,
 )
-from abtem.multislice import FourierMultislice, RealSpaceMultislice
+from abtem.multislice import FourierMultislice, LanczosMultislice, RealSpaceMultislice
 
 # Suppress Numba performance warnings during tests; the series of the full operator is
 # deprecated (and tested here until it is removed)
@@ -410,6 +410,21 @@ class TestDetectors:
         # Should return a list of measurements
         assert isinstance(results, list)
         assert len(results) == 2
+
+
+# the algorithms that reflect, for the tests of the entry points: the deprecated series
+# of the full operator, and LanczosMultislice, which needs the finite projection
+REFLECTING = pytest.mark.parametrize("reflecting", ["series", "lanczos"])
+
+
+def _reflecting_algorithm(reflecting):
+    if reflecting == "lanczos":
+        return LanczosMultislice()
+    return RealSpaceMultislice(expansion_scope="full")
+
+
+def _projection(reflecting):
+    return "finite" if reflecting == "lanczos" else "infinite"
 
 
 def _random_slices(exit_planes):
@@ -835,10 +850,11 @@ class TestBackscattering:
             atol=1e-12,
         )
 
+    @REFLECTING
     @pytest.mark.parametrize("device", ["cpu", gpu])
     @pytest.mark.parametrize("frozen_phonons", [False, True])
     def test_a_reflected_annular_scan_is_lazy_as_it_is_eager(
-        self, frozen_phonons, device
+        self, frozen_phonons, device, reflecting
     ):
         # the reflected output drops the exit-plane axis and the wave's own axes
         atoms = ase.build.bulk("Si", cubic=True)
@@ -850,10 +866,14 @@ class TestBackscattering:
         ]
         # three positions: no scan axis has the size of the two configurations
         scan = abtem.GridScan(start=(0, 0), end=(2, 2), gpts=(3, 1))
-        algorithm = RealSpaceMultislice(expansion_scope="full")
+        algorithm = _reflecting_algorithm(reflecting)
         with abtem.config.set({"device": device}):
             potential = abtem.Potential(
-                atoms, gpts=(24, 20), num_slices=3, exit_planes=1
+                atoms,
+                gpts=(24, 20),
+                num_slices=3,
+                exit_planes=1,
+                projection=_projection(reflecting),
             )
             probe = abtem.Probe(energy=100e3, semiangle_cutoff=20)
             kwargs = dict(scan=scan, detectors=detectors, algorithm=algorithm)
@@ -871,9 +891,12 @@ class TestBackscattering:
                     to_host_array(computed.array), to_host_array(e.array), rtol=1e-5
                 )
 
+    @REFLECTING
     @pytest.mark.parametrize("device", ["cpu", gpu])
     @pytest.mark.parametrize("scanned", [False, True], ids=["plane-wave", "scan"])
-    def test_an_energy_ensemble_is_its_energies_one_by_one(self, scanned, device):
+    def test_an_energy_ensemble_is_its_energies_one_by_one(
+        self, scanned, device, reflecting
+    ):
         # An eager run restacks the energies after the axes each output keeps, and
         # a reflected output has no exit-plane axis.
         from abtem.core.axes import EnergyAxis
@@ -891,7 +914,7 @@ class TestBackscattering:
         def run(energy, lazy):
             kwargs = dict(
                 detectors=detectors,
-                algorithm=RealSpaceMultislice(expansion_scope="full"),
+                algorithm=_reflecting_algorithm(reflecting),
                 lazy=lazy,
             )
             with abtem.config.set({"device": device}):
@@ -1007,10 +1030,16 @@ class TestBackscattering:
 
 
 def _multislice_arrays(
-    potential, lazy, scan=None, backscattered=True, potential_chunk_size="auto"
+    potential,
+    lazy,
+    scan=None,
+    backscattered=True,
+    potential_chunk_size="auto",
+    reflecting="series",
 ):
-    """The arrays of a full-expansion real-space multislice: the transmitted
-    waves, and with `backscattered` also the wave reflected at the entrance."""
+    """The arrays of a multislice with an algorithm that reflects (`reflecting`, as
+    `REFLECTING`): the transmitted waves, and with `backscattered` also the wave
+    reflected at the entrance."""
     detectors = [abtem.WavesDetector()]
     if backscattered:
         detectors.append(abtem.WavesDetector(reflected=True))
@@ -1018,7 +1047,7 @@ def _multislice_arrays(
         lazy=lazy,
         detectors=detectors,
         potential_chunk_size=potential_chunk_size,
-        algorithm=RealSpaceMultislice(expansion_scope="full"),
+        algorithm=_reflecting_algorithm(reflecting),
     )
     return _computed(potential, kwargs, scan, backscattered, lazy)
 
@@ -1073,19 +1102,28 @@ class TestBackscatteringEnsemble:
             for lazy, device in ((False, "cpu"), (False, gpu), (True, "cpu"))
         ],
     )
-    def test_frozen_phonons(self, num_configs, slices_per_cell, scan, lazy, device):
+    @REFLECTING
+    def test_frozen_phonons(
+        self, num_configs, slices_per_cell, scan, lazy, device, reflecting
+    ):
         atoms = ase.build.bulk("Si", cubic=True)
         frozen_phonons = abtem.FrozenPhonons(atoms, num_configs, sigmas=0.1, seed=1)
-        kwargs = dict(gpts=(24, 20), num_slices=slices_per_cell, exit_planes=1)
+        kwargs = dict(
+            gpts=(24, 20),
+            num_slices=slices_per_cell,
+            exit_planes=1,
+            projection=_projection(reflecting),
+        )
+
+        def arrays(potential, lazy):
+            return _multislice_arrays(potential, lazy, scan, reflecting=reflecting)
 
         with abtem.config.set({"device": device}):
             members = [
-                _multislice_arrays(abtem.Potential(config, **kwargs), False, scan)
+                arrays(abtem.Potential(config, **kwargs), False)
                 for config in frozen_phonons
             ]
-            result = _multislice_arrays(
-                abtem.Potential(frozen_phonons, **kwargs), lazy, scan
-            )
+            result = arrays(abtem.Potential(frozen_phonons, **kwargs), lazy)
 
         for i, output in enumerate(result):
             expected = np.stack([member[i] for member in members])
@@ -1158,11 +1196,11 @@ class TestBackscatteringEnsemble:
             np.testing.assert_allclose(l, e, rtol=0, atol=1e-5 * np.abs(e).max())
 
 
-def _full_expansion_potentials():
+def _full_expansion_potentials(projection="infinite"):
     atoms = ase.build.bulk("Si", cubic=True)
     # three equal slices per cell (a single configuration given a slice thickness
     # is sliced at its atomic planes)
-    grid = dict(gpts=(24, 20))
+    grid = dict(gpts=(24, 20), projection=projection)
 
     def displaced(atoms):
         return list(abtem.FrozenPhonons(atoms, 1, sigmas=0.1, seed=1))[0]
@@ -1202,10 +1240,11 @@ class TestFullExpansionChunking:
             for lazy in ((False, True) if name == "potential" else (False,))
         ],
     )
+    @REFLECTING
     def test_independent_of_the_potential_chunk_size(
-        self, name, backscattered, lazy, device
+        self, name, backscattered, lazy, device, reflecting
     ):
-        make = _full_expansion_potentials()[name]
+        make = _full_expansion_potentials(_projection(reflecting))[name]
 
         def arrays(chunk_size):
             with abtem.config.set({"device": device}):
@@ -1214,6 +1253,7 @@ class TestFullExpansionChunking:
                     lazy,
                     backscattered=backscattered,
                     potential_chunk_size=chunk_size,
+                    reflecting=reflecting,
                 )
 
         expected = arrays(6)
