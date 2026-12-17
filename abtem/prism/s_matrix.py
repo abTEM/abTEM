@@ -6081,6 +6081,9 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
             detect on the coarser PRISM-cell grid. At ``interpolation > 1`` the
             two grids quantize detector edges differently. Results can then
             differ by a few percent when an edge lies on the bright-field disk edge.
+            The beam-basis backend needs an S-matrix that is not downsampled
+            (``SMatrix(..., downsample=False)``); with the default
+            ``downsample="cutoff"`` it raises a ``NotImplementedError`` when called.
             The single-channel beam-basis reduction (``double_channel=False``) raises
             a ``NotImplementedError`` for a ``WavesDetector``, a ``PixelatedDetector``
             in real space and a ``PixelatedDetector`` with ``margin`` or
@@ -6154,8 +6157,13 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
             # Checked here as well as in the driver, so that a lazy scan fails
             # now rather than when it is computed.
             _check_beam_basis_options(
-                double_channel, partitions_s1, partitions_s2, n_angular,
-                collection_angle, focal_backprop,
+                self,
+                double_channel,
+                partitions_s1,
+                partitions_s2,
+                n_angular,
+                collection_angle,
+                focal_backprop,
             )
 
         if scan is None:
