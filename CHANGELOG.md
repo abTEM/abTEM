@@ -167,6 +167,10 @@ Performance:
   chunks of `atoms_per_chunk` (default 256) atoms that bound the peak memory, instead of one exponential over the
   whole grid per atom; values agree to floating-point precision
   ([PR #282](https://github.com/abTEM/abTEM/pull/282))
+- Finite projections of potentials on skewed cells (`non_orthogonal=True` or a hexagonal cell) are built on a CUDA
+  device by a native kernel, `interpolate_radial_functions_skew`, instead of on the host and copied to the
+  device; atoms are launched in blocks of 65535 (the CUDA grid limit), and the result agrees with the host build
+  within rounding ([PR #609](https://github.com/abTEM/abTEM/pull/609))
 
 Documentation:
 

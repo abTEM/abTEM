@@ -17,6 +17,7 @@ from utils import (
     gpu,
     ignore_strain_warning,
     plane_rotation_by_hand,
+    requires_gpu,
     rotated_by_hand,
     si_cubic_atoms,
     si_diamond_atoms,
@@ -675,9 +676,10 @@ def test_potential_auto_detects_non_orthogonal():
 @devices
 @pytest.mark.parametrize("lazy", [False, True])
 def test_skew_finite_potential_built_on_a_device_matches_the_cpu_build(lazy, device):
-    # The skewed finite projection is stamped on the host and copied to the
-    # device, so the device build is the CPU build to rounding. B and N carry
-    # two integral tables; the repetitions put several atoms of each in a slice.
+    # On CUDA the skewed finite projection is stamped by its own kernel (#599),
+    # on torch/Metal on the host and copied to the device; either way the device
+    # build is the CPU build to rounding. B and N carry two integral tables; the
+    # repetitions put several atoms of each in a slice.
     atoms = graphene(formula="BN", a=2.5, vacuum=2.0) * (2, 1, 1)
     atoms.pbc = True
     kwargs = dict(gpts=(50, 25), slice_thickness=1.0, projection="finite")
@@ -690,6 +692,275 @@ def test_skew_finite_potential_built_on_a_device_matches_the_cpu_build(lazy, dev
     np.testing.assert_allclose(
         asnumpy(built.array), expected, rtol=0, atol=1e-6 * scale
     )
+
+
+def _skew_stamps_on_the_cpu_and_with_cuda(
+    dtype, gpts, cell, positions, rng, chunk_size=None, radius=12
+):
+    """The numba skew kernel and the CUDA skew kernel on the same input: the
+    (expected, result) arrays, the CUDA one with the sorted disk streamed in
+    chunks of ``chunk_size`` pixels, when given."""
+    import cupy as cp
+
+    from abtem.core._cuda import interpolate_radial_functions_skew as cuda_kernel
+    from abtem.integrals import interpolate_radial_functions_skew as cpu_kernel
+
+    n_atoms = len(positions)
+    sampling_vectors = np.stack([cell[0] / gpts[0], cell[1] / gpts[1]])
+    inv_jacobian = np.linalg.inv(sampling_vectors.T)
+
+    positions = np.asarray(positions).astype(dtype)
+    radial_gpts = np.geomspace(0.01, 2.0, 60).astype(dtype)
+    radial_functions = (
+        np.exp(-radial_gpts[None] * rng.uniform(1, 3, (n_atoms, 1)))
+    ).astype(dtype)
+    radial_derivative = np.zeros_like(radial_functions)
+    radial_derivative[:, :-1] = np.diff(radial_functions, axis=1) / np.diff(
+        radial_gpts
+    )
+
+    disk = disk_meshgrid(radius)
+    radii = np.linalg.norm(
+        disk[:, :1] * sampling_vectors[0] + disk[:, 1:] * sampling_vectors[1], axis=1
+    )
+    order = np.argsort(radii)
+    disk = np.ascontiguousarray(disk[order])
+    disk_counts = np.searchsorted(radii[order], rng.uniform(0.5, 2.2, n_atoms))
+
+    expected = np.zeros(gpts, dtype=dtype)
+    cpu_kernel(
+        expected, positions, disk, disk_counts, sampling_vectors, inv_jacobian,
+        radial_gpts, radial_functions, radial_derivative,
+    )
+
+    result = cp.zeros(gpts, dtype=dtype)
+    kwargs = dict(
+        array=result,
+        positions=cp.asarray(positions),
+        disk_counts=cp.asarray(disk_counts),
+        sampling_vectors=sampling_vectors,
+        inv_jacobian=inv_jacobian,
+        radial_gpts=cp.asarray(radial_gpts),
+        radial_functions=cp.asarray(radial_functions),
+        radial_derivative=cp.asarray(radial_derivative),
+    )
+    if chunk_size is None:
+        cuda_kernel(disk_indices=cp.asarray(disk), **kwargs)
+    else:
+        for start in range(0, int(disk_counts.max()), chunk_size):
+            chunk = cp.asarray(disk[start : start + chunk_size])
+            cuda_kernel(disk_indices=chunk, chunk_offset=start, **kwargs)
+
+    assert result.dtype == dtype
+    return expected, cp.asnumpy(result)
+
+
+def _assert_stamps_agree(result, expected, dtype):
+    # The two kernels differ in rounding only: the numba one computes the
+    # geometry in float64, the CUDA one in the slice precision (with the fused
+    # multiply-adds nvcc emits), so a distance at a bin edge of the radial grid
+    # can fall in the neighbouring bin, a few eps of the maximum.
+    scale = np.abs(expected).max()
+    assert scale > 0
+    np.testing.assert_allclose(
+        result, expected, rtol=0, atol=50 * np.finfo(dtype).eps * scale
+    )
+
+
+def _skew_cell(angle, length=10.0):
+    angle = np.deg2rad(angle)
+    return length * np.array([[1.0, 0.0], [np.cos(angle), np.sin(angle)]])
+
+
+@requires_gpu
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+@pytest.mark.parametrize("chunk_size", [None, 37])
+def test_cuda_skew_kernel_matches_the_cpu_skew_kernel(precision, chunk_size):
+    # The native CUDA kernel of #599 against the numba kernel it follows, on a
+    # hexagonal grid with atoms anywhere in and just outside the cell, a
+    # per-atom truncation and, with chunk_size, the sorted disk streamed in
+    # chunks with their global offset.
+    dtype = np.dtype(precision)
+    rng = np.random.default_rng(5)
+    gpts = (48, 40)
+    cell = np.array([[2.5 * 4, 0.0], [-1.25 * 4, 2.5 * 4 * np.sqrt(3) / 2]])
+    positions = (rng.random((7, 2)) * 1.1 - 0.05) @ cell
+
+    expected, result = _skew_stamps_on_the_cpu_and_with_cuda(
+        dtype, gpts, cell, positions, rng, chunk_size
+    )
+    _assert_stamps_agree(result, expected, dtype)
+
+
+@requires_gpu
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+@pytest.mark.parametrize("angle", [20, 90, 160])
+def test_cuda_skew_kernel_matches_the_cpu_at_extreme_angles_and_far_atoms(
+    precision, angle
+):
+    # Acute and obtuse cells, where the ellipse of the cutoff disk in pixel
+    # space is most elongated, with atoms up to a fifth of a cell outside it on
+    # every side: their fractional coordinates are negative or beyond the grid
+    # and the bounds test of the kernel clips the stamp.
+    dtype = np.dtype(precision)
+    rng = np.random.default_rng(angle)
+    gpts = (48, 40)
+    cell = _skew_cell(angle)
+    positions = (rng.random((12, 2)) * 1.4 - 0.2) @ cell
+
+    expected, result = _skew_stamps_on_the_cpu_and_with_cuda(
+        dtype, gpts, cell, positions, rng
+    )
+    _assert_stamps_agree(result, expected, dtype)
+
+
+@requires_gpu
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+@pytest.mark.parametrize("chunk_size", [None, 37])
+def test_cuda_skew_kernel_rounds_atoms_at_pixel_midpoints_to_even(
+    precision, chunk_size
+):
+    # An atom whose fractional pixel coordinate is exactly k + 1/2 sits on a
+    # tie, and the kernel must pick the pixel the numba kernel (round half to
+    # even) picks: the other choice moves the whole stamp by a pixel, a 6%
+    # difference. The cell is dyadic, a1 = (1/8, 0), a2 = (1/16, 1/8), with
+    # inv_jacobian = [[8, -4], [0, 8]], so the coordinates are exact in float32
+    # and float64 and the tie is a tie on the device too.
+    dtype = np.dtype(precision)
+    rng = np.random.default_rng(3)
+    gpts = (32, 32)
+    cell = np.array([[4.0, 0.0], [2.0, 4.0]])
+    positions = []
+    for m in (-0.5, 0.5, 1.5, 2.5, 3.5):  # fractional coordinate along a2
+        for k in (-0.5, 0.5, 1.5, 2.5, 7.5):  # along a1
+            y = m / 8
+            positions.append(((k + 4 * y) / 8, y))
+
+    expected, result = _skew_stamps_on_the_cpu_and_with_cuda(
+        dtype, gpts, cell, positions, rng, chunk_size, radius=10
+    )
+    _assert_stamps_agree(result, expected, dtype)
+
+
+@requires_gpu
+@pytest.mark.parametrize("kernel", ["radial", "radial_skew"])
+def test_cuda_kernel_init_publishes_f64_before_the_f32_sentinel(monkeypatch, kernel):
+    # The init functions test the f32 kernel for None to skip the compilation, so
+    # a thread that finds it set must also find f64: f64 is published first. The
+    # fake module records, when f64 is fetched, whether f32 is already published
+    # (the order of the fetches is that of the assignments).
+    from types import SimpleNamespace
+
+    import abtem.core._cuda as cuda
+
+    names = f"_interpolate_{kernel}_f32", f"_interpolate_{kernel}_f64"
+    init = getattr(cuda, f"_init_interpolate_{kernel}_kernels")
+    f32_published_when_f64_is_fetched = []
+
+    class FakeModule:
+        def __init__(self, code):
+            pass
+
+        def get_function(self, name):
+            if name.endswith("f64"):
+                f32_published_when_f64_is_fetched.append(
+                    getattr(cuda, names[0]) is not None
+                )
+            return object()
+
+    monkeypatch.setattr(cuda, "cp", SimpleNamespace(RawModule=FakeModule))
+    for name in names:
+        monkeypatch.setattr(cuda, name, None)
+
+    init()
+
+    assert f32_published_when_f64_is_fetched == [False]
+    assert all(getattr(cuda, name) is not None for name in names)
+
+
+@requires_gpu
+def test_the_native_skew_cuda_kernel_switch_selects_the_kernel(
+    monkeypatch,
+):
+    # Off, a skewed finite projection is built on the host and copied (the native
+    # launcher is not called) and agrees with the native build within float32
+    # rounding.
+    import abtem.integrals as integrals
+
+    atoms = Atoms(
+        "C2",
+        positions=[[0.3, 0.2, 0.5], [1.1, 0.9, 0.8]],
+        cell=[[4.0, 0.0, 0.0], [1.5, 3.0, 0.0], [0.0, 0.0, 2.0]],
+        pbc=True,
+    )
+    launches = []
+    native = integrals.interpolate_radial_functions_skew_cuda
+
+    def counting(*args, **kwargs):
+        launches.append(1)
+        return native(*args, **kwargs)
+
+    monkeypatch.setattr(integrals, "interpolate_radial_functions_skew_cuda", counting)
+
+    arrays = {}
+    for switch in (True, False):
+        monkeypatch.setattr(integrals, "_NATIVE_SKEW_CUDA_KERNEL", switch)
+        launches.clear()
+        potential = Potential(
+            atoms,
+            gpts=(40, 32),
+            slice_thickness=2.0,
+            projection="finite",
+            non_orthogonal=True,
+            device="gpu",
+        ).build(lazy=False)
+        arrays[switch] = asnumpy(potential.array)
+        assert bool(launches) is switch
+
+    scale = np.abs(arrays[False]).max()
+    assert scale > 0
+    assert np.abs(arrays[True] - arrays[False]).max() < 1e-4 * scale
+
+
+@requires_gpu
+def test_cuda_skew_kernel_launches_more_atoms_than_the_grid_limit_in_blocks(
+    monkeypatch,
+):
+    # The atoms are launched along gridDim.y (at most 65535); the launcher
+    # splits larger slices into blocks. Lowering the limit to 3 makes 7 atoms
+    # take three launches of 3, 3 and 1 atoms, the default limit one launch of
+    # all 7, and either way the result is the numba kernel's. The launches are
+    # counted by wrapping the compiled kernels, since a launcher that did not
+    # split would pass the comparison on its own, 7 atoms fitting in one launch.
+    import abtem.core._cuda as cuda
+
+    cuda._init_interpolate_radial_skew_kernels()  # compile, then wrap below
+    atoms_per_launch = []
+
+    def counting(kernel):
+        def launch(grid, *args, **kwargs):
+            atoms_per_launch.append(grid[1])
+            return kernel(grid, *args, **kwargs)
+
+        return launch
+
+    for name in ("_interpolate_radial_skew_f32", "_interpolate_radial_skew_f64"):
+        monkeypatch.setattr(cuda, name, counting(getattr(cuda, name)))
+
+    dtype = np.dtype("float32")
+    cell = _skew_cell(60)
+    n_atoms = 7
+    for limit, expected_launches in ((cuda._MAX_ATOMS_PER_LAUNCH, [7]), (3, [3, 3, 1])):
+        monkeypatch.setattr(cuda, "_MAX_ATOMS_PER_LAUNCH", limit)
+        atoms_per_launch.clear()
+        rng = np.random.default_rng(11)
+        positions = (rng.random((n_atoms, 2)) * 1.1 - 0.05) @ cell
+
+        expected, result = _skew_stamps_on_the_cpu_and_with_cuda(
+            dtype, (48, 40), cell, positions, rng
+        )
+        assert atoms_per_launch == expected_launches, f"limit {limit}"
+        _assert_stamps_agree(result, expected, dtype)
 
 
 def test_tilted_c_axis_matches_orthogonal_supercell():
