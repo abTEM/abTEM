@@ -18,8 +18,7 @@ Features:
   and needs no `exit_planes=1`, but a block of waves keeps the wave backscattered at every slice. The automatic
   `max_batch` of `Probe.multislice`, `Probe.scan` and `PlaneWave.multislice` counts it; a lazy `Waves` array keeps its
   chunks, and an eager run keeps it for all its waves at once. It needs a multislice algorithm that reflects
-  (`LanczosMultislice`, or the deprecated `RealSpaceMultislice(expansion_scope="full")`), and is refused elsewhere
-  (PRISM, the core-loss multislice)
+  (`LanczosMultislice`), and is refused elsewhere (PRISM, the core-loss multislice)
   ([PR #686](https://github.com/abTEM/abTEM/pull/686)). A face of the specimen reflects only if the potential has a
   vacuum slice on that side, so the reflected wave needs at least one vacuum slice before and one after the specimen
   ([PR #690](https://github.com/abTEM/abTEM/pull/690)).
@@ -68,6 +67,15 @@ Deprecated (removed in 1.2):
   about an argument that was not given. An unknown `expansion_scope` now raises, and so does
   `FourierMultislice(expansion_scope="full")`, which failed when the multislice ran
   ([PR #686](https://github.com/abTEM/abTEM/pull/686)).
+
+Removed (deprecated by [PR #686](https://github.com/abTEM/abTEM/pull/686) above):
+
+- `return_backscattered`: use a detector with `reflected=True`, e.g. `WavesDetector(reflected=True)`.
+- `RealSpaceMultislice(expansion_scope="full")`, the series of the full operator: use `LanczosMultislice`, which
+  evaluates that operator exactly.
+- The `expansion_scope` argument of `RealSpaceMultislice` and `FourierMultislice`. Passing it raises a `TypeError`;
+  the arguments after `order` move up one place when given by position
+  ([PR #698](https://github.com/abTEM/abTEM/pull/698)).
 
 Bugfixes:
 
