@@ -1880,9 +1880,9 @@ class Waves(BaseWaves, ArrayObject):
 
     @contextlib.contextmanager
     def _share_diffraction_pattern_fft(self, renormalize: bool = True):
-        """Precompute this waves object's diffraction-pattern FFT once and
-        share it with every ``detector.detect(self)`` call made inside this
-        block, instead of each detector computing its own (see
+        """Compute this waves object's diffraction-pattern FFT once, on the
+        first read, and share it with every ``detector.detect(self)`` call made
+        inside this block, instead of each detector computing its own (see
         ``abtem.core.fft.share_diffraction_pattern_fft``).
 
         Wrap exactly a loop over several detectors that are known, by
@@ -2015,7 +2015,7 @@ class Waves(BaseWaves, ArrayObject):
                 meta=xp.array((), dtype=dtype),
             )
         else:
-            # Reuse the FFT precomputed for this exact ``self`` by an
+            # Reuse the FFT shared for this exact ``self`` by an
             # enclosing ``share_diffraction_pattern_fft(self, ...)`` (see
             # abtem.core.fft), if one is active -- e.g. another detector
             # evaluated against the same waves in the same detection pass.

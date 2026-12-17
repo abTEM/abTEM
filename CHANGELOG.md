@@ -105,6 +105,39 @@ Bugfixes:
   GPU 1 and `0` on GPU 0; `1` raised a `TypeError` and `0` was ignored, spanning every GPU. `false` no longer spans
   every GPU either: it reaches dask-cuda's own error about `CUDA_VISIBLE_DEVICES`
   ([PR #734](https://github.com/abTEM/abTEM/pull/734))
+- A built `CrystalPotential` that corrects its surfaces (a `PotentialArray` from `build()`) is marked with the
+  metadata key `slab_surfaces`, and using it as the unit of a `CrystalPotential` stacked along z, or tiling it along
+  z with `PotentialArray.tile`, raises the `ValueError` that the unbuilt chain raises, instead of putting the
+  surfaces of a slab at every junction. This resolves the corresponding known issue of 1.1.0. `PotentialArray.tile`
+  keeps the metadata, so a laterally tiled build is still marked. So is a slice range of the build (`built[i:j]`),
+  conservatively even an interior range without a surface slice, which raises when stacked or tiled along z; pass
+  `correct_surfaces=False` to the crystal for such a stack. Tiling it laterally, and stacking a build made with
+  `correct_surfaces=False`, are allowed as before
+- `dask.sizeof.sizeof` of an object array counts a broadcast view by its base, as dask does for numpy arrays, and an
+  object that several elements reference once, as dask does for pandas object columns: an array of more than 100
+  elements is weighed from a random sample of 100, an element seen once in it standing for its share of the array,
+  so that distinct objects among a repeated filler such as `None` are still scaled up to the array, and one seen
+  several times for itself. A heavy object held by only a few slots can still be missed by the sample, with
+  probability about (1 - m / n)^100 for m of n slots, and the estimate then falls short.
+  Counted per element, one 10 kB string referenced 1000 times weighed 10 MB, which misled the spill and rebalance
+  decisions of any dask computation in the process, abTEM's or not. The size of abTEM's wrapped payloads is unchanged
+- A multislice that detects only `WavesDetector` no longer computes a diffraction-pattern FFT for every detected exit
+  plane (13 FFTs for 5 exit planes of a 64 x 64 wave, where the 8 of the propagator are needed); with detectors that
+  read the diffraction pattern, one FFT per plane is still shared between them. The results are identical
+- Multislice with `mixing="phase_scramble"` no longer copies the whole batch of waves at every slice: the rescale
+  to the incident intensity is done in place (100 batch copies for 100 slices become 1). For 256 probe positions of
+  256 x 256 pixels and 100 slices the time falls by about 5 % on an idle machine (10.9 s to 10.4 s, median of three)
+- `PotentialArray.tile` keeps the exit planes and a `TransmissionFunction.tile` keeps the energy; both were reset to
+  their defaults, so a thickness series (`exit_planes=1`) tiled laterally or along z became its last plane. A lateral
+  tiling keeps the exit planes, a tiling along z repeats them per repetition, offset by the slices of the repetitions
+  before it, with the entrance plane (-1) kept once, and a potential with only its last slice as an exit plane keeps
+  a single exit plane, the new last slice. An integer `exit_planes` is not kept after `build()`, so one that does not
+  divide the number of slices gives the planes of each repetition, including its last slice, rather than every n-th
+  slice of the stack
+- `ScanNoiseTransform` and `Images.scan_noise` raise a `ValueError` for `num_components` below 1, where 0 gave an
+  out-of-bounds error from the interpolator after NaN displacements and negative values a NumPy error
+- The sdist ships the test helpers (`conftest.py`, `utils.py`, `gpu_groups.py`, `strategies/`), so that the tests
+  collect from an extracted sdist; the 10 MB `test/data` is left out, and the wheel is unchanged
 
 ## 1.1.0
 

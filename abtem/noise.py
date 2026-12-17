@@ -552,6 +552,8 @@ class ScanNoiseTransform(EnsembleTransform):
         num_components: int = 1000,
         seeds: Optional[int | tuple[int, ...]] = None,
     ):
+        if num_components < 1:
+            raise ValueError(f"num_components must be at least 1, got {num_components}")
         self._rms_power = validate_distribution(rms_power)
         self._dwell_time = dwell_time
         self._flyback_time = flyback_time
