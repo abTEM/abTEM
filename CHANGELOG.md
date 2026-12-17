@@ -99,9 +99,11 @@ Bugfixes:
   the new `valence_electrons` argument (for example `{"Sr": 10, "Ti": 10, "O": 6}` for semicore potentials) gives
   the valence electrons the density holds; `core_electrons` and `valence_electrons` report what was used. A
   pseudopotential with semicore states needs `valence_electrons`. The count is checked against the density, every
-  density of a stack of configurations on its own, to 5 %: when it differs, a `UserWarning` says that no core is
-  subtracted and the potential is built as before this change (`VASPPotential` still subtracts the core density
-  of its `POTCAR` and says so). The check is skipped for a lazy density
+  density of a stack of configurations on its own, to 5 %: when it differs, a `UserWarning` says so and that the
+  core was subtracted anyway with those counts (`valence_electrons=` sets the right ones; on SrTiO3 the
+  conventional counts give 1.64 % RMS error against 9.25 % with no correction and 0.06 % with the right counts).
+  `VASPPotential` keeps the counts of its `POTCAR` and says so. A lazy density is not checked, and the counts
+  are applied as they are
   ([PR #422](https://github.com/abTEM/abTEM/pull/422))
 - EBSD: the errors of a missing spglib or h5py carry the import error, and an EBSD reference pattern or an EMsoft
   master pattern made without an importable spglib warns or raises that spglib "could not be imported", with the

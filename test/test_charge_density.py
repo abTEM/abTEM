@@ -17,9 +17,8 @@ from abtem.potentials.charge_density import (
 from abtem.slicing import slice_limits
 
 # These densities are not a valence density of their atoms (random values, no
-# electrons, or all of them), so ChargeDensityPotential warns that it cannot
-# subtract the core and builds the potential of the density as given, which is
-# what these tests check.
+# electrons, or all of them), so ChargeDensityPotential warns that the core
+# counts do not match; the warning is not what these tests are about.
 ignore_core_count_warning = pytest.mark.filterwarnings(
     "ignore:charge_density integrates to:UserWarning"
 )
@@ -764,18 +763,18 @@ def test_explicit_valence_electrons_override_the_table(carbon_atoms):
     assert potential.core_electrons == {"C": 1}
 
 
-def test_inconsistent_electron_count_warns_and_skips_the_correction(carbon_atoms):
-    """Subtracting the wrong core is worse than subtracting none -- on SrTiO3 the
-    conventional table taken on trust scores below making no correction at all. So an
-    inconsistency falls back to the old behaviour rather than guessing."""
+def test_inconsistent_electron_count_warns_and_subtracts_the_core_anyway(carbon_atoms):
+    """Approximately right counts still beat no core (SrTiO3: 1.64 % against 9.25 %),
+    so an inconsistency warns and keeps the counts in use rather than dropping them."""
     rho = np.random.RandomState(0).rand(32, 32, 32).astype(np.float64) * 0.1
     rho *= 5.0 / (rho.sum() * carbon_atoms.cell.volume / rho.size)  # not 4
 
-    with pytest.warns(UserWarning, match="will not be subtracted"):
+    with pytest.warns(UserWarning, match="subtracted anyway with those counts"):
         potential = ChargeDensityPotential(
             carbon_atoms, rho.astype(np.float32), sampling=0.1
         )
-    assert potential.core_electrons == {"C": 0}
+    assert potential.core_electrons == {"C": 2}
+    assert potential._core_density_correction is not None
 
 
 def test_lazy_charge_density_skips_the_electron_count_check(carbon_atoms):
@@ -882,7 +881,7 @@ def test_a_stack_of_normalised_densities_keeps_the_core_correction(
     carbon_atoms, num_densities
 ):
     """Each density of a stack holds the 4 valence electrons of the carbon atom; the
-    stack is not 12 of them. It must neither warn nor drop the core subtraction."""
+    stack is not 12 of them. It must not warn."""
     volume = carbon_atoms.cell.volume
     stack = np.stack(
         [_normalised_density(i, 4.0, volume) for i in range(num_densities)]
@@ -897,7 +896,7 @@ def test_a_stack_of_normalised_densities_keeps_the_core_correction(
     assert potential.core_electrons == {"C": 2}
 
 
-def test_a_stack_with_one_wrong_density_warns_and_drops_the_core(carbon_atoms):
+def test_a_stack_with_one_wrong_density_warns_and_keeps_the_core(carbon_atoms):
     """The check is per density: one of three that holds 8 electrons is caught."""
     volume = carbon_atoms.cell.volume
     stack = np.stack(
@@ -908,7 +907,7 @@ def test_a_stack_with_one_wrong_density_warns_and_drops_the_core(carbon_atoms):
     with pytest.warns(UserWarning, match=r"integrates to 8\.00 electrons") as record:
         potential = ChargeDensityPotential(frozen_phonons, stack, sampling=0.5)
 
-    assert potential.core_electrons == {"C": 0}
+    assert potential.core_electrons == {"C": 2}
     assert record[0].filename == __file__
 
 
@@ -921,4 +920,4 @@ def test_core_count_tolerance_is_five_percent(carbon_atoms, electrons, warns):
         warnings.simplefilter("always")
         potential = ChargeDensityPotential(carbon_atoms, density, sampling=0.5)
     assert bool(record) == warns
-    assert potential.core_electrons == {"C": 0 if warns else 2}
+    assert potential.core_electrons == {"C": 2}

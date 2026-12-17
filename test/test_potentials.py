@@ -43,9 +43,8 @@ from abtem.potentials.iam import CrystalPotential, Potential, PotentialArray
 from abtem.slicing import _validate_slice_thickness
 
 # These densities are not a valence density of their atoms (random values, no
-# electrons, or all of them), so ChargeDensityPotential warns that it cannot
-# subtract the core and builds the potential of the density as given, which is
-# what these tests check.
+# electrons, or all of them), so ChargeDensityPotential warns that the core
+# counts do not match; the warning is not what these tests are about.
 ignore_core_count_warning = pytest.mark.filterwarnings(
     "ignore:charge_density integrates to:UserWarning"
 )

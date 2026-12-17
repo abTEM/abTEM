@@ -16,11 +16,9 @@ The model is least accurate for the outermost core shells -- the most diffuse, l
 core-like ones, which also reach furthest into the bonding region -- and so degrades
 with atomic number and with how much of the atom the frozen core covers. Slater's
 rules are also non-relativistic, while a heavy element's inner shells contract
-relativistically. Where accuracy matters for a heavy element, the remedy is not a
-better model but a smaller frozen core: a pseudopotential keeping the semicore states
-in the valence hands those shells to the DFT calculation, as for molybdenum, whose
-36-electron core is harder to model than the 28-electron one of a setup keeping 4s
-and 4p in the valence.
+relativistically. Pseudopotentials that keep semicore states in the valence use a
+smaller core than the conventional one, so the core-electron counts must match the
+density given (see `valence_electrons` of :class:`.ChargeDensityPotential`).
 """
 from __future__ import annotations
 
@@ -52,9 +50,9 @@ def conventional_core_electrons(symbol: str | int) -> int:
 
     This is only a default. Pseudopotentials that keep semicore states in the
     valence use a smaller core -- VASP's `Sr_sv` and `Ti_sv` have 28 and 12 core
-    electrons, not the 36 and 18 this returns -- so a caller must always check the
-    result against the valence-electron count the density itself integrates to, and
-    fall back to an explicit value when they disagree.
+    electrons, not the 36 and 18 this returns -- so the result must match the
+    valence-electron count the density itself integrates to; pass an explicit
+    `valence_electrons` when it does not.
 
     Parameters
     ----------
