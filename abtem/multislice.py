@@ -1087,13 +1087,24 @@ class LanczosMultislice:
             raise ValueError("max_iterations must be at least 2")
 
 
+def _projection_integrator(potential):
+    """The integrator of `potential`, or of the unit that a `CrystalPotential` repeats
+    (through any nesting); None for a potential without one, such as a built array."""
+    while potential is not None:
+        integrator = getattr(potential, "integrator", None)
+        if integrator is not None:
+            return integrator
+        potential = getattr(potential, "potential_unit", None)
+    return None
+
+
 def _warn_if_infinite_projection(potential) -> None:
     """Warn that the full operator does not converge with the infinite projection."""
+    from abtem.core.utils import _stacklevel_outside_package
     from abtem.integrals import ScatteringFactorProjectionIntegrals
 
-    if isinstance(
-        getattr(potential, "integrator", None), ScatteringFactorProjectionIntegrals
-    ):
+    integrator = _projection_integrator(potential)
+    if isinstance(integrator, ScatteringFactorProjectionIntegrals):
         warnings.warn(
             "the full operator needs the potential per unit thickness, but the "
             "infinite projection (the default) puts the whole projected potential of "
@@ -1101,6 +1112,7 @@ def _warn_if_infinite_projection(potential) -> None:
             "slices get thinner, so the result does not converge. Build the potential "
             "with projection='finite'.",
             UserWarning,
+            stacklevel=_stacklevel_outside_package(),
         )
 
 
