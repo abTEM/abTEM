@@ -762,6 +762,33 @@ class TestBackscattering:
         # the kept waves, and one more for the two annular outputs
         assert batch == unreduced // (potential.num_slices + 1)
 
+    def test_the_automatic_batch_counts_the_krylov_basis_of_lanczos(self):
+        # the Lanczos iteration keeps up to max_iterations + 1 waves for every wave
+        from abtem.core.chunks import estimate_scan_batch_size
+        from abtem.multislice import LanczosMultislice
+        from abtem.waves import _max_batch_with_exit_planes
+
+        potential = abtem.Potential(
+            ase.build.bulk("Si", cubic=True), gpts=64, projection="finite"
+        )
+        probe = abtem.Probe(energy=100e3, semiangle_cutoff=20).match_grid(potential)
+        annular = abtem.AnnularDetector(0, 20)
+        algorithm = LanczosMultislice(max_iterations=59)
+        unreduced = estimate_scan_batch_size(probe.gpts, probe.dtype, "cpu")
+        batch = _max_batch_with_exit_planes(
+            probe, potential, [annular], "auto", algorithm
+        )
+        # one wave for the annular output, and 60 basis waves in units of six
+        assert batch == unreduced // (1 + 10)
+        # and the scan passes the algorithm on: its chunks hold at most that batch
+        scan = abtem.GridScan(start=(0, 0), end=(5.43, 5.43), gpts=(48, 48))
+        assert len(scan) > batch
+        measurement = probe.scan(
+            potential, scan=scan, detectors=annular, algorithm=algorithm, lazy=True
+        )
+        positions = [max(c) for c in measurement.array.chunks[-2:]]
+        assert positions[0] * positions[1] <= batch
+
     @pytest.mark.parametrize("device", ["cpu", gpu])
     @pytest.mark.parametrize("lazy", [False, True])
     def test_the_reflected_wave_is_minus_the_deprecated_one_at_the_entrance(

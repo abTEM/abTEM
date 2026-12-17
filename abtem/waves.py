@@ -67,6 +67,7 @@ from abtem.measurements import (
 from abtem.multislice import (
     _DETECTORS_ELASTIC_MESSAGE,
     _FULL_EXPANSION_SCOPE_MESSAGE,
+    LanczosMultislice,
     MultisliceTransform,
     _reflects,
     _uses_phase_scramble_mixing,
@@ -144,20 +145,28 @@ def _antialias_cutoff_gpts(
     return _ensure_parity_of_gpts(new_gpts, parity_gpts, parity="same")
 
 
+# The working memory per wave that the automatic batch allows for (the overhead of
+# `abtem.core.chunks.estimate_scan_batch_size` on a GPU), in waves.
+_WORKING_WAVES_PER_WAVE = 6
+
+
 def _max_batch_with_exit_planes(
     waves_builder: WavesBuilder,
     potential: BasePotential,
     detectors: Optional[BaseDetector | list[BaseDetector]],
     max_batch: int | str,
+    algorithm=None,
 ) -> int | str:
-    """An automatic ``max_batch`` divided so that a block of detector output fits
-    the chunk size.
+    """An automatic ``max_batch`` divided so that a block of detector output, and the
+    working memory of the algorithm, fit the chunk size.
 
     A block returns one output per exit plane and detector for each of its waves, all
     in one chunk; with a detector of the reflected wave it also keeps one wave per
-    slice. The automatic batch of waves is divided by the output of the
-    block, in units of one wave, when that exceeds one wave; an integer
-    ``max_batch`` is returned as it is.
+    slice. A `LanczosMultislice` keeps the Krylov basis of every wave, up to
+    ``max_iterations + 1`` waves each. The automatic batch of waves is divided by
+    the output of the block, in units of one wave, plus the basis, in units of the
+    about six waves of working memory per wave that the automatic batch allows for,
+    when that exceeds one wave; an integer ``max_batch`` is returned as it is.
     """
     if max_batch != "auto":
         return max_batch
@@ -193,6 +202,11 @@ def _max_batch_with_exit_planes(
         output_bytes += sum(output(d) for d in detectors if d.reflected)
         output_bytes += potential.num_slices * wave_bytes
     ratio = -(-output_bytes // wave_bytes)
+
+    if isinstance(algorithm, LanczosMultislice):
+        # Measured on a GPU, the iteration holds 32 waves per wave at 30 keV and 56
+        # at 1 keV, against about 5 for the Fourier multislice.
+        ratio += -(-(algorithm.max_iterations + 1) // _WORKING_WAVES_PER_WAVE)
 
     if ratio <= 1:
         return max_batch
@@ -2965,7 +2979,13 @@ class PlaneWave(WavesBuilder):
 
         self.grid.match(potential)
 
-        max_batch = _max_batch_with_exit_planes(self, potential, detectors, max_batch)
+        max_batch = _max_batch_with_exit_planes(
+            self,
+            potential,
+            detectors,
+            max_batch,
+            multislice_func_kwargs.get("algorithm"),
+        )
 
         waves = self._build_validated(lazy=lazy, max_batch=max_batch)
 
@@ -3341,7 +3361,13 @@ class Probe(WavesBuilder):
         if potential is not None:
             probe.grid.match(potential)
 
-        max_batch = _max_batch_with_exit_planes(probe, potential, detectors, max_batch)
+        max_batch = _max_batch_with_exit_planes(
+            probe,
+            potential,
+            detectors,
+            max_batch,
+            multislice_func_kwargs.get("algorithm"),
+        )
 
         waves = probe.build(scan=scan, max_batch=max_batch, lazy=lazy)
 
@@ -3433,7 +3459,13 @@ class Probe(WavesBuilder):
         if potential is not None:
             probe.grid.match(potential)
 
-        max_batch = _max_batch_with_exit_planes(probe, potential, detectors, max_batch)
+        max_batch = _max_batch_with_exit_planes(
+            probe,
+            potential,
+            detectors,
+            max_batch,
+            multislice_func_kwargs.get("algorithm"),
+        )
 
         waves = probe.build(scan=scan, max_batch=max_batch, lazy=lazy)
 
