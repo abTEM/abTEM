@@ -6,6 +6,7 @@ import copy
 import warnings
 import weakref
 from bisect import bisect_left
+from collections import OrderedDict
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Literal, Optional, TypeGuard, cast
@@ -16,9 +17,9 @@ from ase import Atoms
 from abtem.antialias import AntialiasAperture, antialias_aperture
 from abtem.core import config
 from abtem.core.axes import AxisMetadata
-from abtem.core.backend import get_array_module
+from abtem.core.backend import emulates_float64, get_array_module
 from abtem.core.chunks import Chunks, ValidatedChunks, validate_chunks
-from abtem.core.complex import complex_exponential
+from abtem.core.complex import abs2, complex_exponential
 from abtem.core.diagnostics import TqdmWrapper
 from abtem.core.energy import energy2wavelength
 from abtem.core.ensemble import (
@@ -34,7 +35,8 @@ from abtem.core.utils import (
     get_dtype,
 )
 from abtem.detectors import BaseDetector, WavesDetector, validate_detectors
-from abtem.finite_difference import LaplaceOperator, _exact_root_step, _member_tilts
+from abtem._exact_root import _exact_root_step, _member_tilts
+from abtem.finite_difference import LaplaceOperator
 from abtem.finite_difference import multislice_step as realspace_multislice_step
 from abtem.inelastic.core_loss import (
     TransitionPotential,
@@ -58,7 +60,7 @@ if TYPE_CHECKING:
     from abtem.waves import Waves
 
 
-def _fresnel_propagator_array(
+def _free_space_propagator_array(
     thickness: float,
     gpts: tuple[int, int],
     sampling: tuple[float, float],
@@ -89,9 +91,12 @@ def _fresnel_propagator_array(
         phase[propagating] = (2.0 * np.pi * thickness / wavelength) * (
             -x_prop / (xp.sqrt(1.0 - x_prop) + 1.0)
         )
-        # Evaluate imaginary part of √(1-x) as i √(x-1)
-        phase[evanescent] = (2.0 * np.pi * thickness / wavelength) * (
-            1.0j * xp.sqrt(x_evan - 1.0) - 1.0
+        # Evaluate imaginary part of √(1-x) as i √(x-1), which decays with the
+        # thickness for either sign of it, so that the propagator of a negative
+        # thickness is the adjoint of that of the positive one, not an inverse that
+        # grows without bound for the evanescent waves.
+        phase[evanescent] = (2.0 * np.pi / wavelength) * (
+            1.0j * abs(thickness) * xp.sqrt(x_evan - 1.0) - thickness
         )
 
         f = complex_exponential(phase)
@@ -136,7 +141,7 @@ def _fresnel_propagator_array(
     return f
 
 
-def _tilted_exact_fresnel_propagator_array(
+def _tilted_exact_free_space_propagator_array(
     thickness: float,
     gpts: tuple[int, int],
     sampling: tuple[float, float],
@@ -197,12 +202,15 @@ def _tilted_exact_fresnel_propagator_array(
     # makes the evanescent components decay
     dk2 = kx * (kx + 2 * ktx) + ky * (ky + 2 * kty)
     kz = xp.sqrt((K**2 - (kx + ktx) ** 2 - (ky + kty) ** 2).astype(complex_dtype))
-    phase = -(2.0 * np.pi * thickness) * dk2 / (kz + kzt)
+    q = dk2 / (kz + kzt)
+    # The evanescent components decay with the thickness for either sign of it, so that
+    # a negative thickness gives the adjoint of the propagator of the positive one.
+    phase = -(2.0 * np.pi) * (thickness * q.real + 1.0j * abs(thickness) * q.imag)
 
     return complex_exponential(phase.astype(complex_dtype))
 
 
-def _apply_tilt_to_fresnel_propagator_array(
+def _apply_tilt_to_free_space_propagator_array(
     array: np.ndarray,
     sampling: tuple[float, float],
     thickness: float,
@@ -240,7 +248,7 @@ def _apply_tilt_of_waves(array: np.ndarray, waves: Waves, thickness: float):
     ``tan(tilt) * thickness``, for the base tilt and every tilt axis. The array gets
     the ensemble axes of the tilts; without tilt it is returned as it is."""
     if waves.base_tilt != (0.0, 0.0):
-        array = _apply_tilt_to_fresnel_propagator_array(
+        array = _apply_tilt_to_free_space_propagator_array(
             array,
             sampling=waves._valid_sampling,
             thickness=thickness,
@@ -256,7 +264,7 @@ def _apply_tilt_of_waves(array: np.ndarray, waves: Waves, thickness: float):
     for axis in reversed(waves.ensemble_axes_metadata):
         if hasattr(axis, "tilt"):
             tilt = xp.asarray(axis.tilt)
-            array = _apply_tilt_to_fresnel_propagator_array(
+            array = _apply_tilt_to_free_space_propagator_array(
                 array,
                 sampling=waves._valid_sampling,
                 tilt=tilt,
@@ -283,15 +291,17 @@ def _translate_tilted_waves(waves: Waves, thickness: float) -> Waves:
     return waves
 
 
-class FresnelPropagator:
+class FreeSpacePropagator:
     """
-    The Fresnel propagator is used for propagating wave functions using the near-field
-    approximation (Fresnel diffraction).
+    Propagates wave functions through free space, in Fourier space.
 
-    With ``order="exact"`` every plane-wave component advances with its exact
-    longitudinal wave number, also for tilted beams, whose components are the plane
-    waves k + k_t; ``order=1`` and ``2`` are the paraxial expansions, with tilt
-    applied as a translation.
+    With ``order="exact"`` (the angular spectrum method) every plane-wave component
+    advances with its exact longitudinal wave number, also for tilted beams, whose
+    components are the plane waves k + k_t. ``order=1`` is the Fresnel (paraxial)
+    approximation and ``order=2`` adds the next term of its expansion; both apply
+    tilt as a translation.
+
+    Formerly ``FresnelPropagator``, a name that is deprecated.
     """
 
     def __init__(self):
@@ -306,7 +316,7 @@ class FresnelPropagator:
         order: Literal[1, 2, "exact"] = "exact",
     ) -> np.ndarray:
         """
-        Get the Fresnel propagator as an array for the given wave functions and
+        Get the free-space propagator as an array for the given wave functions and
         thickness.
 
         Parameters
@@ -319,7 +329,7 @@ class FresnelPropagator:
         Returns
         -------
         array : numpy.ndarray
-            The Fresnel propagator as an array.
+            The free-space propagator as an array.
         """
         key: tuple[Any, ...] = (
             waves._valid_gpts,
@@ -350,9 +360,9 @@ class FresnelPropagator:
     ) -> np.ndarray:
         tilted = waves.base_tilt != (0.0, 0.0) or bool(_get_tilt_axes(waves))
         if order == "exact" and tilted:
-            return FresnelPropagator._calculate_tilted_exact_array(waves, thickness)
+            return FreeSpacePropagator._calculate_tilted_exact_array(waves, thickness)
 
-        array = _fresnel_propagator_array(
+        array = _free_space_propagator_array(
             thickness=thickness,
             gpts=waves._valid_gpts,
             sampling=waves._valid_sampling,
@@ -388,7 +398,7 @@ class FresnelPropagator:
                     shape[i] = len(values)
                     tilt = tilt + values.reshape(shape)
 
-        array = _tilted_exact_fresnel_propagator_array(
+        array = _tilted_exact_free_space_propagator_array(
             thickness=thickness,
             gpts=waves._valid_gpts,
             sampling=waves._valid_sampling,
@@ -442,6 +452,33 @@ class FresnelPropagator:
             waves = waves.__class__(array, **kwargs)
 
         return waves
+
+
+#: Names renamed since the exact order is not a Fresnel propagator, and their new
+#: names; the old ones resolve, with a warning, for one release. They are left
+#: out of dir(), so that introspecting the module does not warn.
+_RENAMED = {
+    "FresnelPropagator": "FreeSpacePropagator",
+    "_fresnel_propagator_array": "_free_space_propagator_array",
+    "_tilted_exact_fresnel_propagator_array": (
+        "_tilted_exact_free_space_propagator_array"
+    ),
+    "_apply_tilt_to_fresnel_propagator_array": (
+        "_apply_tilt_to_free_space_propagator_array"
+    ),
+}
+
+
+def __getattr__(name: str):
+    if name in _RENAMED:
+        warnings.warn(
+            f"{name} is deprecated and will be removed in a future release; use "
+            f"{_RENAMED[name]}, the same object under its new name.",
+            FutureWarning,
+            stacklevel=2,
+        )
+        return globals()[_RENAMED[name]]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def allocate_measurement(
@@ -556,10 +593,196 @@ def allocate_multislice_measurements(
     return measurements
 
 
+def _device_of(potential) -> str | None:
+    """The device a potential was made for, None when it does not say."""
+    try:
+        device = potential.device
+    except Exception:  # noqa: BLE001 -- a potential without a device is no error
+        return None
+    return device if isinstance(device, str) else None
+
+
+def _warn_multislice_stays_on_the_host(reason: str) -> None:
+    """Say, once per reason, that double precision on Metal runs a multislice on
+    the host: the result is the same float64, only not computed on the GPU."""
+    from abtem.core.fft import _warn_once
+
+    _warn_once(
+        ("host multislice", reason),
+        "Double precision on Metal runs this multislice on the host, not the GPU: "
+        f"{reason}.",
+    )
+
+
+class _EmulatedDoubleMultislice:
+    """The Fourier multislice of float64 waves on the Metal GPU, by double-float.
+
+    The waves live on the device for as long as they are stepped and come back to
+    the host only where something reads them (:meth:`sync`), so the host-to-device
+    copies are paid once per run of steps, not once per slice. The transmission
+    function is formed on the host in float64, and everything the slice loop adds
+    (the antialiasing aperture, the free-space propagator) is uploaded from float64
+    arrays, so the only approximation is the arithmetic of
+    :mod:`abtem.core._double_float`.
+
+    Waves that go through the same slices together, as the elastic wave and the
+    batches of waves scattered from it in the core-loss multislice, share what is
+    uploaded for the slices: :meth:`fork` makes the stepper of another batch.
+    """
+
+    # Device memory the transmission functions of the slices may take together.
+    _TRANSMISSION_BYTES = 256 * 2**20
+
+    def __init__(self, waves: Waves, propagator, antialias_aperture, order):
+        from abtem.core import _double_float as double_float
+
+        self._df = double_float
+        self._propagator = propagator
+        self._order = order
+        self._antialias_aperture = antialias_aperture
+        self._psi = double_float.from_numpy(waves._array)
+        self._aperture = double_float.from_numpy(
+            np.asarray(antialias_aperture.get_array(waves), dtype=np.float64)
+        )
+        self._propagators: dict = {}
+        # Slices seen again (the tiles of a crystal, the slices the scattered
+        # waves of every site batch revisit) keep their transmission function on
+        # the device. Entries go with their slice (weak references), and the
+        # oldest go when the device memory is spent.
+        # Shared by the forks, so a dict that holds the byte count with them.
+        self._cache: dict = {"entries": OrderedDict(), "bytes": 0}
+        self._stale = False
+
+    def fork(self, waves: Waves) -> "_EmulatedDoubleMultislice":
+        """A stepper of other waves through the same slices, sharing the uploads."""
+        other = object.__new__(_EmulatedDoubleMultislice)
+        other.__dict__.update(self.__dict__)
+        other._psi = self._df.from_numpy(waves._array)
+        other._stale = False
+        return other
+
+    @staticmethod
+    def unsupported_reason(
+        waves: Waves, algorithm, return_backscattered: bool = False
+    ) -> str | None:
+        """Why this class cannot run ``waves`` through ``algorithm``, or None if it
+        can. Then the multislice runs on the host, in the same float64."""
+        from abtem.core import _double_float as double_float
+
+        if not isinstance(algorithm, FourierMultislice):
+            return "only the Fourier multislice runs on the GPU"
+        if algorithm.conjugate or algorithm.transpose:
+            return "the conjugate and transpose multislice do not run on the GPU"
+        if return_backscattered:
+            return "backscattered waves are not calculated on the GPU"
+        if not (
+            isinstance(waves._array, np.ndarray) and waves._array.dtype == np.complex128
+        ):
+            return "the waves are not a complex128 NumPy array on the host"
+        try:
+            double_float.check_transform(waves._array.shape)
+        except ValueError:
+            gpts = tuple(waves._array.shape[-2:])
+            return (
+                f"the grid {gpts[0]} x {gpts[1]} has a side the GPU's FFT cannot do "
+                "(a prime factor above 7)"
+            )
+        return None
+
+    def _propagator_array(self, waves: Waves, thickness: float):
+        if thickness not in self._propagators:
+            array = np.asarray(
+                self._propagator.get_array(waves, thickness, order=self._order),
+                dtype=np.complex128,
+            )
+            # One propagator per image of the batch at most (a tilt axis has one
+            # for each tilt), and no more than the waves have.
+            if np.broadcast_shapes(array.shape, waves._array.shape) != tuple(
+                waves._array.shape
+            ):
+                raise NotImplementedError(
+                    "torch.emulate-float64 supports propagators that broadcast "
+                    f"over the waves, got shape {array.shape} for waves of shape "
+                    f"{waves._array.shape}."
+                )
+            self._propagators[thickness] = self._df.from_numpy(array)
+        return self._propagators[thickness]
+
+    def _transmission(self, waves: Waves, potential_slice):
+        """The transmission function of the slice on the device, as it multiplies
+        the waves, and the thickness of the slice."""
+        cache = self._cache
+        entries = cache["entries"]
+        key = (id(potential_slice), waves._valid_energy)
+        entry = entries.get(key)
+        if entry is not None and entry[0]() is potential_slice:
+            entries.move_to_end(key)
+            return entry[1], entry[2]
+
+        df = self._df
+        # As conventional_multislice_step: a transmission function is used as
+        # given, one made here from a potential slice is band-limited.
+        given = isinstance(potential_slice, TransmissionFunction)
+        if given:
+            transmission = potential_slice
+        else:
+            transmission = potential_slice.transmission_function(
+                energy=waves._valid_energy
+            )
+        array = np.asarray(transmission.array)
+        if array.shape != waves._array.shape[-2:] and array.shape[0] != 1:
+            raise NotImplementedError(
+                "torch.emulate-float64 supports a single potential configuration "
+                f"per slice, got a transmission function of shape {array.shape}."
+            )
+        t = df.from_numpy(array.reshape(waves._array.shape[-2:]).astype(np.complex128))
+        if not given:
+            # Band-limit on the device, the aperture riding on the transform.
+            t = df.fft2(df.fft2(t, post=self._aperture), inverse=True)
+        thickness = transmission.slice_thickness[0]
+
+        size = int(np.prod(t.shape)) * 16
+        if size <= self._TRANSMISSION_BYTES:
+
+            def forget(_, key=key):
+                entry = entries.pop(key, None)
+                if entry is not None:
+                    cache["bytes"] -= entry[3]
+
+            entries[key] = (weakref.ref(potential_slice, forget), t, thickness, size)
+            cache["bytes"] += size
+            while cache["bytes"] > self._TRANSMISSION_BYTES:
+                _, oldest = entries.popitem(last=False)
+                cache["bytes"] -= oldest[3]
+        return t, thickness
+
+    def step(self, waves: Waves, potential_slice) -> Waves:
+        """Transmit through and propagate across one slice; ``waves`` itself is
+        not updated until :meth:`sync`."""
+        df = self._df
+        t, thickness = self._transmission(waves, potential_slice)
+
+        # The product with the transmission function and with the propagator ride
+        # on the loads of the forward transform and on its stores.
+        self._psi = df.fft2(
+            self._psi, pre=t, post=self._propagator_array(waves, thickness)
+        )
+        self._psi = df.fft2(self._psi, inverse=True)
+        self._stale = True
+        return waves
+
+    def sync(self, waves: Waves) -> Waves:
+        """Bring the waves on the device back to the host."""
+        if self._stale:
+            waves._array = self._df.to_numpy(self._psi)
+            self._stale = False
+        return waves
+
+
 def conventional_multislice_step(
     waves: Waves,
     potential_slice: PotentialArray | TransmissionFunction,
-    propagator: FresnelPropagator,
+    propagator: FreeSpacePropagator,
     antialias_aperture: AntialiasAperture,
     conjugate: bool = False,
     transpose: bool = False,
@@ -576,8 +799,8 @@ def conventional_multislice_step(
     potential_slice : PotentialArray or TransmissionFunction
         A potential slice as a :class:`.PotentialArray` or
         :class:`.TransmissionFunction`.
-    propagator : FresnelPropagator, optional
-        A Fresnel propagator type matching the wave functions. The main reason for using
+    propagator : FreeSpacePropagator, optional
+        A free-space propagator matching the wave functions. The main reason for using
         this argument is to reuse a previously calculated propagator. If not provided a
         new propagator is created.
     antialias_aperture : AntialiasAperture, optional
@@ -738,7 +961,7 @@ class FourierMultislice:
         If True, reverse the order of propagation and transmission (default is False)
     expansion_scope : str, optional
         Deprecated, and without effect: the Fourier multislice always takes the split
-        step (``"propagator"``, the only value it takes).
+        step (``"propagator"``, the only value it takes). Stored as None.
     """
 
     order: Literal[1, 2, "exact"] = "exact"
@@ -759,8 +982,9 @@ class FourierMultislice:
                 FutureWarning,
                 stacklevel=_stacklevel_outside_package(),
             )
-        # equal to an instance given "propagator", as before the deprecation
-        object.__setattr__(self, "expansion_scope", "propagator")
+        # None, as when it is left out: so the instances compare equal, and
+        # dataclasses.replace passes on no argument to warn about
+        object.__setattr__(self, "expansion_scope", None)
 
 
 @dataclass(frozen=True)
@@ -792,6 +1016,7 @@ class RealSpaceMultislice:
         ``LanczosMultislice`` evaluates that operator exactly and keeps only the
         frequencies below 0.95/wavelength. The reflected wave needs vacuum slices
         around the specimen, see :class:`.BaseDetector`.
+        The split step (``"propagator"``, or the argument left out) is stored as None.
     """
 
     order: int = 1
@@ -818,9 +1043,10 @@ class RealSpaceMultislice:
                 "removed in abTEM 1.2; 'propagator' is what RealSpaceMultislice does, "
                 "so leave it out."
             )
+            # None, as when it is left out: so the instances compare equal, and
+            # dataclasses.replace passes on no argument to warn about
+            object.__setattr__(self, "expansion_scope", None)
         else:
-            # equal to an instance given "propagator", as before the deprecation
-            object.__setattr__(self, "expansion_scope", "propagator")
             return
         warnings.warn(message, FutureWarning, stacklevel=_stacklevel_outside_package())
 
@@ -834,13 +1060,22 @@ class LanczosMultislice:
     backscatter correction of every slice (Eq. 10 in Micron 190 (2025) 103778).
 
     The potential is inside the root, not a phase grating after it, and the wave
-    backscattered at each slice is subtracted from the forward wave: against an exact
-    two-way solution the beams at large angles are within a few percent from 1 to 30
-    keV, where the split step is 30 to 40 % off below 5 keV and the Taylor series of
-    the operator diverges. Detectors with ``reflected=True`` measure the reflected
-    wave. A tilted wave is propagated in the frame of its direction, as in
-    ``FourierMultislice``. The potential must have finite projection. The reflected
-    wave needs vacuum slices around the specimen, see :class:`.BaseDetector`.
+    backscattered at each slice is subtracted from the forward wave. Against an exact
+    two-way solution with the same beams (graphene, MoS2 and SrTiO3), the beams at
+    large angles are within 4.4 % from 1 to 5 keV and within 3.7 % at 10 keV, where
+    the split step is up to 63 % off at 1 keV and the Taylor series of the operator
+    diverges. Only the beams below ``propagating_cutoff / wavelength`` are kept; the
+    grazing and evanescent beams beyond it, which couple to them, are left out.
+    Detectors with ``reflected=True`` measure the reflected wave, which needs vacuum
+    slices around the specimen (see :class:`.BaseDetector`). A tilted wave is
+    propagated in the frame of its direction, as in ``FourierMultislice``.
+
+    The potential per unit thickness enters the root, so the potential needs a finite
+    projection (``projection="finite"``): with the infinite projection the result does
+    not converge with the slice thickness, and the multislice warns. The iteration
+    keeps a Krylov basis of up to ``max_iterations + 1`` waves for each wave, which
+    the automatic ``max_batch`` allows for; on a CPU it takes about three times as
+    long as ``FourierMultislice`` (graphene at 1 keV: 13.8 s against 4.4 s).
 
     Parameters
     ----------
@@ -869,13 +1104,24 @@ class LanczosMultislice:
             raise ValueError("max_iterations must be at least 2")
 
 
+def _projection_integrator(potential):
+    """The integrator of `potential`, or of the unit that a `CrystalPotential` repeats
+    (through any nesting); None for a potential without one, such as a built array."""
+    while potential is not None:
+        integrator = getattr(potential, "integrator", None)
+        if integrator is not None:
+            return integrator
+        potential = getattr(potential, "potential_unit", None)
+    return None
+
+
 def _warn_if_infinite_projection(potential) -> None:
     """Warn that the full operator does not converge with the infinite projection."""
+    from abtem.core.utils import _stacklevel_outside_package
     from abtem.integrals import ScatteringFactorProjectionIntegrals
 
-    if isinstance(
-        getattr(potential, "integrator", None), ScatteringFactorProjectionIntegrals
-    ):
+    integrator = _projection_integrator(potential)
+    if isinstance(integrator, ScatteringFactorProjectionIntegrals):
         warnings.warn(
             "the full operator needs the potential per unit thickness, but the "
             "infinite projection (the default) puts the whole projected potential of "
@@ -883,6 +1129,42 @@ def _warn_if_infinite_projection(potential) -> None:
             "slices get thinner, so the result does not converge. Build the potential "
             "with projection='finite'.",
             UserWarning,
+            stacklevel=_stacklevel_outside_package(),
+        )
+
+
+def _uses_phase_scramble_mixing(potential) -> bool:
+    """Whether `potential` yields phase-scrambled slices (see `CrystalPotential`)."""
+    return getattr(potential, "_phase_scrambles", False)
+
+
+def _total_intensity(waves: Waves):
+    """The total intensity of every member of ``waves``."""
+    xp = get_array_module(waves.device)
+    return xp.sum(abs2(waves._array), axis=(-2, -1), keepdims=True)
+
+
+def _rescale_total_intensity(waves: Waves, target) -> None:
+    """Rescale every member of ``waves`` in place to the total intensity ``target``.
+
+    The transmission functions of ``mixing="phase_scramble"`` are an average of
+    the pool's transmission functions with random phases, so they are not unitary,
+    and the intensity of the wave would decay geometrically with depth. Every step
+    of the multislice is linear in the wave, so rescaling a member after a slice
+    changes only its overall intensity, which is held at the incident one. Each
+    member is rescaled by itself, as each is a separate measurement, such as one
+    probe position.
+    """
+    xp = get_array_module(waves.device)
+    total = xp.maximum(_total_intensity(waves), np.finfo(get_dtype()).tiny)
+    waves._array = waves._array * xp.sqrt(target / total)
+
+
+def _require_no_phase_scramble_mixing(potential, method: str) -> None:
+    if _uses_phase_scramble_mixing(potential):
+        raise NotImplementedError(
+            f"mixing='phase_scramble' is not supported by {method}; it is "
+            "supported by the multislice with FourierMultislice."
         )
 
 
@@ -890,7 +1172,9 @@ def multislice_and_detect(
     waves: Waves,
     potential: BasePotential,
     detectors: Optional[list[BaseDetector]] = None,
-    algorithm: FourierMultislice | RealSpaceMultislice = FourierMultislice(),
+    algorithm: (
+        FourierMultislice | RealSpaceMultislice | LanczosMultislice
+    ) = FourierMultislice(),
     return_backscattered: Optional[bool] = None,
     pbar: bool = False,
     potential_chunk_size: int | str = "auto",
@@ -933,8 +1217,11 @@ def multislice_and_detect(
         potential configuration (it has no exit-plane axis); it needs an algorithm
         that reflects, and the backscattered wave of every slice is kept until the
         end of the pass.
-    algorithm : FourierMultislice or RealSpaceMultislice, optional
+    algorithm : FourierMultislice, RealSpaceMultislice or LanczosMultislice, optional
         Algorithm used for multislice operator (default is FourierMultislice()).
+        Detectors with ``reflected=True`` need one that reflects:
+        ``LanczosMultislice`` (or the deprecated
+        ``RealSpaceMultislice(expansion_scope="full")``).
     return_backscattered : bool, optional
         Deprecated: use a detector with ``reflected=True``. If True, the backscattered
         waves at every exit plane go to the last detector, a ``WavesDetector``.
@@ -984,9 +1271,14 @@ def multislice_and_detect(
         # moved to MultisliceTransform
         # detectors = list(detectors) + [WavesDetector()]
 
+    if not isinstance(algorithm, FourierMultislice):
+        # the mixed slices are transmission functions, which only the Fourier
+        # step can apply
+        _require_no_phase_scramble_mixing(potential, "RealSpaceMultislice")
+
     if isinstance(algorithm, FourierMultislice):
         antialias_aperture = AntialiasAperture()
-        propagator = FresnelPropagator()
+        propagator = FreeSpacePropagator()
 
         def multislice_step(waves, potential_slice, next_slice=None):
             return conventional_multislice_step(
@@ -1084,6 +1376,17 @@ def multislice_and_detect(
     # batch in memory for the whole loop (a full extra batch of VRAM on GPU).
     waves_input = waves
 
+    emulate_float64 = emulates_float64(_device_of(potential))
+    if emulate_float64:
+        reason = _EmulatedDoubleMultislice.unsupported_reason(
+            waves, algorithm, return_backscattered
+        )
+        if reason is None and _uses_phase_scramble_mixing(potential):
+            reason = "phase-scrambled waves are rescaled on the host after every slice"
+        if reason is not None:
+            _warn_multislice_stays_on_the_host(reason)
+            emulate_float64 = False
+
     for potential_index, potential_configuration in _generate_potential_configurations(
         potential
     ):
@@ -1092,6 +1395,14 @@ def multislice_and_detect(
         # in-place multislice steps must operate on a copy.
         waves = waves_input.copy()
         exit_plane_index = 0
+
+        emulated = (
+            _EmulatedDoubleMultislice(
+                waves, propagator, antialias_aperture, algorithm.order
+            )
+            if emulate_float64
+            else None
+        )
 
         # Handle entrance plane detection (before first slice)
         if potential.exit_planes[0] == -1:
@@ -1115,24 +1426,37 @@ def multislice_and_detect(
         forward_slices = []
         backscattered = []
 
-        # One stream of slices across the chunks: the last slice of a chunk
-        # looks ahead to the first slice of the next one, so only the exit
-        # face is stepped without a next slice.
-        potential_slices = (
-            potential_slice
-            for potential_chunk in potential_configuration.generate_chunked_slices(
-                chunk_size=potential_chunk_size
+        phase_scramble = _uses_phase_scramble_mixing(potential_configuration)
+        if phase_scramble:
+            # the mixed transmission functions depend on the energy, which the
+            # chunked slices are not given
+            incident_intensity = _total_intensity(waves)
+            potential_slices = potential_configuration.generate_slices(
+                energy=waves._valid_energy
             )
-            for potential_slice in potential_chunk.generate_slices()
-        )
+        else:
+            # One stream of slices across the chunks: the last slice of a chunk
+            # looks ahead to the first slice of the next one, so only the exit
+            # face is stepped without a next slice.
+            potential_slices = (
+                potential_slice
+                for potential_chunk in potential_configuration.generate_chunked_slices(
+                    chunk_size=potential_chunk_size
+                )
+                for potential_slice in potential_chunk.generate_slices()
+            )
 
         for potential_slice, next_slice in lookahead(potential_slices):
-            if _reflects(algorithm):
+            if emulated is not None:
+                waves = emulated.step(waves, potential_slice)
+            elif _reflects(algorithm):
                 waves, backscatter_waves = multislice_step(
                     waves, potential_slice, next_slice=next_slice
                 )
             else:
                 waves = multislice_step(waves, potential_slice, next_slice=None)
+            if phase_scramble:
+                _rescale_total_intensity(waves, incident_intensity)
             tqdm_pbar.update_if_exists(int(n_waves))
 
             if return_backscattered or reflected_detectors:
@@ -1149,6 +1473,9 @@ def multislice_and_detect(
                 measurement_index = _validate_potential_ensemble_indices(
                     potential_index, exit_plane_index, potential
                 )
+
+                if emulated is not None:
+                    emulated.sync(waves)
 
                 if measurements is not None:
                     if return_backscattered:
@@ -1172,6 +1499,9 @@ def multislice_and_detect(
                             measurement_index,
                         )
                 exit_plane_index += 1
+
+        if emulated is not None:
+            emulated.sync(waves)
 
         if return_backscattered:
             _back_propagate_backscattered_waves(
@@ -1344,7 +1674,7 @@ _DETECTORS_ELASTIC_MESSAGE = (
 )
 
 
-_FULL_EXPANSION_SCOPE_MESSAGE = (
+_FULL_OPERATOR_CORE_LOSS_MESSAGE = (
     "LanczosMultislice and RealSpaceMultislice(expansion_scope='full') are not "
     "supported by the core-loss multislice. Use FourierMultislice or "
     "RealSpaceMultislice()."
@@ -1401,7 +1731,9 @@ def transition_potential_multislice_and_detect(
         raise NotImplementedError(_DETECTORS_ELASTIC_MESSAGE)
 
     if _reflects(algorithm):
-        raise NotImplementedError(_FULL_EXPANSION_SCOPE_MESSAGE)
+        raise NotImplementedError(_FULL_OPERATOR_CORE_LOSS_MESSAGE)
+
+    _require_no_phase_scramble_mixing(potential, "the core-loss multislice")
 
     def _update_loss_measurements(
         measurements, waves, detectors, potential, slice_index, potential_index
@@ -1430,7 +1762,7 @@ def transition_potential_multislice_and_detect(
 
     if isinstance(algorithm, FourierMultislice):
         antialias_aperture = AntialiasAperture()
-        propagator = FresnelPropagator()
+        propagator = FreeSpacePropagator()
 
         def multislice_step(waves, potential_slice):
             return conventional_multislice_step(
@@ -1528,11 +1860,25 @@ def transition_potential_multislice_and_detect(
 
     waves_input = waves.copy()
 
+    emulate_float64 = emulates_float64(_device_of(potential))
+    if emulate_float64:
+        reason = _EmulatedDoubleMultislice.unsupported_reason(waves, algorithm)
+        if reason is not None:
+            _warn_multislice_stays_on_the_host(reason)
+            emulate_float64 = False
+
     for (
         potential_index,
         potential_configuration,
     ) in _generate_potential_configurations(potential):
         waves = waves_input.copy()
+        emulated = (
+            _EmulatedDoubleMultislice(
+                waves, propagator, antialias_aperture, algorithm.order
+            )
+            if emulate_float64
+            else None
+        )
 
         if isinstance(sites, _SitesPerConfiguration):
             configuration_sites = sites.configuration(potential_index)
@@ -1604,10 +1950,13 @@ def transition_potential_multislice_and_detect(
 
         depth = 0.0
         for scatter_index, potential_slice in outer_iter:
-            waves = multislice_step(
-                waves,
-                potential_slice,
-            )
+            if emulated is not None:
+                waves = emulated.step(waves, potential_slice)
+            else:
+                waves = multislice_step(
+                    waves,
+                    potential_slice,
+                )
             depth += potential_slice.axes_metadata[0].values[0]
 
             _update_plasmon_axes(waves, depth)
@@ -1620,6 +1969,10 @@ def transition_potential_multislice_and_detect(
 
             if len(sites_slice) == 0:
                 continue
+
+            # The scattering reads the elastic wave on the host.
+            if emulated is not None:
+                emulated.sync(waves)
 
             # The overlap cut is ranked on the very waves the sites of this
             # slice scatter. A cut ranked once on the entrance wave and
@@ -1657,13 +2010,27 @@ def transition_potential_multislice_and_detect(
                     if scatter_index + 1 == n_outer:
                         continue
 
+                    # The batch goes through the remaining slices on the device,
+                    # and comes back to the host at the exit planes.
+                    inner = (
+                        emulated.fork(scattered_waves) if emulated is not None else None
+                    )
+
                     for inner_offset, inner_potential_slice in enumerate(
                         slice_cache[scatter_index + 1 :]
                     ):
-                        scattered_waves = multislice_step(
-                            scattered_waves,
-                            inner_potential_slice,
-                        )
+                        if inner is not None:
+                            scattered_waves = inner.step(
+                                scattered_waves, inner_potential_slice
+                            )
+                            slice_index = scatter_index + 1 + inner_offset
+                            if slice_index in potential.exit_planes:
+                                inner.sync(scattered_waves)
+                        else:
+                            scattered_waves = multislice_step(
+                                scattered_waves,
+                                inner_potential_slice,
+                            )
 
                         _update_plasmon_axes(waves, depth)
 
@@ -1793,6 +2160,15 @@ class MultisliceTransform(WavesTransform[BaseMeasurements]):
             multislice_func = multislice_and_detect
 
         potential = validate_potential(potential)
+        # refused here as well as in the drivers, so that a lazy run fails when it
+        # is set up rather than when it is computed
+        if multislice_func is transition_potential_multislice_and_detect:
+            _require_no_phase_scramble_mixing(potential, "the core-loss multislice")
+        elif not isinstance(
+            multislice_func_kwargs.get("algorithm", FourierMultislice()),
+            FourierMultislice,
+        ):
+            _require_no_phase_scramble_mixing(potential, "RealSpaceMultislice")
 
         self._potential = potential
 

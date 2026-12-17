@@ -76,7 +76,7 @@ def main():
     from abtem.core.backend import asnumpy, cp, get_array_module
     from abtem.core.energy import energy2sigma, energy2wavelength
     from abtem.core.fft import fft2, ifft2
-    from abtem.finite_difference import _kinetic_symbol, _propagating_band
+    from abtem._exact_root import _kinetic_symbol, _propagating_band
 
     device = args.device
     sync = synchronizer(device)

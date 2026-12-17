@@ -1,3 +1,4 @@
+import os
 import warnings
 
 import ase
@@ -9,15 +10,15 @@ from scipy.special import binom
 from utils import float64_devices, to_host_array
 
 import abtem
+from abtem._exact_root import _exact_root_step
 from abtem.antialias import antialias_aperture
 from abtem.core.backend import asnumpy, get_array_module
 from abtem.core.energy import energy2sigma, energy2wavelength
-from abtem.finite_difference import LaplaceOperator, _exact_root_step, multislice_step
+from abtem.finite_difference import LaplaceOperator, multislice_step
 from abtem.multislice import LanczosMultislice, RealSpaceMultislice
 
+# the series it is compared with is deprecated
 pytestmark = pytest.mark.filterwarnings(
-    "ignore::UserWarning",
-    # the series it is compared with is deprecated
     "ignore:RealSpaceMultislice\\(expansion_scope='full'\\):FutureWarning",
 )
 
@@ -162,15 +163,38 @@ def test_the_full_scope_warns_about_the_infinite_projection():
     potential = abtem.Potential(atoms, gpts=(16, 16), slice_thickness=1.0)
     plane_wave = abtem.PlaneWave(energy=30e3)
 
-    with pytest.warns(UserWarning, match="projection='finite'"):
+    with pytest.warns(UserWarning, match="projection='finite'") as record:
         plane_wave.multislice(
             potential,
             algorithm=LanczosMultislice(),
             lazy=False,
         )
+    # at the caller's line, not in abtem
+    assert all(os.path.samefile(r.filename, __file__) for r in record)
     with warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
         plane_wave.multislice(potential, algorithm=RealSpaceMultislice(), lazy=False)
+
+
+@pytest.mark.parametrize("finite", [False, True])
+def test_a_crystal_of_an_infinite_projection_warns_too(finite):
+    # Oracle: a CrystalPotential has no integrator of its own; its slices are those
+    # of its unit, so the unit's projection decides
+    atoms = ase.Atoms("Si", positions=[(1.5, 1.5, 1.5)], cell=[3.0, 3.0, 3.0], pbc=True)
+    unit = abtem.Potential(
+        atoms,
+        gpts=(16, 16),
+        slice_thickness=1.0,
+        projection="finite" if finite else "infinite",
+    )
+    crystal = abtem.CrystalPotential(unit, (1, 1, 2))
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always", UserWarning)
+        abtem.PlaneWave(energy=30e3).multislice(
+            crystal, algorithm=LanczosMultislice(), lazy=False
+        )
+    warned = any("projection='finite'" in str(r.message) for r in record)
+    assert warned != finite
 
 
 def _series_step(order):

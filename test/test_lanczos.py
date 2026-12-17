@@ -5,8 +5,16 @@ import functools
 
 import numpy as np
 import pytest
+from utils import gpu, to_host_array
 
-from abtem._lanczos import _lanczos_device, _lanczos_host, lanczos_function
+from abtem._lanczos import (
+    _DEVICE_EIGH_MEMBERS,
+    _lanczos_device,
+    _lanczos_host,
+    excess_wave_number,
+    lanczos_function,
+)
+from abtem.core.backend import get_array_module
 
 SHAPE = (6, 5)
 
@@ -246,3 +254,52 @@ def test_the_step_and_the_wave_number_of_a_slice_are_the_functions_stacked():
     assert both.outputs == 2
     np.testing.assert_allclose(both(values)[0], step, atol=1e-14)
     np.testing.assert_allclose(both(values)[1], excess * step, atol=1e-13)
+
+
+def _batch(members, seed):
+    rng = np.random.default_rng(seed)
+    shape = (members,) + SHAPE
+    return (rng.normal(size=shape) + 1j * rng.normal(size=shape)).astype(np.complex64)
+
+
+@pytest.mark.parametrize("device", ["cpu", gpu])
+def test_a_batch_that_diagonalises_on_the_device_equals_the_dense_evaluation(device):
+    # Oracle: the dense evaluation. With CuPy a batch of _DEVICE_EIGH_MEMBERS or more
+    # diagonalises its tridiagonal matrices on the device and evaluates the function
+    # there; on the CPU the batch takes the host implementation
+    xp = get_array_module(device)
+    matrix = hermitian_matrix(3)
+    a0 = _batch(_DEVICE_EIGH_MEMBERS + 8, 4)
+    on_device = xp.asarray(matrix.astype(np.complex64))
+    result = lanczos_function(
+        xp.asarray(a0),
+        lambda a: (a.reshape(len(a), -1) @ on_device.T).reshape(a.shape),
+        function,
+        1e-6,
+        60,
+        xp,
+    )
+    reference = dense_reference(matrix, a0.astype(np.complex128)).reshape(a0.shape)
+    np.testing.assert_allclose(
+        to_host_array(result), reference, rtol=0, atol=1e-4 * np.abs(reference).max()
+    )
+
+
+@pytest.mark.parametrize("device", ["cpu", gpu])
+@pytest.mark.parametrize("members", [1, _DEVICE_EIGH_MEMBERS + 8])
+def test_eigenvalues_beyond_the_propagating_band_are_refused(device, members):
+    # Oracle: with k = 1, every eigenvalue t of the shifted operator has 1 + 2 t < 0,
+    # where the root is not real; on a device that diagonalises the batch (CuPy, many
+    # members) the refusal comes from the check that the coefficients are finite
+    xp = get_array_module(device)
+    matrix = hermitian_matrix(5) - 3.0 * np.eye(SHAPE[0] * SHAPE[1])
+    on_device = xp.asarray(matrix.astype(np.complex64))
+    with pytest.raises(NotImplementedError, match="propagating"):
+        lanczos_function(
+            xp.asarray(_batch(members, 6)),
+            lambda a: (a.reshape(len(a), -1) @ on_device.T).reshape(a.shape),
+            excess_wave_number(1.0),
+            1e-6,
+            60,
+            xp,
+        )
