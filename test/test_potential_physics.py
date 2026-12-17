@@ -40,6 +40,14 @@ ELEMENTS = (6, 14, 29, 79)
 PRECISIONS = ("float32", "float64")
 
 
+# These densities are not a valence density of their atoms (random values, no
+# electrons, or all of them), so ChargeDensityPotential warns that the core
+# counts do not match; the warning is not what these tests are about.
+ignore_core_count_warning = pytest.mark.filterwarnings(
+    "ignore:charge_density integrates to:UserWarning"
+)
+
+
 def _f0(parametrization, Z) -> float:
     """``projected_scattering_factor(k=0)``.
 
@@ -560,6 +568,8 @@ def _charge_density_potential(
         slice_thickness=slice_thickness,
         device=device,
         reference=reference,
+        # these densities hold every electron of the atom: no core to subtract
+        valence_electrons={atoms.get_chemical_symbols()[0]: Z},
     )
 
 
@@ -575,6 +585,7 @@ def _gaussian_electrons(Z, z0, sigma):
     return Z * np.exp(-r2 / (2 * sigma**2)) / (2 * np.pi * sigma**2) ** 1.5
 
 
+@ignore_core_count_warning
 @pytest.mark.float64
 @devices
 def test_charge_density_point_charges_give_the_ewald_projected_potential(device):
@@ -763,6 +774,7 @@ def _reference_potential(name, reference, sampling, device):
         slice_thickness=0.5,
         device=device,
         reference=reference,
+        valence_electrons={"C": 6},  # all electrons are in the density: no core
     )
     with config.set({"precision": "float64"}):
         array = asnumpy(potential.build(lazy=False).array)

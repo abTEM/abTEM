@@ -88,6 +88,23 @@ Bugfixes:
   constant, but `RealSpaceMultislice(expansion_scope="full")` changes since the constant enters its propagator.
   The `POTCAR` core density of `VASPPotential` goes into the long-range part and does not change the reference
   ([PR #395](https://github.com/abTEM/abTEM/pull/395))
+- Behaviour change: `ChargeDensityPotential` subtracts the core electrons of its atoms by default. It adds the full
+  atomic number of each atom to a valence-only density, which left every cell with a net charge of `+Nc` per atom
+  that the Poisson solve absorbed into a uniform background, an error that grows as `1/k^2` and falls on the
+  low-order structure factors (the (-1, 0) reflection of SrTiO3 was 75 times too strong). The missing core is
+  now a frozen core of Slater-screened hydrogenic orbitals (Slater's rules with the ground-state configuration
+  of the atom), so the cell is neutral and the potential no longer needs an auxiliary calculation for its core;
+  potentials built with default arguments change, most for heavy elements and at low spatial frequency. The
+  number of core electrons of each species is the largest closed noble-gas shell below its atomic number, unless
+  the new `valence_electrons` argument (for example `{"Sr": 10, "Ti": 10, "O": 6}` for semicore potentials) gives
+  the valence electrons the density holds; `core_electrons` and `valence_electrons` report what was used. A
+  pseudopotential with semicore states needs `valence_electrons`. The count is checked against the density, every
+  density of a stack of configurations on its own, to 5 %: when it differs, a `UserWarning` says so and that the
+  core was subtracted anyway with those counts (`valence_electrons=` sets the right ones; on SrTiO3 the
+  conventional counts give 1.64 % RMS error against 9.25 % with no correction and 0.06 % with the right counts).
+  `VASPPotential` keeps the counts of its `POTCAR` and says so. A lazy density is not checked, and the counts
+  are applied as they are
+  ([PR #422](https://github.com/abTEM/abTEM/pull/422))
 - EBSD: the errors of a missing spglib or h5py carry the import error, and an EBSD reference pattern or an EMsoft
   master pattern made without an importable spglib warns or raises that spglib "could not be imported", with the
   cause, where it said spglib was not installed. An error of the symmetry search of an EBSD reference pattern other

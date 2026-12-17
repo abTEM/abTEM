@@ -275,3 +275,30 @@ def test_no_warning_when_density_matches_potcar_valence_count(
         VASPPotential(
             carbon_atoms, charge_density_3d, potcar=fake_potcar, sampling=0.1
         )
+
+
+@pytest.mark.parametrize("electrons", [6.0, 2.0], ids=["excess", "shortfall"])
+def test_mismatched_density_still_subtracts_potcars_core_and_says_so(
+    carbon_atoms, fake_potcar, electrons
+):
+    """On a density that does not hold the POTCAR's 4 valence electrons the potential
+    still subtracts POTCAR's core density, so `core_electrons` stays POTCAR's and the
+    warning names the POTCAR and AECCAR2 -- not `valence_electrons=`, which
+    VASPPotential does not take -- and points at the caller's line."""
+    rho = np.random.RandomState(0).rand(16, 16, 16)
+    rho *= electrons / (rho.sum() * carbon_atoms.cell.volume / rho.size)
+
+    with pytest.warns(UserWarning, match="integrates to") as record:
+        potential = VASPPotential(carbon_atoms, rho, potcar=fake_potcar, sampling=0.5)
+
+    message = str(record[0].message)
+    assert f"integrates to {electrons:.2f} electrons" in message
+    assert "POTCAR implies 4.00 valence electrons" in message
+    assert "AECCAR0+AECCAR2" in message
+    assert "POTCAR's core density is subtracted" in message
+    assert "valence_electrons" not in message
+    assert record[0].filename == __file__
+
+    assert potential.core_electrons == {"C": pytest.approx(2.0, rel=1e-6)}
+    # the form factor that is subtracted is POTCAR's core density, 2 electrons at G = 0
+    assert potential._core_density_correction["C"](0.0) == pytest.approx(2.0, rel=1e-3)

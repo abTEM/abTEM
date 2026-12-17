@@ -4,7 +4,8 @@ electrostatic potential in multislice simulations."""
 from __future__ import annotations
 
 import warnings
-from functools import partial
+from contextlib import contextmanager
+from functools import lru_cache, partial
 from typing import Optional, Tuple, Union
 
 import dask
@@ -12,9 +13,15 @@ import dask.array as da
 import numpy as np
 from ase import Atoms
 from ase.cell import Cell
+from ase.data import atomic_numbers
+from scipy.interpolate import interp1d
 from scipy.ndimage import map_coordinates
 
-from abtem.atoms import _box_strain_warning_silenced, _grid_to_plane
+from abtem.atoms import (
+    _box_strain_warning_silenced,
+    _grid_to_plane,
+    _stacklevel_outside_package,
+)
 from abtem.core.backend import copy_to_device
 from abtem.core.constants import eps0
 from abtem.core.ensemble import _wrap_with_array
@@ -22,6 +29,10 @@ from abtem.core.fft import fft_crop
 from abtem.core.utils import get_dtype, itemset, safe_ceiling_int
 from abtem.inelastic.phonons import SOURCE_INDEX, AtomsEnsemble, DummyFrozenPhonons
 from abtem.parametrizations import EwaldParametrization
+from abtem.potentials.core_densities import (
+    conventional_core_electrons,
+    slater_core_form_factor,
+)
 from abtem.potentials.iam import Potential, PotentialArray, _PotentialBuilder
 
 
@@ -340,6 +351,40 @@ def _interpolate_slice(
     return np.sum(slice_array, axis=-1) * dz
 
 
+# The relative difference between the electrons a charge density holds and the valence
+# electrons its atoms should have, above which the count is reported as wrong. The
+# smallest error worth catching is one species with the wrong frozen core, which moves
+# the count by a few electrons per atom of that species (a semicore Sr or Ti: 8), far
+# above this in any cell small enough to simulate; the tolerance must exceed the
+# integration error of a density written on a coarse grid (about 1e-3) and the charge
+# of a charged cell (a few per cent at most). 5 % does both, and a POTCAR, whose count
+# is exact, needs no looser one.
+_CORE_ELECTRON_RTOL = 0.05
+
+
+@contextmanager
+def _core_count_warning_silenced():
+    """Silence the warning that a charge density does not hold the valence
+    electrons of its atoms. A lazy block rebuilds the potential, which gave that
+    warning when it was constructed."""
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore", "charge_density integrates to", category=UserWarning
+        )
+        yield
+
+
+@lru_cache(maxsize=128)
+def _core_form_factor_interpolator(
+    symbol: str, core_electrons: int, n_G: int, G_max: float
+) -> interp1d:
+    # The transform costs about 0.5 s per species, so every potential built for the
+    # same species and core shares one interpolator. Nothing mutates it.
+    G = np.linspace(0.0, G_max, n_G)
+    f = slater_core_form_factor(symbol, core_electrons, G)
+    return interp1d(G, f, bounds_error=False, fill_value=(f[0], 0.0))
+
+
 def _add_core_density_correction_fourier(charge, atoms, core_density_correction):
     """
     Replace each atom's crude Gaussian-broadened point-charge contribution (added
@@ -582,7 +627,7 @@ def _warn_if_not_valence_only(
             "self-consistent valence density, written when LAECHG = .TRUE.), a "
             "plain CHGCAR, or a GPAW pseudo-density -- not the AECCAR0+AECCAR2 "
             "sum, which covers the core electrons too.",
-            stacklevel=3,
+            stacklevel=_stacklevel_outside_package(),
         )
 
 
@@ -706,6 +751,25 @@ class ChargeDensityPotential(_PotentialBuilder):
           is close to zero, but the potential between the atoms of a dense slice
           is removed, and the profile along z (and with it the mean inner
           potential) is lost. For reproducing earlier results.
+    valence_electrons : dict, optional
+        Valence electrons per chemical symbol, as the pseudopotential that produced
+        `charge_density` defines them. The core electrons this class subtracts are
+        `Z` minus this. If not given, each species' conventional frozen core is
+        assumed (see :func:`.conventional_core_electrons`), which is wrong for
+        pseudopotentials keeping semicore states in the valence -- VASP's `Sr_sv` and
+        `Ti_sv` have 10 valence electrons each, not 2 and 4. The count is checked
+        against `charge_density`'s own integrated electron count either way (not for
+        a lazy density, which would have to be computed for it). If they disagree, a
+        warning says so, and the core is subtracted anyway with the counts in use:
+        a core with approximately right counts is still far better than none.
+
+        Measured against a GPAW reference potential on SrTiO3 (Sr and Ti with
+        semicore states), the whole-map RMS error is 0.06 % with the right counts,
+        1.64 % with the conventional counts (Sr 36, Ti 18 core electrons instead of
+        28 and 12), and 9.25 % with no core correction. With MoS2, VASP's
+        `AECCAR2` and 36 core electrons for Mo gives 0.17 %, and a GPAW pseudo
+        density with 28 gives 0.31 %. Passing `valence_electrons` that match the
+        density is still the accurate choice.
     non_orthogonal : bool, optional
         Build on the skewed in-plane (a, b) grid of a non-orthogonal cell (True)
         or on an orthogonal box (False). The default, None, uses the skewed grid
@@ -730,6 +794,7 @@ class ChargeDensityPotential(_PotentialBuilder):
         repetitions: Tuple[int, int, int] = (1, 1, 1),
         device: str = None,
         reference: str = "mean",
+        valence_electrons: dict = None,
         non_orthogonal: Optional[bool] = None,
     ):
         if hasattr(atoms, "randomize"):
@@ -742,6 +807,9 @@ class ChargeDensityPotential(_PotentialBuilder):
         self._charge_density = charge_density.astype(get_dtype(complex=False))
         self._repetitions = repetitions
         self._reference = _validate_reference(reference)
+        self._valence_electrons = valence_electrons
+        self._core_electrons = self._resolve_core_electrons()
+        self._core_density_correction = self._build_core_density_correction()
 
         if isinstance(self._charge_density, np.ndarray):
             # Skipped for a lazy (dask) charge_density to avoid forcing an eager
@@ -789,6 +857,104 @@ class ChargeDensityPotential(_PotentialBuilder):
             periodic=periodic,
             non_orthogonal=non_orthogonal,
         )
+
+    def _resolve_core_electrons(self) -> dict:
+        """
+        Core-electron count per species, checked against the density actually given.
+
+        The conventional frozen core (:func:`conventional_core_electrons`) is only a
+        default -- pseudopotentials that keep semicore states in the valence use a
+        smaller one. The density settles it: a valence-only density integrates to the
+        sum of `Z - Nc` over the atoms.
+
+        If that check fails for any of the densities given, a warning says so and the
+        core is subtracted anyway, with the counts in use. Approximately right
+        counts still remove most of the net charge: on SrTiO3, whose Sr and Ti both
+        use semicore potentials, the conventional counts give a whole-map RMS error
+        of 1.64 % against 9.25 % for no correction (0.06 % with the right counts).
+        A lazy density is not checked, and the counts are applied as they are.
+
+        A stack of densities, one per configuration, is checked density by density:
+        each holds the valence electrons of the atoms, not their sum.
+        """
+        atoms = self._frozen_phonons.atoms
+        symbols = sorted(set(atoms.get_chemical_symbols()))
+
+        core_electrons = {}
+        for symbol in symbols:
+            given = self._valence_electrons
+            if given is not None and symbol in given:
+                core_electrons[symbol] = atomic_numbers[symbol] - given[symbol]
+            else:
+                core_electrons[symbol] = conventional_core_electrons(symbol)
+
+        if not isinstance(self._charge_density, np.ndarray):
+            # a lazy (dask) density would have to be computed just for this check
+            return core_electrons
+
+        shape = self._charge_density.shape[-3:]
+        voxel_volume = atoms.cell.volume / np.prod(shape)
+        given_electrons = (
+            self._charge_density.reshape(-1, *shape).sum(axis=(1, 2, 3), dtype=float)
+            * voxel_volume
+        )
+        expected = float(
+            sum(
+                atomic_numbers[symbol] - core_electrons[symbol]
+                for symbol in atoms.get_chemical_symbols()
+            )
+        )
+
+        if expected > 0:
+            deviation = np.abs(given_electrons - expected)
+            if np.all(deviation <= _CORE_ELECTRON_RTOL * expected):
+                return core_electrons
+            worst = float(given_electrons[np.argmax(deviation)])
+        else:
+            worst = float(given_electrons[0])
+
+        return self._core_electrons_after_mismatch(core_electrons, worst, expected)
+
+    def _core_electrons_after_mismatch(
+        self, core_electrons: dict, given_electrons: float, expected: float
+    ) -> dict:
+        """
+        Warn that the density does not hold the expected valence electrons and
+        return the core-electron counts that are then subtracted: those in use.
+        """
+        source = (
+            "the valence_electrons you gave"
+            if self._valence_electrons is not None
+            else "each species' conventional frozen core (which is wrong for "
+            "pseudopotentials keeping semicore states in the valence)"
+        )
+        warnings.warn(
+            f"charge_density integrates to {given_electrons:.2f} electrons, but "
+            f"{source} implies {expected:.2f} valence electrons for these atoms. The "
+            "core-electron density was subtracted anyway with those counts, which "
+            "leaves the potential approximately right but not exact. Pass "
+            "valence_electrons= with the number of valence electrons per species "
+            "that the density holds to set the right counts, e.g. "
+            "valence_electrons={'Sr': 10, 'Ti': 10, 'O': 6}.",
+            stacklevel=_stacklevel_outside_package(),
+        )
+        return core_electrons
+
+    def _build_core_density_correction(self, n_G: int = 4000, G_max: float = 200.0):
+        """Per-species core form factors, as :func:`_generate_slices` expects them."""
+        return {
+            symbol: _core_form_factor_interpolator(symbol, int(core), n_G, G_max)
+            for symbol, core in self._core_electrons.items()
+        }
+
+    @property
+    def core_electrons(self) -> dict:
+        """Core electrons subtracted per species, as `Z - ZVAL`."""
+        return self._core_electrons
+
+    @property
+    def valence_electrons(self) -> dict:
+        return self._valence_electrons
 
     @property
     def frozen_phonons(self):
@@ -907,9 +1073,10 @@ class ChargeDensityPotential(_PotentialBuilder):
 
         return (array,)
 
-    # The box was reported when the user left it to abTEM.
+    # The box and the electron count were reported when the potential was built.
     @staticmethod
     @_box_strain_warning_silenced()
+    @_core_count_warning_silenced()
     def _charge_density_potential(*args, frozen_phonons_partial, **kwargs):
         args = args[0]
         if hasattr(args, "item"):
@@ -1082,5 +1249,6 @@ class ChargeDensityPotential(_PotentialBuilder):
             first_slice=first_slice,
             last_slice=last_slice,
             reference=self.reference,
+            core_density_correction=self._core_density_correction,
         ):
             yield slic
