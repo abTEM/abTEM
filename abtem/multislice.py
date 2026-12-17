@@ -35,6 +35,7 @@ from abtem.core.utils import (
     get_dtype,
 )
 from abtem.detectors import BaseDetector, WavesDetector, validate_detectors
+from abtem._exact_root import _exact_root_step, _member_tilts
 from abtem.finite_difference import LaplaceOperator
 from abtem.finite_difference import multislice_step as realspace_multislice_step
 from abtem.inelastic.core_loss import (
@@ -1044,6 +1045,87 @@ class RealSpaceMultislice:
         warnings.warn(message, FutureWarning, stacklevel=_stacklevel_outside_package())
 
 
+@dataclass(frozen=True)
+class LanczosMultislice:
+    """
+    Multislice algorithm with the exact one-way root of the full operator,
+    ``sqrt(k^2 + laplacian + 2 k sigma V) - k``, evaluated by a Lanczos iteration on
+    the Fourier coefficients of the wave (where the Laplacian is exact), with the
+    backscatter correction of every slice (Eq. 10 in Micron 190 (2025) 103778).
+
+    The potential is inside the root, not a phase grating after it, and the wave
+    backscattered at each slice is subtracted from the forward wave. Against an exact
+    two-way solution with the same beams (graphene, MoS2 and SrTiO3), the beams at
+    large angles are within 4.4 % from 1 to 5 keV and within 3.7 % at 10 keV, where
+    the split step is up to 63 % off at 1 keV and the Taylor series of the operator
+    diverges. Only the beams below ``propagating_cutoff / wavelength`` are kept; the
+    grazing and evanescent beams beyond it, which couple to them, are left out.
+    Detectors with ``reflected=True`` measure the reflected wave. A tilted wave is
+    propagated in the frame of its direction, as in ``FourierMultislice``.
+
+    The potential per unit thickness enters the root, so the potential needs a finite
+    projection (``projection="finite"``): with the infinite projection the result does
+    not converge with the slice thickness, and the multislice warns. The iteration
+    keeps a Krylov basis of up to ``max_iterations + 1`` waves for each wave, which
+    the automatic ``max_batch`` allows for; on a CPU it takes about three times as
+    long as ``FourierMultislice`` (graphene at 1 keV: 13.8 s against 4.4 s).
+
+    Parameters
+    ----------
+    propagating_cutoff : float, optional
+        Fraction of the wave number 1 / wavelength kept (default 0.95): beams beyond
+        it, evanescent and grazing, are removed.
+    tolerance : float, optional
+        Change of the coefficients of the Lanczos iteration below which a function of
+        the operator is converged (default 1e-8). The functions of the backscattered
+        component, itself a correction of a few percent, are converged to at most
+        1e-5.
+    max_iterations : int, optional
+        Maximum number of Lanczos iterations (default 60).
+    """
+
+    propagating_cutoff: float = 0.95
+    tolerance: float = 1e-8
+    max_iterations: int = 60
+
+    def __post_init__(self):
+        if not 0.0 < self.propagating_cutoff < 1.0:
+            raise ValueError("propagating_cutoff must be between 0 and 1")
+        if self.tolerance <= 0.0:
+            raise ValueError("tolerance must be positive")
+        if self.max_iterations < 2:
+            raise ValueError("max_iterations must be at least 2")
+
+
+def _projection_integrator(potential):
+    """The integrator of `potential`, or of the unit that a `CrystalPotential` repeats
+    (through any nesting); None for a potential without one, such as a built array."""
+    while potential is not None:
+        integrator = getattr(potential, "integrator", None)
+        if integrator is not None:
+            return integrator
+        potential = getattr(potential, "potential_unit", None)
+    return None
+
+
+def _warn_if_infinite_projection(potential) -> None:
+    """Warn that the full operator does not converge with the infinite projection."""
+    from abtem.core.utils import _stacklevel_outside_package
+    from abtem.integrals import ScatteringFactorProjectionIntegrals
+
+    integrator = _projection_integrator(potential)
+    if isinstance(integrator, ScatteringFactorProjectionIntegrals):
+        warnings.warn(
+            "the full operator needs the potential per unit thickness, but the "
+            "infinite projection (the default) puts the whole projected potential of "
+            "an atom in the slice that holds it, which grows as 1 / thickness when the "
+            "slices get thinner, so the result does not converge. Build the potential "
+            "with projection='finite'.",
+            UserWarning,
+            stacklevel=_stacklevel_outside_package(),
+        )
+
+
 def _uses_phase_scramble_mixing(potential) -> bool:
     """Whether `potential` yields phase-scrambled slices (see `CrystalPotential`)."""
     return getattr(potential, "_phase_scrambles", False)
@@ -1083,7 +1165,9 @@ def multislice_and_detect(
     waves: Waves,
     potential: BasePotential,
     detectors: Optional[list[BaseDetector]] = None,
-    algorithm: FourierMultislice | RealSpaceMultislice = FourierMultislice(),
+    algorithm: (
+        FourierMultislice | RealSpaceMultislice | LanczosMultislice
+    ) = FourierMultislice(),
     return_backscattered: Optional[bool] = None,
     pbar: bool = False,
     potential_chunk_size: int | str = "auto",
@@ -1126,8 +1210,11 @@ def multislice_and_detect(
         potential configuration (it has no exit-plane axis); it needs an algorithm
         that reflects, and the backscattered wave of every slice is kept until the
         end of the pass.
-    algorithm : FourierMultislice or RealSpaceMultislice, optional
+    algorithm : FourierMultislice, RealSpaceMultislice or LanczosMultislice, optional
         Algorithm used for multislice operator (default is FourierMultislice()).
+        Detectors with ``reflected=True`` need one that reflects:
+        ``LanczosMultislice`` (or the deprecated
+        ``RealSpaceMultislice(expansion_scope="full")``).
     return_backscattered : bool, optional
         Deprecated: use a detector with ``reflected=True``. If True, the backscattered
         waves at every exit plane go to the last detector, a ``WavesDetector``.
@@ -1160,9 +1247,11 @@ def multislice_and_detect(
     waves = waves.copy()
 
     if return_backscattered:
+        # the deprecated flag is only for the deprecated series of the full operator
         if not _is_full_expansion_scope(algorithm):
             raise ValueError(
-                "Backscattering contributions require expansion_scope='full'."
+                "Backscattering contributions require expansion_scope='full'; "
+                "for LanczosMultislice use a detector with reflected=True."
             )
         # A slice's backscattered wave is kept only at an exit plane, and the
         # back-propagation sums the kept waves into the entrance plane.
@@ -1195,7 +1284,23 @@ def multislice_and_detect(
                 order=algorithm.order,
             )
 
+    elif isinstance(algorithm, LanczosMultislice):
+        _warn_if_infinite_projection(potential)
+
+        # the operator has the tilt of the beams in it: no translation
+        def multislice_step(waves, potential_slice, next_slice=None):
+            return _exact_root_step(
+                waves,
+                potential_slice,
+                next_slice,
+                algorithm.propagating_cutoff,
+                algorithm.tolerance,
+                algorithm.max_iterations,
+            )
+
     else:
+        if _is_full_expansion_scope(algorithm):
+            _warn_if_infinite_projection(potential)
         laplace_operator = LaplaceOperator(algorithm.derivative_accuracy)
 
         def multislice_step(waves, potential_slice, next_slice=None):
@@ -1434,8 +1539,8 @@ def multislice_and_detect(
 
 
 _REFLECTED_DETECTORS_MESSAGE = (
-    "a detector with reflected=True needs an algorithm that reflects; only "
-    "RealSpaceMultislice(expansion_scope='full') does"
+    "a detector with reflected=True needs an algorithm that reflects: "
+    "LanczosMultislice (or the deprecated RealSpaceMultislice(expansion_scope='full'))"
 )
 
 
@@ -1451,7 +1556,9 @@ def _warn_return_backscattered() -> None:
 
 def _reflects(algorithm) -> bool:
     """Whether a multislice algorithm makes a backscattered wave at every slice."""
-    return _is_full_expansion_scope(algorithm)
+    return isinstance(algorithm, LanczosMultislice) or _is_full_expansion_scope(
+        algorithm
+    )
 
 
 def _with_round_trip_phase(waves: Waves, depth: float, reference_wave_number):
@@ -1502,15 +1609,7 @@ def _reference_wave_numbers(waves: Waves) -> np.ndarray:
     """The longitudinal wave number k_z = k / N [rad/Å] of every member of `waves`,
     with N = sqrt(1 + tan^2(tilt_x) + tan^2(tilt_y)) of its base tilt plus its tilt
     axes: the wave number that a step takes out of a wave along its direction."""
-    shape = waves.shape[:-2]
-    tilts = np.broadcast_to(np.asarray(waves.base_tilt, dtype=float), shape + (2,))
-    tilts = tilts.copy()
-    for i, axis in enumerate(waves.ensemble_axes_metadata):
-        if hasattr(axis, "tilt"):
-            values = np.asarray(axis.tilt, dtype=float).reshape(-1, 2)
-            extent = [1] * len(shape) + [2]
-            extent[i] = len(values)
-            tilts += values.reshape(extent)
+    tilts = _member_tilts(waves)
     tangent = np.tan(tilts / 1e3)
     return 2 * np.pi / waves.wavelength / np.sqrt(1 + np.sum(tangent**2, axis=-1))
 
@@ -1568,9 +1667,10 @@ _DETECTORS_ELASTIC_MESSAGE = (
 )
 
 
-_FULL_EXPANSION_SCOPE_MESSAGE = (
-    "RealSpaceMultislice(expansion_scope='full') is not supported by the "
-    "core-loss multislice. Use FourierMultislice or RealSpaceMultislice()."
+_FULL_OPERATOR_CORE_LOSS_MESSAGE = (
+    "LanczosMultislice and RealSpaceMultislice(expansion_scope='full') are not "
+    "supported by the core-loss multislice. Use FourierMultislice or "
+    "RealSpaceMultislice()."
 )
 
 
@@ -1623,8 +1723,8 @@ def transition_potential_multislice_and_detect(
         # before a graph is built, but the driver is also a public entry point.
         raise NotImplementedError(_DETECTORS_ELASTIC_MESSAGE)
 
-    if _is_full_expansion_scope(algorithm):
-        raise NotImplementedError(_FULL_EXPANSION_SCOPE_MESSAGE)
+    if _reflects(algorithm):
+        raise NotImplementedError(_FULL_OPERATOR_CORE_LOSS_MESSAGE)
 
     _require_no_phase_scramble_mixing(potential, "the core-loss multislice")
 
