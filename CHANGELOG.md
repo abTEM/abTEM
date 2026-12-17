@@ -35,6 +35,8 @@ Features:
 
 Bugfixes:
 
+- `GridScan.num_positions` is the number of probe positions, `gpts[0] * gpts[1]`, as `len(scan)` already was; it
+  was the number of rows, `gpts[0]` ([PR #738](https://github.com/abTEM/abTEM/pull/738))
 - EBSD: the errors of a missing spglib or h5py carry the import error, and an EBSD reference pattern or an EMsoft
   master pattern made without an importable spglib warns or raises that spglib "could not be imported", with the
   cause, where it said spglib was not installed. An error of the symmetry search of an EBSD reference pattern other

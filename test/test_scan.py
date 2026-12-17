@@ -230,6 +230,23 @@ def test_scans_of_one_position_are_accepted():
     assert GridScan(start=(0.0, 0.0), end=(1.0, 1.0), gpts=(1, 4)).shape == (1, 4)
 
 
+@pytest.mark.parametrize(
+    "scan, expected",
+    [
+        (GridScan(start=(0.0, 0.0), end=(5.43, 5.43), gpts=(48, 32)), 48 * 32),
+        (GridScan(start=(0.0, 0.0), end=(5.43, 5.43), gpts=(1, 4)), 4),
+        (LineScan(start=(0.0, 0.0), end=(3.0, 3.0), gpts=7), 7),
+        (CustomScan([(0.0, 0.0), (1.0, 0.5), (2.0, 1.0)]), 3),
+        (CustomScan(np.zeros((0, 2))), 0),
+    ],
+    ids=["grid", "grid-single-row", "line", "custom", "custom-empty"],
+)
+def test_num_positions_counts_every_position(scan, expected):
+    """Regression test: a GridScan's num_positions was its number of rows, gpts[0]."""
+    assert scan.num_positions == len(scan) == expected
+    assert len(scan.get_positions().reshape(-1, 2)) == expected
+
+
 # def test_source_offset():
 #     distribution = GaussianDistribution(4, num_samples=4, dimension=2)
 #
