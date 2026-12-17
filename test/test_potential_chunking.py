@@ -1012,7 +1012,9 @@ class TestCrystalPotentialChunking:
         )
 
     @pytest.mark.filterwarnings(
-        "ignore:RealSpaceMultislice\\(expansion_scope='full'\\):FutureWarning"
+        "ignore:RealSpaceMultislice\\(expansion_scope='full'\\):FutureWarning",
+        # the unit has the infinite projection: lazy against built does not mind
+        "ignore:the full operator needs the potential per unit thickness:UserWarning",
     )
     def test_an_unseeded_crystal_backscatters_as_it_builds(self):
         """The backward pass of full-expansion backscattering, which calls
