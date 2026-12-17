@@ -1009,8 +1009,14 @@ class RealSpaceMultislice:
         Deprecated. ``"full"`` expands the transmission operator too, with the
         backscatter correction of each slice (Eq. 10 in Micron 190 (2025) 103778):
         the series of the full operator, which diverges below about 5 keV and will be
-        removed. ``LanczosMultislice`` evaluates that operator exactly. The split step
-        (``"propagator"``, or the argument left out) is stored as None.
+        removed. The inverse wave number of the backscatter is the series of Eq. 13,
+        which converges only for in-plane frequencies below 1/wavelength; above it the
+        truncated series grows with the order. The antialiasing aperture passes such
+        frequencies when the sampling is below about wavelength / 3.
+        ``LanczosMultislice`` evaluates that operator exactly and keeps only the
+        frequencies below 0.95/wavelength. The reflected wave needs vacuum slices
+        around the specimen, see :class:`.BaseDetector`.
+        The split step (``"propagator"``, or the argument left out) is stored as None.
     """
 
     order: int = 1
@@ -1060,7 +1066,8 @@ class LanczosMultislice:
     the split step is up to 63 % off at 1 keV and the Taylor series of the operator
     diverges. Only the beams below ``propagating_cutoff / wavelength`` are kept; the
     grazing and evanescent beams beyond it, which couple to them, are left out.
-    Detectors with ``reflected=True`` measure the reflected wave. A tilted wave is
+    Detectors with ``reflected=True`` measure the reflected wave, which needs vacuum
+    slices around the specimen (see :class:`.BaseDetector`). A tilted wave is
     propagated in the frame of its direction, as in ``FourierMultislice``.
 
     The potential per unit thickness enters the root, so the potential needs a finite
