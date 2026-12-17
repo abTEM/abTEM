@@ -105,6 +105,34 @@ Bugfixes:
   GPU 1 and `0` on GPU 0; `1` raised a `TypeError` and `0` was ignored, spanning every GPU. `false` no longer spans
   every GPU either: it reaches dask-cuda's own error about `CUDA_VISIBLE_DEVICES`
   ([PR #734](https://github.com/abTEM/abTEM/pull/734))
+- `SMatrix.transition_potential_scan` with `reduction="beam_basis"` or `"bipartite"` (or the BiP-PRISM options
+  `partitions_s1`, `partitions_s2`, `collection_angle`, `focal_backprop`) raises its `NotImplementedError` for a
+  downsampled S-matrix, which is what the default `downsample="cutoff"` makes, when it is called, also for
+  `lazy=True`, and the message names `downsample=False`; a lazy scan raised only when computed, and an eager one
+  only after the setup. The docstrings say that these reductions need `downsample=False`
+- `SMatrix.reduce` honours `max_batch_reduction` for `lazy=False` and for `lazy=True` with
+  `disable_s_matrix_chunks=True`, C-PRISM (`upsample=True`) included; both ran every scan position as one batch.
+  An invalid `max_batch_reduction` (zero, a string other than `"auto"`, a non-integer, null) is now refused on those
+  paths, with the errors the chunked lazy path already gave, where it was ignored
+- The configuration `fft` is read in any case (`"NumPy"`, `"FFTW"`), and any value other than `"numpy"`, `"fftw"`
+  and `"mkl"` uses FFTW with a `UserWarning` naming the key, where it raised a `RuntimeError` without a message in
+  the first FFT
+- An invalid configuration `device` (not a string) raises a `ValueError` naming the key, where it failed an `assert`
+  (nothing under `python -O`), and `get_array_module()` recursed without end for `device: null`. An invalid
+  configuration `precision` raises a `ValueError` naming the key, where it raised a `RuntimeError`: code that caught
+  that `RuntimeError` must catch `ValueError`
+- The switch configurations `dask.lazy`, `diagnostics.progress_bar` (which also takes `"tqdm"`), `dask.multi-gpu`,
+  `torch.emulate-float64`, `warnings.overspecified-grid`, `fftw.allow_fallback`, `visualize.use_tex`,
+  `visualize.continuous_update` and `visualize.autoscale` take `true` or `false`, `1` or `0`, and `null` is off. Any
+  other value takes the default of the key, with a `UserWarning` naming it: off for the keys whose default is off
+  (a quoted `"false"` for `dask.multi-gpu` used to start a dask-cuda cluster), on for the others. `null` for
+  `visualize.continuous_update` raised an error. A key missing from the configuration, because `config.set` replaced
+  its section, takes the default silently; for `visualize.use_tex` that is on, where `format_label`, `format_value`,
+  `format_title` and `format_units` took it as off
+- The docstrings of `pseudo_voigtian` and `Measurements.pseudo_voigtian_filter` say what `eta` weights (the peak
+  heights of the Gaussian and the Lorentzian in `pseudo_voigtian`, the areas of the two filter kernels in the
+  filter), and no longer attribute the pseudo-Voigt model to Nguyen et al. (2014); they cite Verbeeck et al. (2012)
+  for the Gaussian plus Lorentzian source. No result changes
 
 ## 1.1.0
 
