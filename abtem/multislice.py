@@ -35,7 +35,8 @@ from abtem.core.utils import (
     get_dtype,
 )
 from abtem.detectors import BaseDetector, WavesDetector, validate_detectors
-from abtem.finite_difference import LaplaceOperator, _exact_root_step, _member_tilts
+from abtem._exact_root import _exact_root_step, _member_tilts
+from abtem.finite_difference import LaplaceOperator
 from abtem.finite_difference import multislice_step as realspace_multislice_step
 from abtem.inelastic.core_loss import (
     TransitionPotential,

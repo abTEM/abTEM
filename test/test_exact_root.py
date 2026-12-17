@@ -9,7 +9,7 @@ from utils import devices, to_host_array
 
 import abtem
 from abtem.core.energy import energy2sigma, energy2wavelength
-from abtem.finite_difference import _exact_root_step
+from abtem._exact_root import _exact_root_step
 from abtem.multislice import LanczosMultislice, RealSpaceMultislice
 
 pytestmark = pytest.mark.filterwarnings(

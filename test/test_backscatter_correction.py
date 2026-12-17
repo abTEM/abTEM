@@ -9,7 +9,8 @@ from utils import to_host_array
 
 import abtem
 from abtem.antialias import antialias_aperture
-from abtem.finite_difference import LaplaceOperator, _exact_root_step, multislice_step
+from abtem._exact_root import _exact_root_step
+from abtem.finite_difference import LaplaceOperator, multislice_step
 from abtem.multislice import LanczosMultislice, RealSpaceMultislice
 
 def _sto_potential(**kwargs):
