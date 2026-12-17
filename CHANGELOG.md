@@ -123,6 +123,9 @@ Performance:
   `(num_components, n_x, n_y)` array. For a 512 x 512 frame with 1000 components, peak allocation per axis
   drops from ~4 GB to ~26 MB; values agree to float64 rounding
   ([PR #731](https://github.com/abTEM/abTEM/pull/731))
+- The Laplacian stencil of `RealSpaceMultislice` on a GPU indexes the array periodically in one kernel, where it
+  padded the array (several copy kernels), ran on the interior and returned a crop: 0.28 ms to 0.03 ms per
+  application in a profile on an RTX 4090 ([PR #629](https://github.com/abTEM/abTEM/pull/629))
 
 Documentation:
 
