@@ -154,7 +154,8 @@ def _max_batch_with_exit_planes(
     the chunk size.
 
     A block returns one output per exit plane and detector for each of its waves, all
-    in one chunk. The automatic batch of waves is divided by the output of the
+    in one chunk; with a detector of the reflected wave it also keeps one wave per
+    slice. The automatic batch of waves is divided by the output of the
     block, in units of one wave, when that exceeds one wave; an integer
     ``max_batch`` is returned as it is.
     """
@@ -174,12 +175,24 @@ def _max_batch_with_exit_planes(
         sized = waves_builder.copy()
         sized.energy = float(max(waves_builder.energy.values))
 
+    def output(detector):
+        return (
+            int(np.prod(detector._out_base_shape(sized)[0]))
+            * np.dtype(detector._out_dtype(sized)[0]).itemsize
+        )
+
+    detectors = validate_detectors(detectors, sized, allow_reflected=True)
     output_bytes = sum(
-        int(np.prod(detector._out_base_shape(sized)[0]))
-        * np.dtype(detector._out_dtype(sized)[0]).itemsize
-        for detector in validate_detectors(detectors, sized)
+        potential.num_exit_planes * output(detector)
+        for detector in detectors
+        if not detector.reflected
     )
-    ratio = -(-potential.num_exit_planes * output_bytes // wave_bytes)
+    if any(detector.reflected for detector in detectors):
+        # one reflected output, and the wave backscattered at every slice, which the
+        # block keeps until the end of the pass
+        output_bytes += sum(output(d) for d in detectors if d.reflected)
+        output_bytes += potential.num_slices * wave_bytes
+    ratio = -(-output_bytes // wave_bytes)
 
     if ratio <= 1:
         return max_batch
@@ -2238,6 +2251,8 @@ class Waves(BaseWaves, ArrayObject):
             converted to measurements after running the multislice algorithm.
             See `abtem.measurements.detect` for a list of implemented detectors. If
             not given, returns the wave functions themselves.
+            A detector with ``reflected=True`` measures the wave reflected at the
+            entrance (see :class:`.BaseDetector`).
         potential_chunk_size : int or str, optional
             Number of potential slices to build and hold in memory at once.
             ``"auto"`` (default) selects a size based on the available memory
@@ -2290,6 +2305,8 @@ class Waves(BaseWaves, ArrayObject):
             given, the exit wave functions are returned (equivalent to
             :class:`WavesDetector`).
             See abtem.measurements.detect for a list of implemented detectors.
+            A detector with ``reflected=True`` measures the wave reflected at the
+            entrance (see :class:`.BaseDetector`).
         max_batch : int, optional
             The number of wave functions in each chunk of the Dask array.
             If 'auto' (default), the batch size is automatically chosen based on the
@@ -2916,6 +2933,8 @@ class PlaneWave(WavesBuilder):
         detectors : Detector, list of detectors, optional
             A detector or a list of detectors defining how the wave functions should be
             converted to measurements after running the multislice algorithm.
+            A detector with ``reflected=True`` measures the wave reflected at the
+            entrance (see :class:`.BaseDetector`).
         max_batch : int, optional
             The number of wave functions in each chunk of the Dask array.
             If 'auto' (default), the batch size is automatically chosen based on the
@@ -3296,6 +3315,8 @@ class Probe(WavesBuilder):
             given, the exit wave functions are returned (equivalent to
             :class:`WavesDetector`). Use :meth:`Probe.scan` for a STEM simulation
             that defaults to the :class:`FlexibleAnnularDetector`.
+            A detector with ``reflected=True`` measures the wave reflected at the
+            entrance (see :class:`.BaseDetector`).
         max_batch : int, optional
             The number of wave functions in each chunk of the Dask array.
             If 'auto' (default), the batch size is automatically chosen based on the
@@ -3391,7 +3412,7 @@ class Probe(WavesBuilder):
             Additional keyword arguments forwarded to the inelastic multislice function
             (e.g. ``double_channel``, ``threshold``, ``algorithm``). ``algorithm`` is
             a :class:`.FourierMultislice` (default) or a
-            :class:`.RealSpaceMultislice` with ``expansion_scope="propagator"``.
+            :class:`.RealSpaceMultislice` taking the split step (its default).
 
         Returns
         -------
@@ -3450,6 +3471,8 @@ class Probe(WavesBuilder):
             exit wave functions, pass :class:`WavesDetector` or use
             :meth:`Probe.multislice`.
             See abtem.measurements.detect for a list of implemented detectors.
+            A detector with ``reflected=True`` measures the wave reflected at the
+            entrance (see :class:`.BaseDetector`).
         max_batch : int, optional
             The number of wave functions in each chunk of the Dask array.
             If 'auto' (default), the batch size is automatically chosen based on the

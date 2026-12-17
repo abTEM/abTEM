@@ -11,6 +11,15 @@ Features:
 - EBSD patterns by multislice reciprocity in the new `abtem.ebsd` package: `EBSD`, `EBSDReferencePattern`,
   `BackscatterDetector`, `EBSDPatternImages` and `ReferencePatternImages`, with a new `ebsd` extra (`h5py`,
   `spglib`) that `all` includes ([PR #612](https://github.com/abTEM/abTEM/pull/612))
+- Detectors take `reflected=True` to measure the wave reflected at the entrance of the specimen instead of the
+  transmitted one, e.g. `WavesDetector(reflected=True)` or `AnnularDetector(..., reflected=True)`, alongside the
+  detectors of the transmitted wave. It is the reflected wave with its sign, `-B psi` of the method (the deprecated
+  `return_backscattered` gives `B psi`), and angles are measured from -z. A reflected detector has no exit-plane axis
+  and needs no `exit_planes=1`, but a block of waves keeps the wave backscattered at every slice. The automatic
+  `max_batch` of `Probe.multislice`, `Probe.scan` and `PlaneWave.multislice` counts it; a lazy `Waves` array keeps its
+  chunks, and an eager run keeps it for all its waves at once. It needs a multislice algorithm that reflects
+  (`LanczosMultislice`, with #629), and is refused elsewhere (PRISM, the core-loss multislice)
+  ([PR #686](https://github.com/abTEM/abTEM/pull/686)).
 - Phonon-loss (thermal diffuse scattering) energy-loss workflow: `EnergyResolvedAtomsEnsemble`,
   `phonon_loss_diffraction_patterns`, `momentum_resolved_spectrum` and `MomentumResolvedSpectrum`,
   the `SpectralAnnularDetector` and `SpectralSlitDetector`, and detailed-balance thermal weighting that
@@ -32,6 +41,18 @@ Features:
   electrostatic potential, vector potential and magnetic field from the same calculator(s) in one call,
   returning a `GPAWMagneticFields` bundle with `.tile()`, `.combined_potential()` and `.show()`
   ([PR #326](https://github.com/abTEM/abTEM/pull/326))
+
+Deprecated (removed in 1.2):
+
+- `return_backscattered`: use a detector with `reflected=True`, which gives the reflected wave at the entrance only,
+  not at every exit plane, and with the opposite sign: the reflection `-B psi`, where `return_backscattered` gives
+  `B psi`. `RealSpaceMultislice(expansion_scope="full")`, the series of the full operator, which diverges below about
+  5 keV: use `LanczosMultislice`. The `expansion_scope` argument of `RealSpaceMultislice` and `FourierMultislice`.
+  Each warns with a `FutureWarning` when given, `return_backscattered=False` included; an algorithm still equals one
+  given `expansion_scope="propagator"`, and the split step is stored as `None`, so `dataclasses.replace` does not warn
+  about an argument that was not given. An unknown `expansion_scope` now raises, and so does
+  `FourierMultislice(expansion_scope="full")`, which failed when the multislice ran
+  ([PR #686](https://github.com/abTEM/abTEM/pull/686)).
 
 Bugfixes:
 
