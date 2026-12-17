@@ -375,7 +375,7 @@ def test_entrance_exit_plane_carries_no_core_loss_signal(device):
     """
     atoms = ase.build.bulk("Si", cubic=True) * (1, 1, 3)
     potential = abtem.Potential(
-        atoms, gpts=(64, 64), slice_thickness=1.4, exit_planes=3, device=device
+        atoms, gpts=(64, 64), num_slices=12, exit_planes=3, device=device
     )
     assert potential.exit_planes[0] == -1
 
@@ -1127,7 +1127,7 @@ class TestPotentialEnsembleAccumulation:
                 atoms, num_configs=num_configs, sigmas=0.05, seed=seed
             )
         potential = abtem.Potential(
-            ensemble, gpts=(64, 64), slice_thickness=2.0, exit_planes=exit_planes
+            ensemble, gpts=(64, 64), num_slices=2, exit_planes=exit_planes
         )
         probe = abtem.Probe(semiangle_cutoff=32, energy=ENERGY, extent=(8.0, 8.0))
         probe.grid.match(potential)
@@ -1216,16 +1216,14 @@ class TestPotentialEnsembleAccumulation:
         phonons = abtem.FrozenPhonons(
             atoms, num_configs=3, sigmas=0.05, seed=7, ensemble_mean=False
         )
-        potential = abtem.Potential(phonons, gpts=(64, 64), slice_thickness=2.0)
+        potential = abtem.Potential(phonons, gpts=(64, 64), num_slices=4)
         probe = abtem.Probe(semiangle_cutoff=32, energy=ENERGY, extent=(8.0, 8.0))
         probe.grid.match(potential)
         got = self._run(potential, probe, atoms, lazy=False)
         assert got.shape[0] == 3
 
         for index, configuration in enumerate(phonons):
-            single = abtem.Potential(
-                configuration, gpts=(64, 64), slice_thickness=2.0
-            )
+            single = abtem.Potential(configuration, gpts=(64, 64), num_slices=4)
             reference = self._run(single, probe, atoms, lazy=False)
             assert np.array_equal(got[index], reference), (
                 f"slot {index} does not hold configuration {index}"
@@ -1261,7 +1259,7 @@ class TestPrismPotentialEnsembleAccumulation:
             )
         )
         potential = abtem.Potential(
-            ensemble, gpts=(64, 64), slice_thickness=2.0, exit_planes=exit_planes
+            ensemble, gpts=(64, 64), num_slices=4, exit_planes=exit_planes
         )
         return atoms, potential
 
@@ -1321,9 +1319,11 @@ def test_ensemble_indices_handle_a_multi_axis_potential_ensemble(device):
         # A distinct atom position per member, so a mis-addressed member
         # differs from its reference.
         x = 1.0 + 0.4 * energy_index + 0.15 * config_index
+        # z off the slice boundaries (0, 1, 2, 3, 4), so no atom's slice depends on
+        # how a tie is assigned.
         return ase.Atoms(
             "Si2",
-            positions=[(x, 2.0, 1.0), (3.0, 3.0, 3.0)],
+            positions=[(x, 2.0, 1.5), (3.0, 3.0, 3.5)],
             cell=(5, 5, 4),
             pbc=True,
         )
@@ -1332,7 +1332,15 @@ def test_ensemble_indices_handle_a_multi_axis_potential_ensemble(device):
     snapshots = [
         [snapshot(e, c) for c in range(num_configs)] for e in range(num_energies)
     ]
-    potential_kwargs = dict(gpts=32, slice_thickness=1.0, exit_planes=2, device=device)
+    # Uniform slices for both: an ensemble of several configurations is not sliced
+    # commensurately with its first frame, a lone `Atoms` would be.
+    potential_kwargs = dict(
+        gpts=32,
+        slice_thickness=1.0,
+        exit_planes=2,
+        commensurate=False,
+        device=device,
+    )
     potential = abtem.Potential(
         abtem.EnergyResolvedAtomsEnsemble(snapshots, energies=[0.0, 0.05]),
         **potential_kwargs,
