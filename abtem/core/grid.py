@@ -183,7 +183,7 @@ class Grid(CopyMixin, EqualityMixin):
             self._extent is not None
             and self._gpts is not None
             and self._sampling is not None
-            and config.get("warnings.overspecified-grid")
+            and config._get_flag("warnings.overspecified-grid")
             and not np.allclose(np.array(self._extent) / self._gpts, self._sampling)
         ):
             warnings.warn("Overspecified grid, the provided sampling is ignored")

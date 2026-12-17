@@ -589,7 +589,7 @@ def get_fftw_object(
         if str(e) != "No FFTW wisdom is known for this plan.":
             raise
 
-        if not allow_new_wisdom and config.get("fftw.allow_fallback"):
+        if not allow_new_wisdom and config._get_flag("fftw.allow_fallback"):
             return getattr(pyfftw.builders, name)(array, axes=axes)
 
         elif not allow_new_wisdom:

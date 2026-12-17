@@ -57,7 +57,7 @@ def slider_from_axes_metadata(
         slider_type = axis_metadata._default_type
 
     if continuous_update is None:
-        continuous_update = config.get("visualize.continuous_update", False)
+        continuous_update = config._get_flag("visualize.continuous_update")
 
     values = axis_metadata.coordinates(length)
     options = _format_options(values)
@@ -172,7 +172,7 @@ class BaseGUI(widgets.HBox):
 
         self._continuous_update_toggle = widgets.ToggleButton(
             description="Continuous update",
-            value=config.get("visualize.continuous_update", False),
+            value=config._get_flag("visualize.continuous_update"),
         )
         for slider in sliders:
             link(
