@@ -1053,12 +1053,21 @@ class LanczosMultislice:
     backscatter correction of every slice (Eq. 10 in Micron 190 (2025) 103778).
 
     The potential is inside the root, not a phase grating after it, and the wave
-    backscattered at each slice is subtracted from the forward wave: against an exact
-    two-way solution the beams at large angles are within a few percent from 1 to 30
-    keV, where the split step is 30 to 40 % off below 5 keV and the Taylor series of
-    the operator diverges. Detectors with ``reflected=True`` measure the reflected
-    wave. A tilted wave is propagated in the frame of its direction, as in
-    ``FourierMultislice``. The potential must have finite projection.
+    backscattered at each slice is subtracted from the forward wave. Against an exact
+    two-way solution with the same beams (graphene, MoS2 and SrTiO3), the beams at
+    large angles are within 4.4 % from 1 to 5 keV and within 3.7 % at 10 keV, where
+    the split step is up to 63 % off at 1 keV and the Taylor series of the operator
+    diverges. Only the beams below ``propagating_cutoff / wavelength`` are kept; the
+    grazing and evanescent beams beyond it, which couple to them, are left out.
+    Detectors with ``reflected=True`` measure the reflected wave. A tilted wave is
+    propagated in the frame of its direction, as in ``FourierMultislice``.
+
+    The potential per unit thickness enters the root, so the potential needs a finite
+    projection (``projection="finite"``): with the infinite projection the result does
+    not converge with the slice thickness, and the multislice warns. The iteration
+    keeps a Krylov basis of up to ``max_iterations + 1`` waves for each wave, which
+    the automatic ``max_batch`` allows for; on a CPU it takes about three times as
+    long as ``FourierMultislice`` (graphene at 1 keV: 13.8 s against 4.4 s).
 
     Parameters
     ----------
@@ -1155,7 +1164,9 @@ def multislice_and_detect(
     waves: Waves,
     potential: BasePotential,
     detectors: Optional[list[BaseDetector]] = None,
-    algorithm: FourierMultislice | RealSpaceMultislice = FourierMultislice(),
+    algorithm: (
+        FourierMultislice | RealSpaceMultislice | LanczosMultislice
+    ) = FourierMultislice(),
     return_backscattered: Optional[bool] = None,
     pbar: bool = False,
     potential_chunk_size: int | str = "auto",
@@ -1198,8 +1209,11 @@ def multislice_and_detect(
         potential configuration (it has no exit-plane axis); it needs an algorithm
         that reflects, and the backscattered wave of every slice is kept until the
         end of the pass.
-    algorithm : FourierMultislice or RealSpaceMultislice, optional
+    algorithm : FourierMultislice, RealSpaceMultislice or LanczosMultislice, optional
         Algorithm used for multislice operator (default is FourierMultislice()).
+        Detectors with ``reflected=True`` need one that reflects:
+        ``LanczosMultislice`` (or the deprecated
+        ``RealSpaceMultislice(expansion_scope="full")``).
     return_backscattered : bool, optional
         Deprecated: use a detector with ``reflected=True``. If True, the backscattered
         waves at every exit plane go to the last detector, a ``WavesDetector``.
@@ -1652,7 +1666,7 @@ _DETECTORS_ELASTIC_MESSAGE = (
 )
 
 
-_FULL_EXPANSION_SCOPE_MESSAGE = (
+_FULL_OPERATOR_CORE_LOSS_MESSAGE = (
     "LanczosMultislice and RealSpaceMultislice(expansion_scope='full') are not "
     "supported by the core-loss multislice. Use FourierMultislice or "
     "RealSpaceMultislice()."
@@ -1709,7 +1723,7 @@ def transition_potential_multislice_and_detect(
         raise NotImplementedError(_DETECTORS_ELASTIC_MESSAGE)
 
     if _reflects(algorithm):
-        raise NotImplementedError(_FULL_EXPANSION_SCOPE_MESSAGE)
+        raise NotImplementedError(_FULL_OPERATOR_CORE_LOSS_MESSAGE)
 
     _require_no_phase_scramble_mixing(potential, "the core-loss multislice")
 
