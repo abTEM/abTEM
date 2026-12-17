@@ -594,11 +594,19 @@ def validate_device(device: str | None = None) -> str:
     -------
     str
         The validated device string.
+
+    Raises
+    ------
+    ValueError
+        If the configuration 'device' is used and is not a string.
     """
 
     if device is None:
         device = config.get("device")
-        assert isinstance(device, str)
+        if not isinstance(device, str):
+            raise ValueError(
+                f"configuration 'device' must be 'cpu', 'gpu' or 'mps', got {device!r}"
+            )
 
     return canonical_device_name(device)
 
@@ -622,7 +630,7 @@ def get_array_module(
     """
 
     if x is None:
-        return get_array_module(config.get("device"))
+        return get_array_module(validate_device())
 
     if isinstance(x, da.Array):
         return get_array_module(x._meta)
