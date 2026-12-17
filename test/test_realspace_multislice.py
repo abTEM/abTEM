@@ -546,7 +546,8 @@ class TestDeprecatedReturnBackscattered:
         # the detectors and kept apart in the backscattered waves
         atoms = ase.build.bulk("Si", cubic=True)
         frozen_phonons = abtem.FrozenPhonons(atoms, 2, sigmas=0.1, seed=1)
-        kwargs = dict(gpts=(24, 20), slice_thickness=5.43 / 3, exit_planes=1)
+        # equal slices: a single configuration is sliced at its atomic planes
+        kwargs = dict(gpts=(24, 20), num_slices=3, exit_planes=1)
         detectors = [abtem.AnnularDetector(0, 20), abtem.PixelatedDetector()]
         algorithm = RealSpaceMultislice(expansion_scope="full")
 
@@ -816,7 +817,7 @@ class TestBackscattering:
         algorithm = RealSpaceMultislice(expansion_scope="full")
         with abtem.config.set({"device": device}):
             potential = abtem.Potential(
-                atoms, gpts=(24, 20), slice_thickness=5.43 / 3, exit_planes=1
+                atoms, gpts=(24, 20), num_slices=3, exit_planes=1
             )
             probe = abtem.Probe(energy=100e3, semiangle_cutoff=20)
             kwargs = dict(scan=scan, detectors=detectors, algorithm=algorithm)
@@ -1123,22 +1124,27 @@ class TestBackscatteringEnsemble:
 
 def _full_expansion_potentials():
     atoms = ase.build.bulk("Si", cubic=True)
-    grid = dict(gpts=(24, 20), slice_thickness=atoms.cell[2, 2] / 3)  # 6 slices
+    # three equal slices per cell (a single configuration given a slice thickness
+    # is sliced at its atomic planes)
+    grid = dict(gpts=(24, 20))
 
     def displaced(atoms):
         return list(abtem.FrozenPhonons(atoms, 1, sigmas=0.1, seed=1))[0]
 
     return {
         "potential": lambda exit_planes: abtem.Potential(
-            displaced(atoms * (1, 1, 2)), exit_planes=exit_planes, **grid
+            displaced(atoms * (1, 1, 2)), num_slices=6, exit_planes=exit_planes, **grid
         ),
         "frozen_phonons": lambda exit_planes: abtem.Potential(
             abtem.FrozenPhonons(atoms * (1, 1, 2), 4, sigmas=0.1, seed=1),
+            num_slices=6,
             exit_planes=exit_planes,
             **grid,
         ),
         "crystal_potential": lambda exit_planes: abtem.CrystalPotential(
-            abtem.Potential(abtem.FrozenPhonons(atoms, 4, sigmas=0.1, seed=1), **grid),
+            abtem.Potential(
+                abtem.FrozenPhonons(atoms, 4, sigmas=0.1, seed=1), num_slices=3, **grid
+            ),
             (1, 1, 2),
             num_frozen_phonons=3,
             seeds=(1, 2, 3),
