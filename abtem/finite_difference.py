@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import threading
 from typing import TYPE_CHECKING, Callable, Sequence
 
 import numpy as np
@@ -243,6 +244,32 @@ extern "C" __global__ void laplace_stencil_c128(
 }
 """
 
+# The CPU stencil is a numba parallel=True kernel, and dask's threaded scheduler
+# calls it from several threads at once. Numba's workqueue threading layer, the
+# only one on many macOS installations (neither TBB nor OpenMP), aborts the whole
+# process on concurrent launches, so with that layer the launches take turns. The
+# other layers are threadsafe and keep their concurrent launches, which the
+# parallelism of a run capped to one thread per kernel relies on.
+_CPU_STENCIL_LAUNCH_LOCK = threading.Lock()
+_cpu_stencil_needs_lock: bool | None = None  # unknown until a launch chose a layer
+
+
+def _launch_cpu_stencil(kernel, a):
+    global _cpu_stencil_needs_lock
+    if _cpu_stencil_needs_lock is False:
+        return kernel(a)
+    with _CPU_STENCIL_LAUNCH_LOCK:
+        result = kernel(a)
+        if _cpu_stencil_needs_lock is None:
+            from numba import threading_layer  # type: ignore
+
+            try:
+                _cpu_stencil_needs_lock = threading_layer() == "workqueue"
+            except ValueError:  # no layer chosen yet: keep the lock
+                pass
+    return result
+
+
 _laplace_stencil_c64 = None
 _laplace_stencil_c128 = None
 
@@ -315,6 +342,9 @@ def _laplace_operator_stencil(
         out = xp.zeros_like(a)
 
         M, H, W = a.shape
+        if M == 0:
+            # a launch with a grid of depth 0 is not valid
+            return out
 
         _init_laplace_stencil_kernels()
         if a.dtype == xp.complex128:
@@ -403,7 +433,7 @@ def _laplace_operator_stencil(
 
         # Apply stencil
         if device == "cpu":
-            result = _laplace_stencil_cpu_batch(a)
+            result = _launch_cpu_stencil(_laplace_stencil_cpu_batch, a)
         elif device == "gpu":
             result = _laplace_stencil_gpu(a)
         elif device == "mps":
