@@ -110,17 +110,19 @@ Bugfixes:
   downsampled S-matrix, which is what the default `downsample="cutoff"` makes, when it is called, also for
   `lazy=True`, and the message names `downsample=False`; a lazy scan raised only when computed, and an eager one
   only after the setup. The docstrings say that these reductions need `downsample=False`
+  ([PR #740](https://github.com/abTEM/abTEM/pull/740))
 - `SMatrix.reduce` honours `max_batch_reduction` for `lazy=False` and for `lazy=True` with
   `disable_s_matrix_chunks=True`, C-PRISM (`upsample=True`) included; both ran every scan position as one batch.
   An invalid `max_batch_reduction` (zero, a string other than `"auto"`, a non-integer, null) is now refused on those
   paths, with the errors the chunked lazy path already gave, where it was ignored
+  ([PR #740](https://github.com/abTEM/abTEM/pull/740))
 - The configuration `fft` is read in any case (`"NumPy"`, `"FFTW"`), and any value other than `"numpy"`, `"fftw"`
   and `"mkl"` uses FFTW with a `UserWarning` naming the key, where it raised a `RuntimeError` without a message in
-  the first FFT
+  the first FFT ([PR #740](https://github.com/abTEM/abTEM/pull/740))
 - An invalid configuration `device` (not a string) raises a `ValueError` naming the key, where it failed an `assert`
   (nothing under `python -O`), and `get_array_module()` recursed without end for `device: null`. An invalid
   configuration `precision` raises a `ValueError` naming the key, where it raised a `RuntimeError`: code that caught
-  that `RuntimeError` must catch `ValueError`
+  that `RuntimeError` must catch `ValueError` ([PR #740](https://github.com/abTEM/abTEM/pull/740))
 - The switch configurations `dask.lazy`, `diagnostics.progress_bar` (which also takes `"tqdm"`), `dask.multi-gpu`,
   `torch.emulate-float64`, `warnings.overspecified-grid`, `fftw.allow_fallback`, `visualize.use_tex`,
   `visualize.continuous_update` and `visualize.autoscale` take `true` or `false`, `1` or `0`, and `null` is off. Any
@@ -128,11 +130,11 @@ Bugfixes:
   (a quoted `"false"` for `dask.multi-gpu` used to start a dask-cuda cluster), on for the others. `null` for
   `visualize.continuous_update` raised an error. A key missing from the configuration, because `config.set` replaced
   its section, takes the default silently; for `visualize.use_tex` that is on, where `format_label`, `format_value`,
-  `format_title` and `format_units` took it as off
+  `format_title` and `format_units` took it as off ([PR #740](https://github.com/abTEM/abTEM/pull/740))
 - The docstrings of `pseudo_voigtian` and `Measurements.pseudo_voigtian_filter` say what `eta` weights (the peak
   heights of the Gaussian and the Lorentzian in `pseudo_voigtian`, the areas of the two filter kernels in the
   filter), and no longer attribute the pseudo-Voigt model to Nguyen et al. (2014); they cite Verbeeck et al. (2012)
-  for the Gaussian plus Lorentzian source. No result changes
+  for the Gaussian plus Lorentzian source. No result changes ([PR #740](https://github.com/abTEM/abTEM/pull/740))
 
 ## 1.1.0
 
