@@ -24,9 +24,16 @@
 #   pr            pull request number that introduced the change
 #   max_abs_norm  required bound per output on max|c - r| / max|r|; the
 #                 integrated intensity alone does not notice a shifted, flipped
-#                 or phase-scrambled output
+#                 or phase-scrambled output; an output that drifts beyond the
+#                 case's tolerance but is missing from a max_abs_norm table is
+#                 not accepted
 #   max_rel, max_intensity
 #                 optional bounds per output on rel and |intensity|
+#                 Each bound is one number for every output of the case, or a
+#                 table mapping an output name to its own bound, e.g.
+#                 { bf = 3e-3, adf = 1 }; a table bounds only the outputs it
+#                 names, and each name must be an output of a case the glob
+#                 matches
 #   shape         optional table mapping an output name to the shape the
 #                 candidate gives it, e.g. { potential = [33, 256, 256] }: an
 #                 output whose shape changed to that one is accepted when its
@@ -197,12 +204,10 @@ max_abs_norm = 7e-6
 # gives 6.49e-4, thin-slice references give 3.31e-4 to 3.39e-4 and #710 gives
 # 3.51e-4, so the change is a correction. With commensurate=False the results
 # are those of dev 13773d70. The [order1] variants move by the same amount, so
-# no variant guards the STEM outputs more tightly than these bounds. Bounds
-# apply to every output of a case: the STEM bounds, set by the ADF, accept an
-# ADF anywhere from zero to twice the reference and let BF and segmented move
-# up to 1 where 1e-3 and 8e-3 are measured; the HRTEM bounds, set by the exit
-# wave and the diffraction pattern together, let the pattern move up to 0.2
-# where 3e-3 is measured.
+# no variant guards the STEM outputs more tightly than these bounds. Each
+# output of the STEM and HRTEM cases has its own bounds, twice its largest
+# measured drift rounded up to one digit. The ADF bounds accept an ADF anywhere
+# from zero to twice the reference: the change is as large as the signal.
 # The standard and large tiers are not measured and have no entries.
 
 [[accepted]]
@@ -220,9 +225,9 @@ case = "hrtem.exitwave*@quick/*"
 commit = "d9ae9fd3"
 reason = "Commensurate slicing (#710) changes the slice boundaries; the exit wave moves by up to 6 % of its maximum."
 pr = 710
-max_rel = 5
-max_intensity = 2e-3
-max_abs_norm = 2e-1
+max_rel = { exitwave = 0.2, saed = 5 }
+max_intensity = { exitwave = 2e-4, saed = 2e-3 }
+max_abs_norm = { exitwave = 0.2, saed = 7e-3 }
 
 [[accepted]]
 case = "diffraction.cbed*@quick/*"
@@ -238,6 +243,6 @@ case = "stem.multidetector*@quick/*"
 commit = "d9ae9fd3"
 reason = "Commensurate slicing (#710) corrects the ADF signal, which falls by 46 % towards thin-slice references; BF and segmented signals move by up to 1e-3 and 8e-3 of their maxima."
 pr = 710
-max_rel = 2
-max_intensity = 1
-max_abs_norm = 1
+max_rel = { bf = 3e-3, adf = 2, segmented = 0.2 }
+max_intensity = { bf = 6e-4, adf = 1, segmented = 2e-3 }
+max_abs_norm = { bf = 3e-3, adf = 1, segmented = 2e-2 }
