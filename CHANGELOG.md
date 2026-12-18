@@ -105,6 +105,8 @@ Bugfixes:
   GPU 1 and `0` on GPU 0; `1` raised a `TypeError` and `0` was ignored, spanning every GPU. `false` no longer spans
   every GPU either: it reaches dask-cuda's own error about `CUDA_VISIBLE_DEVICES`
   ([PR #734](https://github.com/abTEM/abTEM/pull/734))
+- `GridScan.num_positions` is the number of probe positions, `gpts[0] * gpts[1]`, as `len(scan)` already was; it
+  was the number of rows, `gpts[0]` ([PR #738](https://github.com/abTEM/abTEM/pull/738))
 
 ## 1.1.0
 
