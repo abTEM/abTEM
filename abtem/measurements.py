@@ -1988,8 +1988,9 @@ class _BaseMeasurement2D(BaseMeasurements):
         The Voigt profile is the convolution of a Gaussian and a Lorentzian.
         Exploiting the associativity of convolution, the filter is implemented
         as :meth:`gaussian_filter` followed by :meth:`lorentzian_filter`. Both
-        kernels are radial, and the projection of their convolution onto each
-        axis is the 1-D Voigt profile of σ and γ, apart from the truncation.
+        kernels are radial (elliptical for unequal widths), and the projection
+        of their convolution onto each axis is the 1-D Voigt profile of σ and γ,
+        apart from the truncation.
 
         Parameters
         ----------
@@ -2024,7 +2025,8 @@ class _BaseMeasurement2D(BaseMeasurements):
         * ``gaussian_sigma`` (σ): standard deviation of the Gaussian component,
           FWHM_G = 2√(2 ln 2)·σ ≈ 2.3548·σ.
         * ``lorentzian_gamma`` (γ): half-width at half-maximum (HWHM) of the
-          Lorentzian component, FWHM_L = 2γ.
+          Lorentzian component's 1-D projection, FWHM_L = 2γ. The 2-D kernel's
+          radial HWHM is 0.766·γ.
 
         Because the two components use different parameterizations, σ and γ are
         *not* directly comparable: for the same FWHM, γ = FWHM / 2 whereas
@@ -2090,7 +2092,8 @@ class _BaseMeasurement2D(BaseMeasurements):
         Width parameterization:
 
         * ``gaussian_sigma`` (σ): standard deviation; FWHM_G = 2√(2 ln 2)·σ ≈ 2.3548·σ.
-        * ``lorentzian_gamma`` (γ): HWHM; FWHM_L = 2γ.
+        * ``lorentzian_gamma`` (γ): HWHM of the Lorentzian component's 1-D
+          projection, FWHM_L = 2γ. The 2-D kernel's radial HWHM is 0.766·γ.
 
         For the same FWHM, γ = FWHM / 2 whereas σ = FWHM / (2√(2 ln 2)) ≈ FWHM / 2.3548.
         """
