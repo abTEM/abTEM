@@ -750,7 +750,8 @@ def _analytic_lorentzian_kernel(hw_pixels, truncate=10.0):
         x = np.arange(-radius, radius + 1, dtype=np.float64)
         shape = (-1, 1) if axis == 0 else (1, -1)
         terms.append(((x / hw) ** 2 if hw > 0 else x * 0.0).reshape(shape))
-    kernel = 1.0 / (1.0 + terms[0] + terms[1])
+    power = 1.0 if 0.0 in hw_pixels else 1.5
+    kernel = (1.0 + terms[0] + terms[1]) ** -power
     return kernel / kernel.sum()
 
 
@@ -1078,6 +1079,108 @@ def test_pseudo_voigtian_filter_mixes_components(eta, device):
         _analytic_lorentzian_kernel(_LIMIT_HW_PIXELS)
     )
     _assert_matches_reference(out.array, (1 - eta) * gaussian + eta * lorentzian)
+
+
+def _lorentzian_profile_ratios(profile, centre, hw_pixels, truncate=None):
+    """profile(centre + x) / profile(centre) at x = 1, 2 and 3 HWHM, and the
+    same ratio of the 1-D Lorentzian 1 / (1 + u²), u = x / hw. With
+    ``truncate``, the projection of the bivariate Cauchy kernel cut at
+    |y| <= truncate·γy instead: 2T / ((1 + u²) √(1 + u² + T²))."""
+    offsets = (np.array([1, 2, 3]) * hw_pixels).round().astype(int)
+    u = offsets / hw_pixels
+    expected = 1.0 / (1.0 + u**2)
+    if truncate is not None:
+        t = truncate
+        expected = expected * t / np.sqrt(1 + u**2 + t**2) / (t / np.sqrt(1 + t**2))
+    return profile[centre + offsets] / profile[centre], expected
+
+
+@pytest.mark.parametrize("hw_pixels", [(2.0, 3.0), (0.0, 3.0)], ids=["2d", "1d"])
+@devices
+def test_lorentzian_filter_projects_to_a_lorentzian_of_the_half_width(
+    hw_pixels, device
+):
+    """half_width is the HWHM of the 1-D Lorentzian that the 2-D kernel
+    projects onto along each axis: the projection of the bivariate Cauchy
+    (1 + (x/γx)² + (y/γy)²)^(-3/2) along y is exactly 1 / (1 + (x/γx)²).
+    The truncation (10 half-widths) removes ~1/(2·10²) of the projection's
+    mass at a fixed x near the centre, so ratios within it match to 1e-3.
+    A zero width along one axis gives the 1-D Lorentzian along the other."""
+    shape = (96, 128)
+    sampling = (0.05, 0.1)
+    delta = np.zeros(shape, dtype=get_dtype(complex=False))
+    delta[shape[0] // 2, shape[1] // 2] = 1.0
+    half_width = tuple(h * d for h, d in zip(hw_pixels, sampling))
+    response = Images(copy_to_device(delta, device), sampling=sampling)
+    response = asnumpy(response.lorentzian_filter(half_width).array).astype(float)
+
+    assert response.sum() == pytest.approx(1.0, abs=1e-5)
+    # a zero width leaves the 1-D Lorentzian along the other axis, untruncated
+    truncate = None if 0.0 in hw_pixels else 10.0
+    for axis, hw in enumerate(hw_pixels):
+        if hw == 0.0:
+            continue
+        profile = response.sum(axis=1 - axis)
+        measured, expected = _lorentzian_profile_ratios(
+            profile, shape[axis] // 2, hw, truncate
+        )
+        np.testing.assert_allclose(measured, expected, rtol=0, atol=1e-3)
+
+
+@devices
+def test_lorentzian_filter_damps_a_lattice_by_the_cauchy_envelope(device):
+    """The bivariate Cauchy kernel has the Fourier transform
+    exp(-2π √((γx kx)² + (γy ky)²)) (k in cycles per length), so a cosine
+    lattice keeps that fraction of its amplitude. Truncating the kernel at T
+    half-widths and renormalizing raises the transfer by about the mass
+    outside the window, ~0.9 / T: the relative error must halve with each
+    doubling of truncate and fall below 1/T. The non-square image is
+    commensurate with both lattice periods; the widths and periods differ
+    along x and y."""
+    shape, sampling = (120, 160), (0.05, 0.1)
+    hw_pixels, periods = (2.0, 3.0), (10, 16)
+    half_width = tuple(h * d for h, d in zip(hw_pixels, sampling))
+    y, x = np.mgrid[: shape[0], : shape[1]]
+    phase = 2 * np.pi * (y / periods[0] + x / periods[1])
+    array = np.cos(phase).astype(get_dtype(complex=False))
+    images = Images(copy_to_device(array, device), sampling=sampling)
+
+    k = (1 / periods[0], 1 / periods[1])  # cycles per pixel
+    exact = np.exp(-2 * np.pi * np.hypot(hw_pixels[0] * k[0], hw_pixels[1] * k[1]))
+    errors = []
+    for truncate in (10, 20, 40):
+        out = asnumpy(images.lorentzian_filter(half_width, truncate=truncate).array)
+        transfer = 2 * np.abs(np.fft.fft2(out.astype(float))).max() / out.size
+        errors.append(transfer / exact - 1)
+        assert 0 < errors[-1] < 1 / truncate
+    np.testing.assert_allclose(np.diff(np.log2(errors)), -1.0, atol=0.1)
+
+
+@devices
+def test_lorentzian_source_size_projects_to_a_lorentzian_of_the_half_width(device):
+    """The source-size methods use the same kernel across the scan axes."""
+    scan_shape, scan_sampling, hw_pixels = (48, 64), (0.2, 0.1), (2.0, 3.0)
+    axes = [
+        ScanAxis(label="x", sampling=scan_sampling[0]),
+        ScanAxis(label="y", sampling=scan_sampling[1]),
+    ]
+    array = np.zeros(scan_shape + (2, 2), dtype=get_dtype(complex=False))
+    array[scan_shape[0] // 2, scan_shape[1] // 2] = 1.0
+    dp = DiffractionPatterns(
+        copy_to_device(array, device),
+        sampling=0.2,
+        ensemble_axes_metadata=axes,
+        metadata={"energy": 100e3},
+    )
+    half_width = tuple(h * d for h, d in zip(hw_pixels, scan_sampling))
+    response = asnumpy(dp.lorentzian_source_size(half_width).array)[..., 0, 0]
+
+    for axis, hw in enumerate(hw_pixels):
+        profile = response.astype(float).sum(axis=1 - axis)
+        measured, expected = _lorentzian_profile_ratios(
+            profile, scan_shape[axis] // 2, hw, truncate=10.0
+        )
+        np.testing.assert_allclose(measured, expected, rtol=0, atol=1e-3)
 
 
 # Maps _apply_convolve_2d_on_axes' internal mode names onto the

@@ -3375,7 +3375,9 @@ def _lorentzian_kernel_2d(
         denom = denom + (y / hw0) ** 2
     if not zero1:
         denom = denom + (x / hw1) ** 2
-    kernel = 1.0 / denom
+    # The bivariate Cauchy density; with one width zero, its projection onto
+    # the other axis, the 1-D Lorentzian.
+    kernel = denom ** (-1.0 if zero0 or zero1 else -1.5)
     return (kernel / kernel.sum()).astype(out_dtype)
 
 
