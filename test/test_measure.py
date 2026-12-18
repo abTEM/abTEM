@@ -736,12 +736,13 @@ def _assert_matches_reference(result, expected, rel=1e-5):
 
 
 def _analytic_lorentzian_kernel(hw_pixels, truncate=10.0):
-    """The Lorentzian kernel as documented by ``Images.lorentzian_filter``:
+    """The bivariate Cauchy kernel as documented by ``Images.lorentzian_filter``:
 
-        L(x, y) = 1 / (1 + (x/γ_x)² + (y/γ_y)²),   γ = HWHM in pixels,
+        L(x, y) = (1 + (x/γ_x)² + (y/γ_y)²)^(-3/2),   γ = HWHM in pixels,
 
     truncated at ``truncate`` half-widths along each axis and normalized to
-    unit sum; the γ → 0 limit along an axis is a delta along that axis.
+    unit sum; the γ → 0 limit along an axis is a delta along that axis, and the
+    kernel is then the 1-D Lorentzian 1 / (1 + (x/γ)²) along the other axis.
     """
     terms = []
     for axis, hw in enumerate(hw_pixels):
