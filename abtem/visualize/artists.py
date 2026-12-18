@@ -970,7 +970,7 @@ class ScatterArtist(Artist2D):
         if annotations:
             annotations = []
             for hkl in measurement.miller_indices:
-                if config.get("visualize.use_tex"):
+                if config._get_flag("visualize.use_tex"):
                     annotation = r" \ ".join(
                         [f"\\bar{{{abs(i)}}}" if i < 0 else f"{i}" for i in hkl]
                     )

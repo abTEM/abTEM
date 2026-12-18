@@ -6081,6 +6081,9 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
             detect on the coarser PRISM-cell grid. At ``interpolation > 1`` the
             two grids quantize detector edges differently. Results can then
             differ by a few percent when an edge lies on the bright-field disk edge.
+            The beam-basis backend needs an S-matrix that is not downsampled
+            (``SMatrix(..., downsample=False)``); with the default
+            ``downsample="cutoff"`` it raises a ``NotImplementedError`` when called.
             The single-channel beam-basis reduction (``double_channel=False``) raises
             a ``NotImplementedError`` for a ``WavesDetector``, a ``PixelatedDetector``
             in real space and a ``PixelatedDetector`` with ``margin`` or
@@ -6154,8 +6157,13 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
             # Checked here as well as in the driver, so that a lazy scan fails
             # now rather than when it is computed.
             _check_beam_basis_options(
-                double_channel, partitions_s1, partitions_s2, n_angular,
-                collection_angle, focal_backprop,
+                self,
+                double_channel,
+                partitions_s1,
+                partitions_s2,
+                n_angular,
+                collection_angle,
+                focal_backprop,
             )
 
         if scan is None:
@@ -6322,7 +6330,7 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
         return _wrap_measurements(reduce_ensemble(measurements))
 
     def _eager_build_s_matrix_detect(
-        self, scan, ctf, detectors, squeeze, max_batch_multislice
+        self, scan, ctf, detectors, squeeze, max_batch_multislice, max_batch_reduction
     ):
         detectors = validate_detectors(detectors)
 
@@ -6331,6 +6339,7 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
                 scan=scan,
                 detectors=detectors,
                 ctf=ctf,
+                max_batch_reduction=max_batch_reduction,
                 _defer_frozen_phonon_reduction=True,
             )
 
@@ -6340,7 +6349,7 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
 
     @staticmethod
     def _lazy_build_s_matrix_detect(
-        s_matrix, scan, ctf, detectors, max_batch_multislice
+        s_matrix, scan, ctf, detectors, max_batch_multislice, max_batch_reduction
     ):
         s_matrix = s_matrix.item()
         measurements = s_matrix._eager_build_s_matrix_detect(
@@ -6349,6 +6358,7 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
             detectors=detectors,
             squeeze=False,
             max_batch_multislice=max_batch_multislice,
+            max_batch_reduction=max_batch_reduction,
         )
         # measurements = ensure_list(measurements)
 
@@ -6513,6 +6523,7 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
                 detectors,
                 squeeze=True,
                 max_batch_multislice=max_batch_multislice,
+                max_batch_reduction=max_batch_reduction,
             )
             # The S-matrix (potential) ensemble is averaged block by block
             # above, but CTF ensemble axes flagged ensemble_mean were returned
@@ -6561,6 +6572,7 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
                 ctf=ctf,
                 detectors=detectors,
                 max_batch_multislice=max_batch_multislice,
+                max_batch_reduction=max_batch_reduction,
                 meta=np.array((), dtype=object),
             )
 

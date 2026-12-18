@@ -99,6 +99,17 @@ def test_linear_axis_getitem_rejects_unsupported_types():
         axis[np.array([0, 2, 3])]
 
 
+@pytest.mark.parametrize(
+    "use_tex, expected", [(True, "$0.5$"), (False, "0.5")], ids=["tex", "plain"]
+)
+def test_format_value_of_a_float_follows_the_use_tex_configuration(use_tex, expected):
+    from abtem.core import config
+    from abtem.core.axes import format_value
+
+    with config.set({"visualize.use_tex": use_tex}):
+        assert format_value(0.5, ".1f") == expected
+
+
 def test_concatenating_an_axis_that_cannot_be_joined_names_it():
     axis = LinearAxis(label="a", _concatenate=False)
 

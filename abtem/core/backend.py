@@ -19,6 +19,7 @@ import numpy as np
 import scipy  # type: ignore
 import scipy.ndimage  # type: ignore
 
+from abtem.core.config import _get_flag as _config_get_flag
 from abtem.core.config import config
 from abtem.core.config import get as _config_get
 
@@ -220,7 +221,7 @@ def emulates_float64(device: str | None = None) -> bool:
     """
     if config.get("precision") != "float64":
         return False
-    if _config_get("torch.emulate-float64"):
+    if _config_get_flag("torch.emulate-float64"):
         return True
     return any(
         isinstance(name, str) and name.lower() in _METAL_DEVICE_NAMES
@@ -593,11 +594,19 @@ def validate_device(device: str | None = None) -> str:
     -------
     str
         The validated device string.
+
+    Raises
+    ------
+    ValueError
+        If the configuration 'device' is used and is not a string.
     """
 
     if device is None:
         device = config.get("device")
-        assert isinstance(device, str)
+        if not isinstance(device, str):
+            raise ValueError(
+                f"configuration 'device' must be 'cpu', 'gpu' or 'mps', got {device!r}"
+            )
 
     return canonical_device_name(device)
 
@@ -621,7 +630,7 @@ def get_array_module(
     """
 
     if x is None:
-        return get_array_module(config.get("device"))
+        return get_array_module(validate_device())
 
     if isinstance(x, da.Array):
         return get_array_module(x._meta)

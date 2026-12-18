@@ -235,3 +235,32 @@ def test_a_scan_runs_on_every_name_of_the_metal_backend(device):
     scan = abtem.GridScan(start=(0, 0), end=(2, 2), gpts=4)
     patterns = probe.build(scan=scan, lazy=True).diffraction_patterns().compute()
     assert patterns.shape[:2] == (4, 4)
+
+
+@pytest.mark.parametrize("value", [None, 1], ids=repr)
+def test_an_invalid_device_configuration_raises_naming_the_key(value):
+    """Device-independent: the configuration 'device' is read when an object is
+    made without a device."""
+    import ase
+
+    from abtem.core.backend import get_array_module
+
+    with abtem.config.set({"device": value}):
+        with pytest.raises(ValueError, match="configuration 'device'"):
+            abtem.Potential(ase.Atoms("C", positions=[(1, 1, 1)], cell=(2, 2, 2)))
+        with pytest.raises(ValueError, match="configuration 'device'"):
+            get_array_module()
+
+
+@pytest.mark.parametrize("value", [None, 64, "double"], ids=repr)
+def test_an_invalid_precision_configuration_raises_naming_the_key(value):
+    """Device-independent: the configuration 'precision' is read when a
+    calculation is set up."""
+    import ase
+
+    potential = abtem.Potential(
+        ase.Atoms("C", positions=[(1, 1, 1)], cell=(2, 2, 2)), gpts=8
+    )
+    with abtem.config.set({"precision": value}):
+        with pytest.raises(ValueError, match="configuration 'precision'"):
+            abtem.PlaneWave(energy=100e3).multislice(potential)

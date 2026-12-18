@@ -109,6 +109,40 @@ def test_ineffective_options_raise(options, match, lazy):
                                      **options)
 
 
+@pytest.mark.parametrize(
+    "options",
+    [dict(reduction="beam_basis"), dict(partitions_s1=2)],
+    ids=["beam_basis", "bipartite"],
+)
+@pytest.mark.parametrize("lazy", [False, True])
+def test_a_downsampled_s_matrix_is_refused_when_called(options, lazy):
+    # The beam-basis reduction needs downsampled_gpts == gpts, which the default
+    # downsample="cutoff" never gives. A lazy scan must fail at once, naming the
+    # remedy, not when it is computed.
+    sm, tp, scan, _, atoms = _prism_eels_setup()
+    sm = abtem.SMatrix(
+        potential=sm.potential,
+        energy=sm.energy,
+        semiangle_cutoff=20.0,
+        interpolation=1,
+    )
+    assert sm.downsampled_gpts != sm.gpts
+    with pytest.raises(NotImplementedError, match="downsample=False"):
+        sm.transition_potential_scan(tp, scan=scan, sites=atoms, lazy=lazy, **options)
+
+
+def test_the_driver_refuses_a_downsampled_s_matrix():
+    sm, tp, scan, det, atoms = _prism_eels_setup()
+    sm = abtem.SMatrix(
+        potential=sm.potential,
+        energy=sm.energy,
+        semiangle_cutoff=20.0,
+        interpolation=1,
+    )
+    with pytest.raises(NotImplementedError, match="downsample=False"):
+        _run_driver(sm, tp, scan, det, atoms)
+
+
 def test_collection_angle_must_cover_detector():
     # A 15 mrad disk under a 20 mrad detector gave 0.555 of the correct signal
     # with no warning. A disk that covers the detector leaves the map exact.

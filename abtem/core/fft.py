@@ -589,7 +589,7 @@ def get_fftw_object(
         if str(e) != "No FFTW wisdom is known for this plan.":
             raise
 
-        if not allow_new_wisdom and config.get("fftw.allow_fallback"):
+        if not allow_new_wisdom and config._get_flag("fftw.allow_fallback"):
             return getattr(pyfftw.builders, name)(array, axes=axes)
 
         elif not allow_new_wisdom:
@@ -867,6 +867,26 @@ def _emulated_fft2_convolve(x: np.ndarray, kernel: np.ndarray):
     return _double_float.to_numpy(_double_float.fft2(spectrum, inverse=True))
 
 
+def _fft_library() -> str:
+    """The CPU FFT library the configuration 'fft' names, in lower case.
+
+    It is read in every FFT, where an error would end a computation late, so a
+    value that names none of 'numpy', 'fftw' and 'mkl' uses 'fftw', the default,
+    with a warning naming the key.
+    """
+    value = config.get("fft")
+    library = value.lower() if isinstance(value, str) else value
+    if library in ("numpy", "fftw", "mkl"):
+        return library
+    warnings.warn(
+        "configuration 'fft' must be 'numpy', 'fftw' or 'mkl', "
+        f"got {value!r}; using 'fftw'",
+        UserWarning,
+        stacklevel=2,
+    )
+    return "fftw"
+
+
 def _fft_dispatch(
     x: U,
     func_name: str,
@@ -878,14 +898,12 @@ def _fft_dispatch(
     if isinstance(x, np.ndarray):
         if func_name in ("fft2", "ifft2") and _emulated_fft_applies(x, kwargs):
             return _emulated_fft2(x, inverse=func_name == "ifft2")
-        if config.get("fft") == "mkl":
+        library = _fft_library()
+        if library == "mkl":
             return _mkl_fft_dispatch(x, func_name, overwrite_x, **kwargs)
-        elif config.get("fft") == "fftw":
+        elif library == "fftw":
             return _fftw_dispatch(x, func_name, overwrite_x, **kwargs)
-        elif config.get("fft") == "numpy":
-            return getattr(np.fft, func_name)(x, **kwargs)
-        else:
-            raise RuntimeError()
+        return getattr(np.fft, func_name)(x, **kwargs)
 
     if isinstance(x, da.core.Array):
         # Each block is transformed on its own, so it must hold the whole of
@@ -968,7 +986,7 @@ def real_fft2_available(x) -> bool:
     keep the complex ones.
     """
     if isinstance(x, np.ndarray):
-        return config.get("fft") == "numpy"
+        return _fft_library() == "numpy"
     if backend.tp is not None and isinstance(x, backend.TorchNDArray):
         return True
     return cp is not None and isinstance(x, cp.ndarray)
@@ -980,7 +998,7 @@ def rfft2(x, **kwargs):
     spectrum: the last axis holds the frequencies up to the Nyquist frequency only.
     Use only where `real_fft2_available(x)`.
     """
-    if isinstance(x, np.ndarray) and config.get("fft") == "numpy":
+    if isinstance(x, np.ndarray) and _fft_library() == "numpy":
         return np.fft.rfft2(x, **kwargs)
 
     if backend.tp is not None and isinstance(x, backend.TorchNDArray):
@@ -999,7 +1017,7 @@ def irfft2(x, s, **kwargs):
     Compute the inverse of `rfft2`: real data of the shape `s` from its half spectrum.
     Use only where `real_fft2_available(x)`.
     """
-    if isinstance(x, np.ndarray) and config.get("fft") == "numpy":
+    if isinstance(x, np.ndarray) and _fft_library() == "numpy":
         return np.fft.irfft2(x, s=s, **kwargs)
 
     if backend.tp is not None and isinstance(x, backend.TorchNDArray):

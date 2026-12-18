@@ -644,9 +644,8 @@ def voigtian(
     (``scipy.special.wofz``). The degenerate limits σ → 0 (pure Lorentzian)
     and γ → 0 (pure Gaussian) are handled analytically.
 
-    Note that Nguyen et al. (2014) proposed a pseudo-Voigt (weighted sum of
-    Gaussian and Lorentzian) rather than the true convolution implemented here;
-    see :func:`pseudo_voigtian` for that model.
+    :func:`pseudo_voigtian` gives a weighted sum of a Gaussian and a Lorentzian
+    instead of their convolution.
     """
     from scipy.special import wofz
 
@@ -721,9 +720,15 @@ def pseudo_voigtian(
     a Lorentzian (not their convolution). The values are evenly spaced within a
     given truncation of the distribution.
 
-    The pseudo-Voigt model was proposed by Nguyen et al. (2014) to describe the
-    spatial coherence function in STEM. See :func:`voigtian` for the true
-    convolution (exact Voigt profile).
+    On each axis, a Gaussian plus a Lorentzian, each of unit peak height, weighted
+    by η. Verbeeck et al. (2012) model the source as a radial 2D Gaussian plus a
+    bivariate Cauchy distribution, weighted by their shares of the intensity;
+    Nguyen et al. (2014) use it with equal shares. With ``dimension=1`` this
+    function is the line projection of that source, for σ = d/(π√2), γ = c/(2π)
+    and η/(1 − η) = 2ad / ((1 − a)√π c), with a, c and d as in Verbeeck et al.,
+    Eq. 13. In two dimensions the product of the per-axis profiles is not their
+    radial source. See :func:`voigtian` for the true convolution (exact Voigt
+    profile).
 
     Parameters
     ----------
@@ -735,9 +740,14 @@ def pseudo_voigtian(
         May be given for each axis as a tuple, or as a single number equal for
         all axes.
     eta : float or tuple of float
-        The Lorentzian mixing fraction η ∈ [0, 1]. η = 0 gives a pure Gaussian;
-        η = 1 gives a pure Lorentzian. May be given for each axis as a tuple,
-        or as a single number equal for all axes.
+        The Lorentzian's share η ∈ [0, 1] of the peak height: on each axis the
+        kernel is (1 − η)·exp(−x²/2σ²) + η/(1 + x²/γ²), normalized after mixing,
+        so η = 0 gives a pure Gaussian and η = 1 a pure Lorentzian. η is not the
+        Lorentzian's share of the area, which on an untruncated axis is
+        η·πγ / ((1 − η)·√(2π)·σ + η·πγ): 0.556 for σ = γ and η = 0.5 (0.540 with
+        201 samples, truncated at ±10 widths). For an area share A, use
+        η = A·√(2π)·σ / (A·√(2π)·σ + (1 − A)·πγ). May be given for each axis as a
+        tuple, or as a single number equal for all axes.
     num_samples : int or tuple of int
         Number of evenly spaced samples. May be given for each axis as a tuple,
         or as a single number equal for all axes.
@@ -784,6 +794,8 @@ def pseudo_voigtian(
         in scanning transmission electron microscopy and spectroscopy",
         *Ultramicroscopy* **146**, 6–16 (2014).
         https://doi.org/10.1016/j.ultramic.2014.04.008
+    J. Verbeeck, A. Béché, W. Van den Broek, "A holographic method to measure the
+        source size broadening in STEM", *Ultramicroscopy* **120**, 35–40 (2012).
     """
     center = number_to_tuple(center, dimension)
     gaussian_sigma = number_to_tuple(gaussian_sigma, dimension)

@@ -538,6 +538,33 @@ def get(
     return result
 
 
+_absent = object()
+
+
+def _get_flag(key: str) -> Any:
+    """The value of a configuration key that turns something on or off.
+
+    True, False, 1 and 0 (what an ``ABTEM_*`` variable set to 1 or 0 gives) count
+    as on or off, and null as off. A key that is absent, because the section that
+    holds it was replaced, gives its default in abTEM's defaults. These keys are
+    also read inside computations, where an error would end one late, so any other
+    value, such as the string "false" of a quoted YAML value, gives that default
+    with a warning naming the key.
+    """
+    value = get(key, _absent)
+    if value is not _absent and (value is None or value in (True, False)):
+        return bool(value)
+    default = get(key, config=merge(*defaults))
+    if value is not _absent:
+        warnings.warn(
+            f"configuration '{key}' must be true or false, got {value!r}; "
+            f"using {default!r}",
+            UserWarning,
+            stacklevel=2,
+        )
+    return default
+
+
 def update_defaults(
     new: Mapping, config: dict = config, defaults: list[Mapping] = defaults
 ) -> None:
