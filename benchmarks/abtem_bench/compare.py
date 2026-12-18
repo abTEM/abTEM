@@ -89,22 +89,25 @@ class Accepted:
 
     ``commit``, the commit that made the change, scopes the entry: it applies
     only when the candidate contains it and the reference does not. The
-    optional bounds cap how
-    large the accepted drift may be, per output; a drift beyond a bound stays
-    ``DRIFT``. A non-finite value that differs between the two outputs is never
-    accepted. ``shape`` maps an output name to the candidate shape the change
-    gives it; see ``_shape_violations``. The bounds also apply to the sums of
-    such an output over the axes whose length changed (``output_stats``), as they
-    apply to an output of unchanged shape.
+    bounds cap how large the accepted drift may be, per output; a drift beyond
+    a bound stays ``DRIFT``. A bound is one number for every output of the
+    case, or a table from output name to number; a table leaves the outputs it
+    does not name unbounded by that key, except ``max_abs_norm``, whose table
+    must name every output beyond the case's own tolerance. A non-finite value
+    that differs between the two outputs is never accepted. ``shape`` maps an
+    output name to the candidate shape the change gives it; see
+    ``_shape_violations``. The bounds also apply to the sums of such an output
+    over the axes whose length changed (``output_stats``), as they apply to an
+    output of unchanged shape.
     """
 
     case: str
     commit: str
     reason: str
     pr: int | None = None
-    max_rel: float | None = None
-    max_intensity: float | None = None
-    max_abs_norm: float | None = None
+    max_rel: float | dict[str, float] | None = None
+    max_intensity: float | dict[str, float] | None = None
+    max_abs_norm: float | dict[str, float] | None = None
     shape: dict[str, tuple[int, ...]] = field(default_factory=dict)
     matched: list[str] = field(default_factory=list)
     #: whether the entry's glob matches a case id both compared bundles hold
@@ -112,7 +115,8 @@ class Accepted:
     exceeded: list[str] = field(default_factory=list)
     #: drifting case ids accepted by another change's entries, not by this one
     dominated: list[str] = field(default_factory=list)
-    worst: dict[str, float] = field(default_factory=dict)
+    #: the largest drift of each output, by close_stats key
+    worst: dict[str, dict[str, float]] = field(default_factory=dict)
     #: (reference shape, candidate shape) of each declared output that changed shape
     shape_change: dict[str, tuple[tuple[int, ...], tuple[int, ...]]] = field(
         default_factory=dict
@@ -130,8 +134,13 @@ class Accepted:
             cid.name, self.case
         )
 
-    def bounds(self) -> dict[str, float]:
+    def bounds(self) -> dict[str, float | dict[str, float]]:
         return {k: getattr(self, k) for k in BOUND_KEYS if getattr(self, k) is not None}
+
+    def bound(self, key: str, output: str) -> float | None:
+        """The bound ``key`` sets on ``output``; a table bounds only its names."""
+        value = getattr(self, key)
+        return value.get(output) if isinstance(value, dict) else value
 
     def violations(self, outputs: dict[str, dict[str, Any]]) -> list[str]:
         """Outputs whose drift exceeds a bound or has non-finite mismatches.
@@ -141,12 +150,13 @@ class Accepted:
         no drift to bound.
         """
         out = []
-        for name, s in outputs.items():
-            if s.get("verdict") == SHAPE:
+        for output, s in outputs.items():
+            name, verdict = output, s.get("verdict")
+            if verdict == SHAPE:
                 s = s.get("summed")
                 if s is None:
                     continue
-                name = f"{name} summed over axes {s['axes']}"
+                name = f"{output} summed over axes {s['axes']}"
             if s.get("identical"):
                 continue
             if s.get("nonfinite_mismatch"):
@@ -154,7 +164,13 @@ class Accepted:
                     f"{name} has {s['nonfinite_mismatch']} non-finite values "
                     "that differ"
                 )
-            for key, bound in self.bounds().items():
+            for key in BOUND_KEYS:
+                bound = self.bound(key, output)
+                if bound is None:
+                    # an output within the case's own tolerance needs no bound
+                    if key == "max_abs_norm" and verdict != OK:
+                        out.append(f"{name} has no {BOUND_LABELS[key]} bound")
+                    continue
                 value = s.get(BOUND_KEYS[key])
                 if value is not None and key == "max_intensity":
                     value = abs(value)
@@ -175,14 +191,17 @@ class Accepted:
                 s = s.get("summed")
                 if s is None:
                     continue
+            if s.get("identical"):
+                continue
+            worst = self.worst.setdefault(name, {})
             for key in ("rel_above", "intensity", "max_abs_norm"):
                 value = s.get(key)
                 if value is None:
                     continue
                 value = abs(value)
-                prev = self.worst.get(key)
+                prev = worst.get(key)
                 if prev is None or not value <= prev:  # NaN wins
-                    self.worst[key] = value
+                    worst[key] = value
 
 
 def _shape_violations(
@@ -269,9 +288,9 @@ def load_accepted(
     """Read and validate accepted_changes.toml.
 
     Every entry needs a non-empty ``case`` and ``reason``, and a ``commit`` of
-    7 to 40 hex digits; ``pr`` is a positive integer; bounds are positive finite
-    numbers; unknown keys are refused (a misspelt bound would otherwise be
-    silently unbounded).
+    7 to 40 hex digits; ``pr`` is a positive integer; a bound is a positive
+    finite number or a non-empty table mapping an output name to one; unknown
+    keys are refused (a misspelt bound would otherwise be silently unbounded).
     ``max_abs_norm`` is required: the integrated intensity is unchanged by a
     shift, a flip or a phase scramble of the output, so only a bound on the
     largest elementwise difference rejects a corrupted result. With a
@@ -279,7 +298,7 @@ def load_accepted(
     any tier, device or variant. ``shape``, if present, is a non-empty table
     mapping an output name to an array of positive integers, the shape the
     candidate's output has; with a registry, each name must be an output of a
-    registered case the glob matches.
+    registered case the glob matches, and so must each name in a bound's table.
 
     ``path=None`` reads the shipped file and returns no entries when it is
     absent; an explicit ``path`` must exist.
@@ -329,8 +348,17 @@ def load_accepted(
         ):
             raise CompareError(f"{where}: 'pr' must be a pull request number")
         for key in BOUND_KEYS:
-            if key in entry and not _number(entry[key]):
-                raise CompareError(f"{where}: {key!r} must be a positive number")
+            value = entry.get(key)
+            if key in entry and not (
+                _number(value)
+                or isinstance(value, dict)
+                and value
+                and all(_number(v) for v in value.values())
+            ):
+                raise CompareError(
+                    f"{where}: {key!r} must be a positive number or a non-empty "
+                    "table mapping an output name to one"
+                )
         if "max_abs_norm" not in entry:
             raise CompareError(
                 f"{where}: 'max_abs_norm' is required: it is the bound a shifted, "
@@ -354,8 +382,11 @@ def load_accepted(
         )
         acc.shape = {name: tuple(dims) for name, dims in shape.items()}
         for key in BOUND_KEYS:
-            if key in entry:
-                setattr(acc, key, float(entry[key]))
+            value = entry.get(key)
+            if isinstance(value, dict):
+                setattr(acc, key, {name: float(v) for name, v in value.items()})
+            elif value is not None:
+                setattr(acc, key, float(value))
         if known_ids is not None:
             matched = [c for c in known_ids if acc.matches(c)]
             if not matched:
@@ -363,11 +394,13 @@ def load_accepted(
                     f"{where}: case glob {acc.case!r} matches no registered case"
                 )
             outputs = {o for c in matched for o in known_ids[c]}
-            if set(acc.shape) - outputs:
-                raise CompareError(
-                    f"{where}: 'shape' names {sorted(set(acc.shape) - outputs)}, "
-                    f"not an output of any case matching {acc.case!r}"
-                )
+            for key in ("shape", *BOUND_KEYS):
+                named = getattr(acc, key)
+                if isinstance(named, dict) and set(named) - outputs:
+                    raise CompareError(
+                        f"{where}: {key!r} names {sorted(set(named) - outputs)}, "
+                        f"not an output of any case matching {acc.case!r}"
+                    )
         out.append(acc)
     return out
 
@@ -1275,7 +1308,15 @@ def _worst(row: Row, key: str) -> str:
 
 
 def _bounds_text(a: Accepted) -> str:
-    parts = [f"{BOUND_LABELS[k]} ≤ {_sci(v)}" for k, v in a.bounds().items()]
+    parts = [
+        f"{BOUND_LABELS[k]} ≤ "
+        + (
+            " / ".join(f"{name} {_sci(b)}" for name, b in v.items())
+            if isinstance(v, dict)
+            else _sci(v)
+        )
+        for k, v in a.bounds().items()
+    ]
     parts += [f"shape {name} {dims}" for name, dims in a.shape.items()]
     return ", ".join(parts) or "none"
 
@@ -1286,9 +1327,13 @@ def _measured_text(a: Accepted) -> str:
         ("intensity", "intensity"),
         ("max_abs_norm", "max_abs"),
     )
-    parts = [f"{label} {_sci(a.worst[k])}" for k, label in names if k in a.worst]
+    parts = [
+        f"{output}: "
+        + ", ".join(f"{label} {_sci(worst[k])}" for k, label in names if k in worst)
+        for output, worst in a.worst.items()
+    ]
     parts += [f"{n} {ref} → {cand}" for n, (ref, cand) in a.shape_change.items()]
-    return ", ".join(parts)
+    return "; ".join(parts)
 
 
 def to_markdown(report: Report) -> str:
@@ -1398,13 +1443,14 @@ def to_markdown(report: Report) -> str:
         lines.append(
             "Rows: accepted_changes.toml entries that apply to this reference and "
             "candidate and cover a compared case. "
-            "`bounds` = the largest drift the entry accepts per output, and the "
-            "shapes it declares; `matched` = "
+            "`bounds` = the largest drift the entry accepts per output (one "
+            "value for every output, or `name value` for each output named), and "
+            "the shapes it declares; `matched` = "
             "drifting or reshaped case ids the entry covers (in brackets: how many "
             "exceed a bound or declare another shape and stay DRIFT or SHAPE, and "
             "`dominated`: how many more it covers that "
             "another change's entries accept instead); `measured` = the largest "
-            "drift over the matched ids and the shape changes."
+            "drift of each output over the matched ids, and the shape changes."
         )
         lines.append("")
         lines.append(

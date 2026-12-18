@@ -59,8 +59,8 @@ def test_accepted_entry_turns_drift_into_accepted(tmp_path, registry_with_demo):
     md = cmp.to_markdown(report)
     assert "Accepted changes" in md and "Stale accepted" not in md
     # the changelog states how large the accepted drift is
-    assert report.accepted[0].worst["rel_above"] == pytest.approx(0.5)
-    assert "rel 5.0e-01" in md
+    assert report.accepted[0].worst["out"]["rel_above"] == pytest.approx(0.5)
+    assert "out: rel 5.0e-01" in md
 
 
 def test_an_entry_for_a_compared_case_without_drift_is_stale(
@@ -612,8 +612,8 @@ def test_a_declared_shape_is_accepted(tmp_path, registry_with_shape):
     entry = report.accepted[0]
     assert entry.matched == [SID] and report.stale_accepted == []
     # the sums of the shape-accepted output are folded into worst
-    assert set(entry.worst) == {"rel_above", "intensity", "max_abs_norm"}
-    assert max(entry.worst.values()) < 1e-15
+    assert set(entry.worst["potential"]) == {"rel_above", "intensity", "max_abs_norm"}
+    assert max(entry.worst["potential"].values()) < 1e-15
     assert entry.shape_change == {"potential": ((3, 4, 6), (3, 5, 6))}
 
 
@@ -705,7 +705,7 @@ def test_drift_of_another_output_must_hold_the_bounds(
     entry = _shape_entry(extra=f"max_rel = {bound}")
     report = _compare_shape(tmp_path, registry_with_shape, ref, cand, entry)
     assert report.rows[0].verdict == verdict
-    assert report.accepted[0].worst["rel_above"] == pytest.approx(0.5)
+    assert report.accepted[0].worst["aux"]["rel_above"] == pytest.approx(0.5)
     if verdict == cmp.SHAPE:
         assert (
             "exceeds accepted bound: aux rel 5.0e-01 > 1.0e-01" in report.rows[0].notes
@@ -828,7 +828,7 @@ def test_the_sums_are_in_the_json_and_the_changelog(tmp_path, registry_with_shap
     cand = {"potential": (RECUT * 1.001, [], {}), "aux": (AUX, [], {})}
     ref, cand = _grown(tmp_path, cand)
     report = _compare_shape(tmp_path, registry_with_shape, ref, cand, _shape_entry())
-    assert report.accepted[0].worst["intensity"] == pytest.approx(1e-3)
+    assert report.accepted[0].worst["potential"]["intensity"] == pytest.approx(1e-3)
     assert ", intensity 1.0e-03, " in cmp.to_markdown(report)
     summed = cmp.to_json(report)["rows"][0]["outputs"]["potential"]["summed"]
     assert summed["axes"] == [1]
@@ -928,7 +928,7 @@ def test_the_changelog_and_json_show_the_declared_shape(tmp_path, registry_with_
     report = _compare_shape(tmp_path, registry_with_shape, ref, cand, _shape_entry())
     md = cmp.to_markdown(report)
     assert "max_abs ≤ 1.0e+01, shape potential (3, 5, 6) |" in md
-    assert ", potential (3, 4, 6) → (3, 5, 6) |" in md
+    assert "; potential (3, 4, 6) → (3, 5, 6) |" in md
     assert cmp.to_json(report)["accepted"][0]["shape"] == {"potential": [3, 5, 6]}
     assert cmp.to_json(report)["rows"][0]["verdict"] == cmp.ACCEPTED
 
@@ -982,6 +982,134 @@ def test_a_shape_may_name_an_output_of_any_matched_case(tmp_path, registry_with_
     path = _toml(tmp_path, _shape_entry(declare, "demo.*"))
     [entry] = cmp.load_accepted(path, registry_with_shape)
     assert entry.shape == {"potential": (3,), "x": (3,)}
+
+
+# ---------------------------------------------------------------------------
+# accepted_changes.toml: bounds per output
+
+
+def _two_outputs(tmp_path, potential=1.5, aux=1.01):
+    """A reference and a candidate whose outputs drift by the given factors."""
+    ref = bundle(
+        tmp_path,
+        "ref",
+        {SID: (record(), {"potential": (POT, [], {}), "aux": (AUX, [], {})})},
+        label="v0",
+    )
+    cand = {"potential": (POT * potential, [], {}), "aux": (AUX * aux, [], {})}
+    return ref, bundle(tmp_path, "cand", {SID: (record(), cand)})
+
+
+def _per_output(tmp_path, reg, bounds, **factors):
+    ref, cand = _two_outputs(tmp_path, **factors)
+    entry = f'case = "demo.shape@*"\nreason = "split"\n{bounds}'
+    return cmp.compare(ref, cand, reg, accepted_path=_toml(tmp_path, entry))
+
+
+def test_a_table_bounds_each_output_by_its_own_value(tmp_path, registry_with_shape):
+    report = _per_output(
+        tmp_path, registry_with_shape, "max_abs_norm = { potential = 1, aux = 2e-2 }"
+    )
+    assert report.rows[0].verdict == cmp.ACCEPTED
+    worst = report.accepted[0].worst
+    assert worst["potential"]["max_abs_norm"] == pytest.approx(0.5)
+    assert worst["aux"]["max_abs_norm"] == pytest.approx(1e-2)
+    md = cmp.to_markdown(report)
+    assert "max_abs ≤ potential 1.0e+00 / aux 2.0e-02" in md
+    assert "potential: rel 5.0e-01, intensity 5.0e-01, max_abs 5.0e-01" in md
+    assert "aux: rel 1.0e-02, intensity 1.0e-02, max_abs 1.0e-02" in md
+    entry = cmp.to_json(report)["accepted"][0]
+    assert entry["bounds"] == {"max_abs_norm": {"potential": 1.0, "aux": 2e-2}}
+    assert entry["measured"]["aux"]["max_abs_norm"] == pytest.approx(1e-2)
+
+
+def test_an_output_beyond_its_own_bound_is_not_accepted(tmp_path, registry_with_shape):
+    # aux drifts by 1e-2, within potential's bound but not its own
+    report = _per_output(
+        tmp_path, registry_with_shape, "max_abs_norm = { potential = 1, aux = 5e-3 }"
+    )
+    row = report.rows[0]
+    assert row.verdict == cmp.DRIFT
+    assert "exceeds accepted bound: aux max_abs 1.0e-02 > 5.0e-03" in row.notes
+
+
+def test_a_max_abs_norm_table_must_name_every_drifting_output(
+    tmp_path, registry_with_shape
+):
+    bounds = "max_abs_norm = { potential = 1 }"
+    report = _per_output(tmp_path, registry_with_shape, bounds)
+    assert report.rows[0].verdict == cmp.DRIFT
+    assert "exceeds accepted bound: aux has no max_abs bound" in report.rows[0].notes
+    # an identical output needs no bound, nor does it show in the measured drift
+    report = _per_output(tmp_path, registry_with_shape, bounds, aux=1.0)
+    assert report.rows[0].verdict == cmp.ACCEPTED
+    assert set(report.accepted[0].worst) == {"potential"}
+    # nor does one within the case's own tolerance (rounding on another device)
+    report = _per_output(tmp_path, registry_with_shape, bounds, aux=1 + 1e-14)
+    assert report.rows[0].outputs["aux"]["verdict"] == cmp.OK
+    assert report.rows[0].verdict == cmp.ACCEPTED
+
+
+@pytest.mark.parametrize(
+    "max_rel, verdict",
+    [
+        # potential's rel drift (0.5) is not bounded by a table that leaves it out
+        ("{ aux = 2e-2 }", cmp.ACCEPTED),
+        ("{ potential = 0.1 }", cmp.DRIFT),
+    ],
+)
+def test_an_optional_table_bounds_only_the_outputs_it_names(
+    tmp_path, registry_with_shape, max_rel, verdict
+):
+    bounds = f"max_rel = {max_rel}\n{LOOSE}"
+    report = _per_output(tmp_path, registry_with_shape, bounds)
+    assert report.rows[0].verdict == verdict
+    if verdict == cmp.DRIFT:
+        assert (
+            "exceeds accepted bound: potential rel 5.0e-01 > 1.0e-01"
+            in report.rows[0].notes
+        )
+
+
+def test_a_table_bounds_the_sums_of_a_reshaped_output(tmp_path, registry_with_shape):
+    cand = {"potential": (RECUT * 1.001, [], {}), "aux": (AUX, [], {})}
+    ref, cand = _grown(tmp_path, cand)
+    entry = _shape_entry(bound="max_abs_norm = { potential = 1e-4 }")
+    report = _compare_shape(tmp_path, registry_with_shape, ref, cand, entry)
+    assert report.rows[0].verdict == cmp.SHAPE
+    assert any(
+        "potential summed over axes [1] max_abs 1.0e-03 > 1.0e-04" in n
+        for n in report.rows[0].notes
+    )
+    entry = _shape_entry(bound="max_abs_norm = { potential = 2e-3 }")
+    report = _compare_shape(tmp_path, registry_with_shape, ref, cand, entry)
+    assert report.rows[0].verdict == cmp.ACCEPTED
+
+
+@pytest.mark.parametrize(
+    "bounds",
+    [
+        "max_abs_norm = {}",
+        "max_abs_norm = { aux = 0 }",
+        "max_abs_norm = { aux = -1 }",
+        "max_abs_norm = { aux = inf }",
+        "max_abs_norm = { aux = true }",
+        'max_abs_norm = { aux = "1" }',
+        "max_abs_norm = { aux = [1] }",
+        f"max_rel = {{ aux = 1, potential = nan }}\n{LOOSE}",
+    ],
+)
+def test_an_invalid_bound_table_is_refused(tmp_path, registry_with_shape, bounds):
+    with pytest.raises(cmp.CompareError, match="must be a positive number or a non"):
+        _per_output(tmp_path, registry_with_shape, bounds)
+
+
+def test_a_bound_table_naming_no_output_of_a_matched_case_is_refused(
+    tmp_path, registry_with_shape
+):
+    entry = f'case = "demo.shape@*"\nreason = "r"\nmax_rel = {{ x = 1 }}\n{LOOSE}'
+    with pytest.raises(cmp.CompareError, match="entry 0: 'max_rel' names \\['x'\\]"):
+        cmp.load_accepted(_toml(tmp_path, entry), registry_with_shape)
 
 
 # ---------------------------------------------------------------------------
