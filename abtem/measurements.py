@@ -1875,9 +1875,17 @@ class _BaseMeasurement2D(BaseMeasurements):
             1/Å for diffraction patterns). If given as a single number, the
             half-width is equal for both axes (isotropic kernel); otherwise the
             kernel is elliptical. The 2-D kernel itself falls to half its peak
-            at √(2^(2/3) − 1)·γ ≈ 0.766·γ. Widths of less than about one pixel
-            are not resolved by the kernel, which is sampled at the pixel
-            centres. A zero width gives the 1-D Lorentzian along the other axis.
+            at √(2^(2/3) − 1)·γ ≈ 0.766·γ. The kernel is sampled at the pixel
+            centres, which puts the weight of a narrow kernel in its central
+            tap. At the default ``truncate``, the spatial frequencies
+            k = 0.1, 0.25 and 0.5 cycles per pixel along an axis keep 15 %, 37 %
+            and 139 % more amplitude than exp(-2πγk) for γ = 0.5 px, and 10 %,
+            14 % and 131 % more for γ = 1 px. Along the diagonal, at k = 0.1,
+            0.25 and 0.5 on both axes, the excess is larger for γ = 0.5 px
+            (20 %, 61 % and 298 %). Use γ of about 2 px or more along an axis;
+            at k = 0.5 the amplitude stays about twice the continuous value or
+            more at any γ of 1 px or more, because the pixel grid aliases it.
+            A zero width gives the 1-D Lorentzian along the other axis.
         truncate : float, optional
             Truncate the kernel at this many half-widths along each axis and
             renormalize it to unit sum (default is 10.0). The kernel's tails fall
