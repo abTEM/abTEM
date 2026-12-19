@@ -302,12 +302,12 @@ def emulated_fft_advice(lengths) -> Optional[str]:
     return None
 
 
-def _warn_once(key, message: str) -> None:
+def _warn_once(key, message: str, category=SlowFFTSizeWarning) -> None:
     with _warned_slow_fft_shapes_lock:
         if key in _warned_slow_fft_shapes:
             return
         _warned_slow_fft_shapes.add(key)
-    warnings.warn(message, SlowFFTSizeWarning)
+    warnings.warn(message, category)
 
 
 def _warn_slow_metal_fft_size(shape, func_name: str = "fft2", kwargs=None):
@@ -870,19 +870,20 @@ def _emulated_fft2_convolve(x: np.ndarray, kernel: np.ndarray):
 def _fft_library() -> str:
     """The CPU FFT library the configuration 'fft' names, in lower case.
 
-    It is read in every FFT, where an error would end a computation late, so a
-    value that names none of 'numpy', 'fftw' and 'mkl' uses 'fftw', the default,
-    with a warning naming the key.
+    It is read for each FFT of a NumPy array and for each free-space propagation,
+    where an error would end a computation late, so a value that names none of
+    'numpy', 'fftw' and 'mkl' uses 'fftw', the default, with a ``UserWarning``
+    naming the key, once per process for each such value.
     """
     value = config.get("fft")
-    library = value.lower() if isinstance(value, str) else value
+    library = value.lower() if isinstance(value, str) else None
     if library in ("numpy", "fftw", "mkl"):
         return library
-    warnings.warn(
+    _warn_once(
+        ("fft", repr(value)),
         "configuration 'fft' must be 'numpy', 'fftw' or 'mkl', "
         f"got {value!r}; using 'fftw'",
         UserWarning,
-        stacklevel=2,
     )
     return "fftw"
 
