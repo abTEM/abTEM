@@ -183,7 +183,7 @@ def _failed_bundle(path: Path, status: str) -> store.Bundle:
     b.write_manifest({"case_hash": "h"})
     ok = {"status": store.STATUS_OK, "timings": {"median": 1.0}, "memory": {}}
     b.write_case(
-        "potential.infinite@quick/cpu", ok, {"potential": (np.ones(2), [], {})}
+        "potential.infinite@quick/cpu", ok, {"projected": (np.ones(2), [], {})}
     )
     b.write_case("stem.multidetector@quick/cpu", {"status": status, "error": "boom"})
     return b

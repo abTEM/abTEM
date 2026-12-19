@@ -49,7 +49,7 @@ def test_end_to_end_with_a_relative_bundle_path(tmp_path, monkeypatch, this_chec
     rec = runner.run_case(this_checkout, CID, bundle, "accuracy", repeats=0)
     assert rec["status"] == store.STATUS_OK, rec.get("error")
     assert bundle.case_ids() == [str(CID)]
-    assert (bundle.case_dir(str(CID)) / "potential.npz").exists()
+    assert (bundle.case_dir(str(CID)) / "projected.npz").exists()
     mem = rec["memory"]
     # the worker's own peak; wait4's figure also carries the runner's high water
     assert 0 < mem["peak_rss_bytes"] <= mem["peak_rss_wait4_bytes"]
@@ -71,7 +71,7 @@ def test_a_worker_that_dies_never_inherits_the_previous_record(tmp_path, this_ch
     bundle.write_case(
         str(CID),
         {"status": store.STATUS_OK, "timings": {"median": 1.0}, "memory": {}},
-        {"potential": (np.ones(3), [], {})},
+        {"projected": (np.ones(3), [], {})},
     )
     rec = runner.run_case(
         this_checkout, CID, bundle, "accuracy", python=_crashing_python(tmp_path)
