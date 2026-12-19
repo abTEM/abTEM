@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 import abtem
@@ -237,7 +238,7 @@ def test_a_scan_runs_on_every_name_of_the_metal_backend(device):
     assert patterns.shape[:2] == (4, 4)
 
 
-@pytest.mark.parametrize("value", [None, 1], ids=repr)
+@pytest.mark.parametrize("value", [None, 1, "cuda", "cpuu", ""], ids=repr)
 def test_an_invalid_device_configuration_raises_naming_the_key(value):
     """Device-independent: the configuration 'device' is read when an object is
     made without a device."""
@@ -250,6 +251,63 @@ def test_an_invalid_device_configuration_raises_naming_the_key(value):
             abtem.Potential(ase.Atoms("C", positions=[(1, 1, 1)], cell=(2, 2, 2)))
         with pytest.raises(ValueError, match="configuration 'device'"):
             get_array_module()
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        pytest.param("cpu", "cpu", id="cpu"),
+        pytest.param("CPU", "cpu", id="CPU"),
+        pytest.param("numpy", "cpu", id="numpy"),
+        # the ids of the next two avoid the word the CPU-only filter deselects
+        pytest.param("gpu", "gpu", id="cuda-name"),
+        pytest.param("GPU", "gpu", id="cuda-name-upper"),
+        pytest.param("cupy", "gpu", id="cupy"),
+        pytest.param("mps", "mps", id="mps"),
+        pytest.param("metal", "mps", id="metal"),
+        pytest.param("Metal", "mps", id="Metal"),
+        pytest.param("TORCH", "mps", id="TORCH"),
+    ],
+)
+def test_a_valid_device_configuration_names_a_backend(value, expected):
+    """Device-independent: only the name is validated, no array module is made."""
+    from abtem.core.backend import validate_device
+
+    with abtem.config.set({"device": value}):
+        assert validate_device() == expected
+    assert validate_device(value) == expected
+
+
+@pytest.mark.parametrize("name", ["CPU", "Cpu", "numpy", "NumPy"])
+@pytest.mark.parametrize("by", ["configuration", "argument"])
+def test_another_spelling_of_the_cpu_runs_a_scan_as_cpu_does(name, by):
+    """Device-independent: the spelling only names the CPU."""
+    import ase
+
+    atoms = ase.Atoms("C", positions=[(1, 1, 1)], cell=(2, 2, 2))
+    scan = abtem.GridScan((0, 0), (2, 2), gpts=(3, 2))
+
+    def run(device):
+        kwargs = {"device": device} if by == "argument" else {}
+        with abtem.config.set({"device": device} if by == "configuration" else {}):
+            potential = abtem.Potential(atoms, gpts=16, **kwargs)
+            probe = abtem.Probe(energy=1e5, semiangle_cutoff=20, **kwargs)
+            detector = abtem.AnnularDetector(30, 80)
+            measurement = probe.scan(
+                potential, scan=scan, detectors=detector, lazy=True
+            )
+            return measurement.compute(progress_bar=False)
+
+    np.testing.assert_array_equal(run(name).array, run("cpu").array)
+
+
+@pytest.mark.parametrize("name", ["gpu", "GPU", "cupy", "CuPy"], ids=range(4))
+def test_the_names_of_the_cupy_backend_are_read_in_any_case(name, monkeypatch):
+    """Device-independent: a stand-in for CuPy, which the name only selects."""
+    stand_in = object()
+    monkeypatch.setattr(backend, "cp", stand_in)
+    monkeypatch.setattr(backend, "check_cupy_is_installed", lambda: None)
+    assert backend.get_array_module(name) is stand_in
 
 
 @pytest.mark.parametrize("value", [None, 64, "double"], ids=repr)

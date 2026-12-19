@@ -347,6 +347,27 @@ def test_gpu_no_client_forces_synchronous(monkeypatch):
     assert "num_workers" not in captured and "threads_per_worker" not in captured
 
 
+@pytest.mark.parametrize("device", ["GPU", "cupy"])
+def test_another_spelling_of_the_gpu_device_selects_the_gpu_scheduler(
+    monkeypatch, device
+):
+    import distributed
+
+    monkeypatch.setattr(distributed, "get_client", _no_client)
+    _patch_no_cupy_check(monkeypatch)
+    captured = {}
+
+    def fake_compute(*args, **kwargs):
+        captured.update(kwargs)
+        return ([None],)
+
+    monkeypatch.setattr(abtem.array.dask, "compute", fake_compute)
+    probe = _build_lazy_probe()
+    with abtem.config.set({"device": device, "dask.multi-gpu": False}):
+        probe.compute(progress_bar=False)
+    assert captured.get("scheduler") == "synchronous"
+
+
 @requires_gpu
 @pytest.mark.filterwarnings("ignore")
 def test_multigpu_config_starts_cluster(monkeypatch):

@@ -727,7 +727,7 @@ class ComputableList(list):
         # reach the nested call, and under a distributed client the nested
         # compute would run on the local scheduler inside a single worker,
         # serializing the whole computation onto one GPU.
-        is_gpu = config.get("device") == "gpu" or any(
+        is_gpu = canonical_device_name(config.get("device")) == "gpu" or any(
             _is_gpu_array_object(obj) for obj in self
         )
         is_mps = canonical_device_name(config.get("device")) == "mps" or any(
@@ -1111,7 +1111,7 @@ def _compute(
     resource_profiler: bool = False,
     **kwargs,
 ) -> tuple[list[ArrayObjectType], tuple]:
-    is_gpu = config.get("device") == "gpu" or any(
+    is_gpu = canonical_device_name(config.get("device")) == "gpu" or any(
         _is_gpu_array_object(obj) for obj in array_objects
     )
     is_mps = canonical_device_name(config.get("device")) == "mps" or any(

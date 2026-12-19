@@ -189,6 +189,8 @@ def check_mps_is_available():
 
 
 _METAL_DEVICE_NAMES = frozenset({"mps", "metal", "torch"})
+_CPU_DEVICE_NAMES = frozenset({"numpy", "cpu"})
+_GPU_DEVICE_NAMES = frozenset({"cupy", "gpu"})
 _kernels_checked = False
 
 
@@ -572,10 +574,19 @@ def is_gpu_dask_client(client) -> bool:
 
 
 def canonical_device_name(device: str) -> str:
-    """The name abTEM compares devices by: 'mps' for the aliases of the Metal
-    backend ('metal' and 'torch', in any case), and the name unchanged otherwise."""
-    if isinstance(device, str) and device.lower() in _METAL_DEVICE_NAMES:
-        return "mps"
+    """The name abTEM compares devices by, which the code compares with 'cpu', 'gpu'
+    and 'mps': 'cpu' for 'numpy', 'gpu' for 'cupy' and 'mps' for 'metal' and 'torch',
+    each in any case, and for 'cpu', 'gpu' and 'mps' themselves in any case. Any other
+    name is returned unchanged."""
+
+    if isinstance(device, str):
+        name = device.lower()
+        if name in _CPU_DEVICE_NAMES:
+            return "cpu"
+        if name in _GPU_DEVICE_NAMES:
+            return "gpu"
+        if name in _METAL_DEVICE_NAMES:
+            return "mps"
     return device
 
 
@@ -586,26 +597,31 @@ def validate_device(device: str | None = None) -> str:
     Parameters
     ----------
     device : str, None
-        The device string to validate. Must be either 'cpu', 'gpu' or 'mps'; 'metal'
-        and 'torch' are aliases of 'mps'. If None, the device from the configuration
-        is used.
+        The device string to validate: 'cpu', 'gpu' or 'mps', in any case, or one of
+        their other names, 'numpy' for 'cpu', 'cupy' for 'gpu' and 'metal' or 'torch'
+        for 'mps'. If None, the device from the configuration is used, which is
+        checked: it must be one of these names.
 
     Returns
     -------
     str
-        The validated device string.
+        The device as 'cpu', 'gpu' or 'mps', whichever name was given. A name that
+        is not one of these is returned unchanged when `device` is given, where it
+        fails later, and raises when it comes from the configuration.
 
     Raises
     ------
     ValueError
-        If the configuration 'device' is used and is not a string.
+        If the configuration 'device' is used and is not one of the names above.
     """
 
     if device is None:
         device = config.get("device")
-        if not isinstance(device, str):
+        if canonical_device_name(device) not in ("cpu", "gpu", "mps"):
             raise ValueError(
-                f"configuration 'device' must be 'cpu', 'gpu' or 'mps', got {device!r}"
+                "configuration 'device' must be 'cpu', 'gpu' or 'mps', in any case "
+                "('numpy' is read as 'cpu', 'cupy' as 'gpu', 'metal' and 'torch' as "
+                f"'mps'), got {device!r}"
             )
 
     return canonical_device_name(device)
@@ -636,10 +652,10 @@ def get_array_module(
         return get_array_module(x._meta)
 
     if isinstance(x, str):
-        if x.lower() in ("numpy", "cpu"):
+        if x.lower() in _CPU_DEVICE_NAMES:
             return np
 
-        if x.lower() in ("cupy", "gpu"):
+        if x.lower() in _GPU_DEVICE_NAMES:
             check_cupy_is_installed()
             return cp
 
