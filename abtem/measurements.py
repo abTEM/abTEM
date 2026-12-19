@@ -1851,30 +1851,49 @@ class _BaseMeasurement2D(BaseMeasurements):
         cval: float = 0.0,
     ):
         """
-        Apply a 2D Lorentzian (Cauchy) filter to measurements.
+        Apply a 2D Lorentzian (bivariate Cauchy) filter to measurements.
 
-        The filter convolves the image with the **true** 2-D Lorentzian profile
+        The filter convolves the image with the bivariate Cauchy distribution
 
-            L(x, y) = 1 / (1 + (x/γ_x)² + (y/γ_y)²)
+            L(x, y) = (1 + (x/γ_x)² + (y/γ_y)²)^(-3/2) / (2π γ_x γ_y),
 
-        which is **not** separable into a product of 1-D Lorentzians (unlike a
-        Gaussian). A separable implementation would produce a cross-shaped
-        impulse response — several times brighter along the x and y axes than
-        along the diagonal at the same radius — which manifests as visible
-        halos/lines around sharp features.
+        the 2-D Lorentzian of the source-size models of Verbeeck et al. (2012)
+        and Nguyen et al. (2014). Its projection onto each axis is the 1-D
+        Lorentzian with half-width at half-maximum (HWHM) γ, and its Fourier
+        transform is exp(-2π √((γ_x k_x)² + (γ_y k_y)²)), with k in cycles per
+        length. It is radial (elliptical when γ_x ≠ γ_y), whereas a product of
+        1-D Lorentzians would give a cross-shaped impulse response, several
+        times brighter along the x and y axes than along the diagonal at the
+        same radius, which manifests as visible halos/lines around sharp
+        features.
 
         Parameters
         ----------
         half_width : float or two float
-            Half-width at half-maximum (HWHM) of the Lorentzian kernel in the ``x``
-            and ``y``-direction given in physical units (Å for real-space images,
+            HWHM γ of the kernel's 1-D Lorentzian projection along the ``x`` and
+            ``y``-direction, given in physical units (Å for real-space images,
             1/Å for diffraction patterns). If given as a single number, the
             half-width is equal for both axes (isotropic kernel); otherwise the
-            kernel is elliptical.
+            kernel is elliptical. The 2-D kernel itself falls to half its peak
+            at √(2^(2/3) − 1)·γ ≈ 0.766·γ. The kernel is sampled at the pixel
+            centres, which puts the weight of a narrow kernel in its central
+            tap. At the default ``truncate``, the spatial frequencies
+            k = 0.1, 0.25 and 0.5 cycles per pixel along an axis keep 15 %, 37 %
+            and 139 % more amplitude than exp(-2πγk) for γ = 0.5 px, and 10 %,
+            14 % and 131 % more for γ = 1 px. Along the diagonal, at k = 0.1,
+            0.25 and 0.5 on both axes, the excess is larger for γ = 0.5 px
+            (20 %, 61 % and 298 %). Use γ of about 2 px or more along an axis;
+            at k = 0.5 the amplitude stays about twice the continuous value or
+            more at any γ of 1 px or more, because the pixel grid aliases it.
+            A zero width gives the 1-D Lorentzian along the other axis.
         truncate : float, optional
-            Truncate the kernel at this many half-widths (default is 10.0). The
-            Lorentzian has heavier tails than the Gaussian, so a larger truncation
-            is recommended.
+            Truncate the kernel at this many half-widths along each axis and
+            renormalize it to unit sum (default is 10.0). The kernel's tails fall
+            as r⁻³, so the part cut off holds about 0.9 / truncate of its weight
+            (9 % at the default), and spatial frequencies above about
+            1 / (truncate·γ) keep about that fraction more of their amplitude
+            than under the untruncated kernel. Increase it for a converged
+            result.
         boundary : {'periodic', 'reflect', 'constant'}
             How the image is extended beyond its boundary (default is 'periodic'),
             as in :meth:`gaussian_filter`: 'reflect' reflects about the edge of the
@@ -1889,9 +1908,9 @@ class _BaseMeasurement2D(BaseMeasurements):
 
         Notes
         -----
-        The Lorentzian kernel is parameterized by its half-width at half-maximum
-        (HWHM) γ (``half_width``). The corresponding full-width at half-maximum
-        is FWHM_L = 2γ.
+        The Lorentzian kernel is parameterized by the half-width at half-maximum
+        (HWHM) γ (``half_width``) of its 1-D projection. The corresponding
+        full-width at half-maximum is FWHM_L = 2γ.
 
         Note that :meth:`gaussian_filter` uses the standard deviation σ as its
         width parameter. For the same FWHM one needs γ = FWHM / 2 whereas
@@ -1921,7 +1940,7 @@ class _BaseMeasurement2D(BaseMeasurements):
             _width_in_pixels(hw, d) for hw, d in zip(half_width, self.sampling)
         )
 
-        # Two spatial axes are the trailing dims; build a true 2-D kernel.
+        # Two spatial axes are the trailing dims; build the 2-D kernel.
         axes = (self.array.ndim - 2, self.array.ndim - 1)
         kernel_2d = _lorentzian_kernel_2d(hw_pixels, truncate)
 
@@ -1976,10 +1995,10 @@ class _BaseMeasurement2D(BaseMeasurements):
 
         The Voigt profile is the convolution of a Gaussian and a Lorentzian.
         Exploiting the associativity of convolution, the filter is implemented
-        as :meth:`gaussian_filter` followed by :meth:`lorentzian_filter`, which
-        uses the true 2-D (non-separable) Lorentzian kernel and therefore
-        avoids the cross-shaped artefacts a naively separable Voigt filter
-        would produce.
+        as :meth:`gaussian_filter` followed by :meth:`lorentzian_filter`. Both
+        kernels are radial (elliptical for unequal widths), and the projection
+        of their convolution onto each axis is the 1-D Voigt profile of σ and γ,
+        apart from the truncation.
 
         Parameters
         ----------
@@ -1988,8 +2007,9 @@ class _BaseMeasurement2D(BaseMeasurements):
             (Å for real-space images, 1/Å for diffraction patterns). If given
             as a single number it is equal for both axes.
         lorentzian_gamma : float or two float
-            Half-width at half-maximum (HWHM, γ) of the Lorentzian component in
-            physical units. If given as a single number it is equal for both axes.
+            HWHM γ of the Lorentzian component's 1-D projection, as in
+            :meth:`lorentzian_filter`, in physical units. If given as a single
+            number it is equal for both axes.
         truncate : float, optional
             Truncate the Lorentzian component at this many half-widths
             (default is 10.0). The Gaussian component uses the SciPy default
@@ -2013,7 +2033,8 @@ class _BaseMeasurement2D(BaseMeasurements):
         * ``gaussian_sigma`` (σ): standard deviation of the Gaussian component,
           FWHM_G = 2√(2 ln 2)·σ ≈ 2.3548·σ.
         * ``lorentzian_gamma`` (γ): half-width at half-maximum (HWHM) of the
-          Lorentzian component, FWHM_L = 2γ.
+          Lorentzian component's 1-D projection, FWHM_L = 2γ. The 2-D kernel's
+          radial HWHM is 0.766·γ.
 
         Because the two components use different parameterizations, σ and γ are
         *not* directly comparable: for the same FWHM, γ = FWHM / 2 whereas
@@ -2038,12 +2059,12 @@ class _BaseMeasurement2D(BaseMeasurements):
         Apply a 2D pseudo-Voigtian filter to measurements.
 
         The pseudo-Voigt profile is a weighted linear sum of a Gaussian and a
-        Lorentzian — PV = (1-η)·G + η·L — as proposed by Nguyen et al. (2014).
-        Exploiting the linearity of convolution, the filter is implemented as
-        the linear combination of :meth:`gaussian_filter` and
-        :meth:`lorentzian_filter`, which uses the true 2-D (non-separable)
-        Lorentzian kernel and therefore avoids the cross-shaped artefacts a
-        naively separable filter would produce.
+        Lorentzian — PV = (1-η)·G + η·L — with the kernels of
+        :meth:`gaussian_filter` and :meth:`lorentzian_filter`, a Gaussian and a
+        bivariate Cauchy distribution. This is the source model of Verbeeck et
+        al. (2012, Eq. 13), with σ = d/(π√2), γ = c/(2π) and their weight
+        a = η. Exploiting the linearity of convolution, the filter is
+        implemented as that linear combination of the two filtered images.
 
         Parameters
         ----------
@@ -2052,8 +2073,9 @@ class _BaseMeasurement2D(BaseMeasurements):
             (Å for real-space images, 1/Å for diffraction patterns). If given
             as a single number it is equal for both axes.
         lorentzian_gamma : float or two float
-            Half-width at half-maximum (HWHM, γ) of the Lorentzian component in
-            physical units. If given as a single number it is equal for both axes.
+            HWHM γ of the Lorentzian component's 1-D projection, as in
+            :meth:`lorentzian_filter`, in physical units. If given as a single
+            number it is equal for both axes.
         eta : float
             Lorentzian mixing fraction η ∈ [0, 1]. η = 0 gives a pure Gaussian
             (equivalent to :meth:`gaussian_filter`); η = 1 gives a pure
@@ -2078,7 +2100,8 @@ class _BaseMeasurement2D(BaseMeasurements):
         Width parameterization:
 
         * ``gaussian_sigma`` (σ): standard deviation; FWHM_G = 2√(2 ln 2)·σ ≈ 2.3548·σ.
-        * ``lorentzian_gamma`` (γ): HWHM; FWHM_L = 2γ.
+        * ``lorentzian_gamma`` (γ): HWHM of the Lorentzian component's 1-D
+          projection, FWHM_L = 2γ. The 2-D kernel's radial HWHM is 0.766·γ.
 
         For the same FWHM, γ = FWHM / 2 whereas σ = FWHM / (2√(2 ln 2)) ≈ FWHM / 2.3548.
         """
@@ -3327,18 +3350,15 @@ def _lorentzian_kernel_2d(
     hw_pixels: tuple[float, float],
     truncate: float = 10.0,
 ) -> np.ndarray:
-    """Build a normalized 2-D Lorentzian (Cauchy) convolution kernel in pixel units.
+    """Build the kernel of :meth:`Images.lorentzian_filter` in pixel units.
 
-    The kernel is the **true** 2-D Lorentzian profile
+    The kernel is the bivariate Cauchy distribution
 
-        L(x, y) = 1 / (1 + (x/γ_x)² + (y/γ_y)²)
+        L(x, y) = (1 + (x/γ_x)² + (y/γ_y)²)^(-3/2),   γ = HWHM in pixels,
 
-    which is **not** separable into a product of 1-D Lorentzians. Filtering with
-    a separable Lorentzian (outer product of two 1-D kernels) produces a
-    non-rotationally-symmetric impulse response that is several times brighter
-    along the axes than along the diagonal at the same radius, manifesting as
-    cross-shaped halos around sharp features. This 2-D kernel avoids that
-    artefact (it is elliptical when γ_x ≠ γ_y, isotropic when γ_x = γ_y).
+    sampled at the pixel centres, truncated and renormalized to unit sum (see
+    :meth:`Images.lorentzian_filter` for its properties). It is elliptical when
+    γ_x ≠ γ_y and isotropic when γ_x = γ_y.
 
     The returned kernel uses the dtype configured via ``abtem.config['precision']``
     (``float32`` or ``float64``), so the filter respects the global precision
@@ -3349,7 +3369,9 @@ def _lorentzian_kernel_2d(
     hw_pixels : tuple of two float
         Half-width at half-maximum along each axis (axis 0, axis 1) in pixel
         units. An axis with HWHM below ``_LORENTZIAN_SAFE_HW`` is treated as
-        zero and contributes a delta along that axis.
+        zero and contributes a delta along that axis; the kernel is then the
+        1-D Lorentzian 1/(1 + (x/γ)²) along the other axis, the projection of
+        the 2-D kernel.
     truncate : float
         Truncate the kernel at this many half-widths along each axis.
     """
@@ -3375,7 +3397,9 @@ def _lorentzian_kernel_2d(
         denom = denom + (y / hw0) ** 2
     if not zero1:
         denom = denom + (x / hw1) ** 2
-    kernel = 1.0 / denom
+    # The bivariate Cauchy density; with one width zero, its projection onto
+    # the other axis, the 1-D Lorentzian.
+    kernel = denom ** (-1.0 if zero0 or zero1 else -1.5)
     return (kernel / kernel.sum()).astype(out_dtype)
 
 
@@ -3685,12 +3709,11 @@ def _lorentzian_source_size(
     half_width: float | tuple[float, float],
     truncate: float = 10.0,
 ):
-    """Apply a true 2-D Lorentzian convolution across the two scan axes.
+    """Apply a 2-D Lorentzian convolution across the two scan axes.
 
-    Mirrors :func:`_gaussian_source_size` but uses the non-separable 2-D
-    Lorentzian kernel from :func:`_lorentzian_kernel_2d`, avoiding the
-    cross-shaped artefacts that a separable 1-D × 1-D Lorentzian would
-    produce around sharp features.
+    Mirrors :func:`_gaussian_source_size` but convolves with the bivariate
+    Cauchy kernel of :meth:`Images.lorentzian_filter`
+    (:func:`_lorentzian_kernel_2d`).
     """
     scan_axes = _scan_axes(measurements)
     if len(scan_axes) < 2:
@@ -3748,8 +3771,8 @@ def _voigtian_source_size(
 
     Exploits the associativity of convolution: convolving with a Voigt profile
     (Gaussian ∗ Lorentzian) is equivalent to convolving sequentially with a
-    Gaussian and then with a Lorentzian. The Lorentzian step uses the true
-    2-D non-separable kernel.
+    Gaussian and then with a Lorentzian. The Lorentzian step uses the
+    bivariate Cauchy kernel of :func:`_lorentzian_kernel_2d`.
     """
     if len(_scan_axes(measurements)) < 2:
         raise RuntimeError(
@@ -3772,7 +3795,7 @@ def _pseudo_voigtian_source_size(
     Exploits the linearity of convolution: PV = (1−η)·G + η·L, so the
     pseudo-Voigt-filtered image is the same weighted combination of the
     Gaussian- and Lorentzian-filtered images. Each component is computed
-    with its proper (separable Gaussian / true-2-D Lorentzian) kernel.
+    with its proper (separable Gaussian / bivariate Cauchy) kernel.
     """
     if len(_scan_axes(measurements)) < 2:
         raise RuntimeError(
@@ -4863,11 +4886,12 @@ class DiffractionPatterns(_BaseMeasurement2D):
         Parameters
         ----------
         half_width : float or two float
-            Half-width at half-maximum (HWHM) of the Lorentzian kernel in the ``x``
-            and ``y``-direction [Å]. If given as a single number it is equal for
-            both axes.
+            HWHM γ of the kernel's 1-D Lorentzian projection along each scan axis
+            [Å]; see :meth:`Images.lorentzian_filter`. If given as a single number
+            it is equal for both axes.
         truncate : float, optional
-            Truncate the kernel at this many half-widths (default is 10.0).
+            Truncate the kernel at this many half-widths and renormalize (default
+            is 10.0); see :meth:`Images.lorentzian_filter` for its convergence.
 
         Returns
         -------
@@ -4876,7 +4900,8 @@ class DiffractionPatterns(_BaseMeasurement2D):
 
         Notes
         -----
-        The Lorentzian kernel is parameterized by its HWHM γ (``half_width``),
+        The Lorentzian kernel is parameterized by the HWHM γ of its 1-D
+        projection (``half_width``),
         with FWHM_L = 2γ. This differs from :meth:`gaussian_source_size`,
         which uses the standard deviation σ (FWHM_G ≈ 2.3548·σ).
         """
@@ -4903,8 +4928,9 @@ class DiffractionPatterns(_BaseMeasurement2D):
             Standard deviation (σ) of the Gaussian component [Å]. If given as a
             single number it is equal for both axes.
         lorentzian_gamma : float or two float
-            Half-width at half-maximum (HWHM, γ) of the Lorentzian component [Å].
-            If given as a single number it is equal for both axes.
+            HWHM γ of the Lorentzian component's 1-D projection [Å], as in
+            :meth:`Images.lorentzian_filter`. If given as a single number it is
+            equal for both axes.
         truncate : float, optional
             Truncate the Lorentzian component at this many half-widths
             (default 10.0). The Gaussian component uses the SciPy default (4·σ).
@@ -4920,8 +4946,8 @@ class DiffractionPatterns(_BaseMeasurement2D):
 
         * ``gaussian_sigma`` (σ): standard deviation of the Gaussian component,
           FWHM_G = 2√(2 ln 2)·σ ≈ 2.3548·σ.
-        * ``lorentzian_gamma`` (γ): HWHM of the Lorentzian component,
-          FWHM_L = 2γ.
+        * ``lorentzian_gamma`` (γ): HWHM of the Lorentzian component's 1-D
+          projection, FWHM_L = 2γ.
 
         For the same FWHM, γ = FWHM / 2 but σ = FWHM / (2√(2 ln 2)) ≈ FWHM / 2.3548.
         """
@@ -4949,8 +4975,9 @@ class DiffractionPatterns(_BaseMeasurement2D):
             Standard deviation (σ) of the Gaussian component [Å]. If given as a
             single number it is equal for both axes.
         lorentzian_gamma : float or two float
-            Half-width at half-maximum (HWHM, γ) of the Lorentzian component [Å].
-            If given as a single number it is equal for both axes.
+            HWHM γ of the Lorentzian component's 1-D projection [Å], as in
+            :meth:`Images.lorentzian_filter`. If given as a single number it is
+            equal for both axes.
         eta : float
             Lorentzian mixing fraction η ∈ [0, 1]. η = 0 gives a pure Gaussian;
             η = 1 gives a pure Lorentzian.
@@ -6440,11 +6467,12 @@ class PolarMeasurements(BaseMeasurements):
         Parameters
         ----------
         half_width : float or two float
-            Half-width at half-maximum (HWHM) of the Lorentzian kernel in the ``x``
-            and ``y``-direction [Å]. If given as a single number it is equal for
-            both axes.
+            HWHM γ of the kernel's 1-D Lorentzian projection along each scan axis
+            [Å]; see :meth:`Images.lorentzian_filter`. If given as a single number
+            it is equal for both axes.
         truncate : float, optional
-            Truncate the kernel at this many half-widths (default is 10.0).
+            Truncate the kernel at this many half-widths and renormalize (default
+            is 10.0); see :meth:`Images.lorentzian_filter` for its convergence.
 
         Returns
         -------
@@ -6453,7 +6481,8 @@ class PolarMeasurements(BaseMeasurements):
 
         Notes
         -----
-        The Lorentzian kernel is parameterized by its HWHM γ (``half_width``),
+        The Lorentzian kernel is parameterized by the HWHM γ of its 1-D
+        projection (``half_width``),
         with FWHM_L = 2γ. This differs from :meth:`gaussian_source_size`,
         which uses the standard deviation σ (FWHM_G ≈ 2.3548·σ).
         """
@@ -6478,8 +6507,9 @@ class PolarMeasurements(BaseMeasurements):
             Standard deviation (σ) of the Gaussian component [Å]. If given as a
             single number it is equal for both axes.
         lorentzian_gamma : float or two float
-            Half-width at half-maximum (HWHM, γ) of the Lorentzian component [Å].
-            If given as a single number it is equal for both axes.
+            HWHM γ of the Lorentzian component's 1-D projection [Å], as in
+            :meth:`Images.lorentzian_filter`. If given as a single number it is
+            equal for both axes.
         truncate : float, optional
             Truncate the Lorentzian component at this many half-widths
             (default 10.0). The Gaussian component uses the SciPy default (4·σ).
@@ -6495,8 +6525,8 @@ class PolarMeasurements(BaseMeasurements):
 
         * ``gaussian_sigma`` (σ): standard deviation of the Gaussian component,
           FWHM_G = 2√(2 ln 2)·σ ≈ 2.3548·σ.
-        * ``lorentzian_gamma`` (γ): HWHM of the Lorentzian component,
-          FWHM_L = 2γ.
+        * ``lorentzian_gamma`` (γ): HWHM of the Lorentzian component's 1-D
+          projection, FWHM_L = 2γ.
 
         For the same FWHM, γ = FWHM / 2 but σ = FWHM / (2√(2 ln 2)) ≈ FWHM / 2.3548.
         """
@@ -6522,8 +6552,9 @@ class PolarMeasurements(BaseMeasurements):
             Standard deviation (σ) of the Gaussian component [Å]. If given as a
             single number it is equal for both axes.
         lorentzian_gamma : float or two float
-            Half-width at half-maximum (HWHM, γ) of the Lorentzian component [Å].
-            If given as a single number it is equal for both axes.
+            HWHM γ of the Lorentzian component's 1-D projection [Å], as in
+            :meth:`Images.lorentzian_filter`. If given as a single number it is
+            equal for both axes.
         eta : float
             Lorentzian mixing fraction η ∈ [0, 1]. η = 0 gives a pure Gaussian;
             η = 1 gives a pure Lorentzian.
