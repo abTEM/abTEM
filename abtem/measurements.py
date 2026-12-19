@@ -2038,12 +2038,14 @@ class _BaseMeasurement2D(BaseMeasurements):
         Apply a 2D pseudo-Voigtian filter to measurements.
 
         The pseudo-Voigt profile is a weighted linear sum of a Gaussian and a
-        Lorentzian — PV = (1-η)·G + η·L — as proposed by Nguyen et al. (2014).
-        Exploiting the linearity of convolution, the filter is implemented as
-        the linear combination of :meth:`gaussian_filter` and
-        :meth:`lorentzian_filter`, which uses the true 2-D (non-separable)
-        Lorentzian kernel and therefore avoids the cross-shaped artefacts a
-        naively separable filter would produce.
+        Lorentzian — PV = (1-η)·G + η·L — a sum of the kind Verbeeck et al. (2012)
+        fit to the source, but with the radial kernels of :meth:`gaussian_filter`
+        and :meth:`lorentzian_filter`. Exploiting the linearity of convolution,
+        the filter is implemented as the linear combination of
+        :meth:`gaussian_filter` and :meth:`lorentzian_filter`, whose radial
+        kernel 1/(1 + r²/γ²) avoids the cross-shaped artefacts of a separable
+        filter. That kernel has no finite integral over the plane, so the
+        result depends on ``truncate``.
 
         Parameters
         ----------
@@ -2055,9 +2057,12 @@ class _BaseMeasurement2D(BaseMeasurements):
             Half-width at half-maximum (HWHM, γ) of the Lorentzian component in
             physical units. If given as a single number it is equal for both axes.
         eta : float
-            Lorentzian mixing fraction η ∈ [0, 1]. η = 0 gives a pure Gaussian
-            (equivalent to :meth:`gaussian_filter`); η = 1 gives a pure
-            Lorentzian (equivalent to :meth:`lorentzian_filter`).
+            Weight η ∈ [0, 1] of the Lorentzian-filtered image. Both component
+            kernels are normalized to unit sum, so η is the Lorentzian's share of
+            the kernel area within the truncation, unlike the ``eta`` of
+            :func:`~abtem.distributions.pseudo_voigtian`, which weights peak
+            heights. η = 0 gives :meth:`gaussian_filter`; η = 1 gives
+            :meth:`lorentzian_filter`.
         truncate : float, optional
             Truncate the Lorentzian component at this many half-widths
             (default 10.0). The Gaussian component uses the SciPy default (4·σ).

@@ -371,7 +371,7 @@ def calculate_cbed_patterns(
         raise TypeError(f"probe must be a Probe, not {type(probe).__name__}")
     probe.grid.check_is_defined()
     if pbar is None:
-        pbar = config.get("diagnostics.task_progress", False)
+        pbar = config._get_flag("diagnostics.task_progress")
 
     energies, energy_ensemble = _energies(probe, bloch_waves)
     tilts = _tilts(probe)

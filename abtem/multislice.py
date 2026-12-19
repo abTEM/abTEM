@@ -27,7 +27,7 @@ from abtem.core.ensemble import (
     shared_constant_arg,
     unpack_blockwise_args,
 )
-from abtem.core.fft import CachedFFTWConvolution, fft2_convolve
+from abtem.core.fft import CachedFFTWConvolution, _fft_library, fft2_convolve
 from abtem.core.grid import spatial_frequencies
 from abtem.core.utils import expand_dims_to_broadcast, get_dtype
 from abtem.detectors import BaseDetector, WavesDetector, validate_detectors
@@ -433,7 +433,7 @@ class FreeSpacePropagator:
             Propagated wave functions.
         """
         kernel = self.get_array(waves, thickness, order=order)
-        if (config.get("fft") == "fftw") and isinstance(waves._array, np.ndarray):
+        if _fft_library() == "fftw" and isinstance(waves._array, np.ndarray):
             array = self._cached_fftw_convolution(
                 waves._array, kernel, overwrite_x=in_place
             )
@@ -1864,8 +1864,8 @@ class MultisliceTransform(WavesTransform[BaseMeasurements]):
             detectors = detectors + [WavesDetector()]
 
         if "pbar" not in multislice_func_kwargs:
-            multislice_func_kwargs["pbar"] = config.get(
-                "diagnostics.task_progress", False
+            multislice_func_kwargs["pbar"] = config._get_flag(
+                "diagnostics.task_progress"
             )
 
         self._detectors = detectors

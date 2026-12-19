@@ -105,6 +105,46 @@ Bugfixes:
   GPU 1 and `0` on GPU 0; `1` raised a `TypeError` and `0` was ignored, spanning every GPU. `false` no longer spans
   every GPU either: it reaches dask-cuda's own error about `CUDA_VISIBLE_DEVICES`
   ([PR #734](https://github.com/abTEM/abTEM/pull/734))
+- `SMatrix.transition_potential_scan` with `reduction="beam_basis"` or `"bipartite"` (or the BiP-PRISM options
+  `partitions_s1`, `partitions_s2`, `collection_angle`, `focal_backprop`) raises its `NotImplementedError` for a
+  downsampled S-matrix, which is what the default `downsample="cutoff"` makes, when it is called, also for
+  `lazy=True`, and the message names `downsample=False`; a lazy scan raised only when computed, and an eager one
+  only after the setup. The docstrings say that these reductions need `downsample=False`
+  ([PR #740](https://github.com/abTEM/abTEM/pull/740))
+- `SMatrix.reduce` honours `max_batch_reduction` for `lazy=False` and for `lazy=True` with
+  `disable_s_matrix_chunks=True`, C-PRISM (`upsample=True`) included; both ran every scan position as one batch.
+  An invalid `max_batch_reduction` (zero, a string other than `"auto"`, a non-integer, null) is now refused on those
+  paths, with the errors the chunked lazy path already gave, where it was ignored
+  ([PR #740](https://github.com/abTEM/abTEM/pull/740))
+- The configuration `fft` is read in any case (`"NumPy"`, `"FFTW"`), and any value other than `"numpy"`, `"fftw"`
+  and `"mkl"` uses FFTW with a `UserWarning` naming the key, once per process for each such value, where it raised a
+  `RuntimeError` without a message in the first FFT ([PR #740](https://github.com/abTEM/abTEM/pull/740))
+- Where abTEM takes the device from the configuration, `device` is checked: `"cpu"`, `"gpu"` and `"mps"` are read in
+  any case, `"numpy"` as `"cpu"`, `"cupy"` as `"gpu"`, and `"metal"` and `"torch"` as `"mps"`, and any other value
+  raises a `ValueError` naming the key. `validate_device` returns these as `"cpu"`, `"gpu"` or `"mps"`, also for the
+  `device` argument of an object: `"CPU"` and `"numpy"`, which `get_array_module` took, were kept as written and a lazy
+  scan raised `RuntimeError: Unknown device`. A value that is not a string failed an `assert` (nothing under
+  `python -O`) and `get_array_module()` recursed without end for `device: null`; a name such as `cuda` failed later
+  with `array module specification cuda not recognized`, which does not name the key. An invalid configuration
+  `precision` raises a `ValueError` naming the key, where it raised a `RuntimeError`: code that caught that
+  `RuntimeError` must catch `ValueError`
+  ([PR #740](https://github.com/abTEM/abTEM/pull/740))
+- The switch configurations `dask.lazy`, `diagnostics.progress_bar` (which also takes `"tqdm"`),
+  `diagnostics.task_progress`, `dask.multi-gpu`, `torch.emulate-float64`, `warnings.overspecified-grid`,
+  `fftw.allow_fallback`, `visualize.use_tex`, `visualize.continuous_update` and `visualize.autoscale` take `true` or
+  `false`, `1` or `0`, or the strings `"true"` and `"false"` in any case, and `null` is off. Any other value (a float
+  such as `1.0`, an integer other than 0 and 1, a list, an array, any other string) takes the default of the key, with
+  a `UserWarning` naming it: off for the keys whose default is off, on for the others. Values were read by their
+  truthiness: a quoted `"false"` was on (for `dask.multi-gpu` it started a dask-cuda cluster) and a float `0.0` was
+  off, so `"false"` is off now, and `0.0` takes the default, which for `dask.lazy` is on. `visualize.continuous_update`
+  raised an error for `null`, `"false"` and `0.0`. A key missing from the
+  configuration, because `config.set` replaced its section, takes the default silently; for `visualize.use_tex` that
+  is on, where `format_label`, `format_value`, `format_title` and `format_units` took it as off
+  ([PR #740](https://github.com/abTEM/abTEM/pull/740))
+- The docstrings of `pseudo_voigtian` and `Measurements.pseudo_voigtian_filter` say what `eta` weights (the peak
+  heights of the Gaussian and the Lorentzian in `pseudo_voigtian`, the areas of the two filter kernels in the
+  filter), and no longer attribute the pseudo-Voigt model to Nguyen et al. (2014); they cite Verbeeck et al. (2012)
+  for the Gaussian plus Lorentzian source. No result changes ([PR #740](https://github.com/abTEM/abTEM/pull/740))
 
 ## 1.1.0
 

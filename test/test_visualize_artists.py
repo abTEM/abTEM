@@ -186,6 +186,26 @@ def test_value_limits_of_a_log_scale_image_can_start_at_zero(complex_values, tar
     assert norm.vmax == 10.0
 
 
+@pytest.mark.parametrize(
+    "use_tex, expected",
+    [(True, ["$0 \\ 0 \\ 0$", "$\\bar{1} \\ 1 \\ 0$"]), (False, ["0 0 0", "-1 1 0"])],
+    ids=["tex", "plain"],
+)
+def test_spot_annotations_follow_the_use_tex_configuration(use_tex, expected):
+    from abtem.core import config
+    from abtem.measurements import IndexedDiffractionPatterns
+
+    patterns = IndexedDiffractionPatterns(
+        np.array([1.0, 0.5]), np.array([[0, 0, 0], [-1, 1, 0]]), np.eye(3)
+    )
+
+    with config.set({"visualize.use_tex": use_tex}):
+        visualization = patterns.show()
+
+    (artist,) = visualization.artists.ravel()
+    assert [t.get_text() for t in artist._annotations._annotations] == expected
+
+
 def test_extent_of_an_image_converts_each_axis_with_its_own_units():
     class Mixed:
         """A measurement whose x axis is in Å and y axis in nm."""

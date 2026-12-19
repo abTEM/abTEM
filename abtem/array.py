@@ -727,7 +727,7 @@ class ComputableList(list):
         # reach the nested call, and under a distributed client the nested
         # compute would run on the local scheduler inside a single worker,
         # serializing the whole computation onto one GPU.
-        is_gpu = config.get("device") == "gpu" or any(
+        is_gpu = canonical_device_name(config.get("device")) == "gpu" or any(
             _is_gpu_array_object(obj) for obj in self
         )
         is_mps = canonical_device_name(config.get("device")) == "mps" or any(
@@ -780,7 +780,9 @@ def _get_progress_bar(
     progress_bar: Optional[bool] = None,
 ) -> Union[ProgressBar, TqdmCallback, nullcontext]:
     if progress_bar is None:
-        progress_bar = config.get("diagnostics.progress_bar")
+        progress_bar = config.get("diagnostics.progress_bar", None)
+        if not (isinstance(progress_bar, str) and progress_bar == "tqdm"):
+            progress_bar = config._get_flag("diagnostics.progress_bar")
 
     progress_bar_obj: Union[ProgressBar, TqdmCallback, nullcontext]
 
@@ -946,7 +948,7 @@ def _resolve_gpu_scheduler(kwargs: dict) -> dict:
 
     client = _active_client()
 
-    multi_gpu = config.get("dask.multi-gpu", False)
+    multi_gpu = config._get_flag("dask.multi-gpu")
 
     # Start a dask-cuda cluster spanning all visible GPUs when multi-GPU is
     # enabled, no client is already handling the computation, and the user has
@@ -1109,7 +1111,7 @@ def _compute(
     resource_profiler: bool = False,
     **kwargs,
 ) -> tuple[list[ArrayObjectType], tuple]:
-    is_gpu = config.get("device") == "gpu" or any(
+    is_gpu = canonical_device_name(config.get("device")) == "gpu" or any(
         _is_gpu_array_object(obj) for obj in array_objects
     )
     is_mps = canonical_device_name(config.get("device")) == "mps" or any(
@@ -1155,7 +1157,7 @@ def validate_lazy(lazy: Optional[bool]) -> bool:
         The validated value of lazy.
     """
     if lazy is None:
-        return config.get("dask.lazy")
+        return config._get_flag("dask.lazy")
     elif not isinstance(lazy, bool):
         raise ValueError("lazy must be a boolean")
 

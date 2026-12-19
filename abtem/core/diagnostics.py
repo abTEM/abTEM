@@ -34,7 +34,7 @@ class TqdmWrapper:
 
     def __init__(self, *args, enabled: Optional[bool] = None, **kwargs: Any):
         if enabled is None:
-            enabled = config.get("diagnostics.task_progress", False)
+            enabled = config._get_flag("diagnostics.task_progress")
 
         self._pbar: Optional[tqdm_asyncio] = None
 
