@@ -105,6 +105,16 @@ Bugfixes:
   GPU 1 and `0` on GPU 0; `1` raised a `TypeError` and `0` was ignored, spanning every GPU. `false` no longer spans
   every GPU either: it reaches dask-cuda's own error about `CUDA_VISIBLE_DEVICES`
   ([PR #734](https://github.com/abTEM/abTEM/pull/734))
+- `lorentzian_filter`, `voigtian_filter` and `pseudo_voigtian_filter`, and the `lorentzian_source_size`,
+  `voigtian_source_size` and `pseudo_voigtian_source_size` methods of `DiffractionPatterns` and
+  `PolarMeasurements`, convolve with the bivariate Cauchy distribution
+  $(1 + (x/\gamma_x)^2 + (y/\gamma_y)^2)^{-3/2}$, whose projection onto each axis is the Lorentzian with HWHM
+  `half_width` (`lorentzian_gamma`). The kernel was $1/(1 + (x/\gamma_x)^2 + (y/\gamma_y)^2)$, which has no finite
+  integral over the plane, so the result depended on `truncate` without converging: the contrast of a lattice fell by
+  37 % from `truncate=10` to 40. At the default `truncate=10` the contrast of the filtered lattice in the
+  [#739](https://github.com/abTEM/abTEM/issues/739) reproduction rises from 0.147 to 0.333. The truncated kernel now
+  converges as about 1/`truncate`: at the default of 10 the part cut off holds 9 % of the kernel's weight (6 % when one
+  width is zero) ([PR #742](https://github.com/abTEM/abTEM/pull/742))
 
 ## 1.1.0
 
