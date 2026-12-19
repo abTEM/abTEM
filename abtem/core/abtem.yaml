@@ -7,12 +7,13 @@
 # ABTEM_-prefixed environment variables, e.g. ABTEM_DEVICE=gpu or
 # ABTEM_DASK__CHUNK_SIZE="256 MB".
 #
-# The keys that switch something on or off (diagnostics.progress_bar, dask.lazy,
-# dask.multi-gpu, torch.emulate-float64, fftw.allow_fallback,
-# warnings.overspecified-grid and the visualize keys continuous_update,
-# autoscale and use_tex) take true or false, or 1 or 0 from an environment
-# variable, and null counts as false. Any other value, such as the quoted string
-# "false", gives the key's default with a warning that names the key.
+# The keys that switch something on or off (diagnostics.progress_bar,
+# diagnostics.task_progress, dask.lazy, dask.multi-gpu, torch.emulate-float64,
+# fftw.allow_fallback, warnings.overspecified-grid and the visualize keys
+# continuous_update, autoscale and use_tex) take true or false, 1 or 0, or the
+# strings "true" and "false" in any case, and null counts as false. Any other value
+# gives the key's default with a warning that names the key. diagnostics.progress_bar
+# also takes "tqdm".
 
 # The device can be 'cpu', 'gpu' (CUDA, via CuPy) or 'mps' -- the experimental
 # Metal backend on Apple silicon, which needs PyTorch (https://pytorch.org).
@@ -21,9 +22,12 @@
 # 'float64' the data are float64 arrays on the host while the heavy loops (the
 # multislice, the potential, large FFTs) run on the GPU in emulated double
 # precision, ~1e-14 relative accuracy (see emulate-float64 under torch below).
+# The names are read in any case; 'numpy' is read as 'cpu', 'cupy' as 'gpu', and
+# 'metal' and 'torch' as 'mps'. Where abTEM takes the device from here, any other
+# value raises a ValueError that names the key.
 device: cpu
 # The fft library to use. Options are 'numpy', 'fftw' or 'mkl', in any case; any
-# other value uses 'fftw' with a warning.
+# other value uses 'fftw' with a warning, once per process for each such value.
 fft: fftw
 # The float precision to use. Options are 'float32' or 'float64'
 precision: float32

@@ -2670,9 +2670,9 @@ def _check_beam_basis_options(
     """Refuse an S-matrix the beam-basis reduction cannot reduce, and BiP-PRISM
     options that would have no effect.
 
-    The reduction needs an S-matrix that is not downsampled. An ignored option
-    lets a user believe they ran BiP-PRISM when they did not, so each one raises
-    instead.
+    The reduction needs an S-matrix whose ``downsampled_gpts`` equal its ``gpts``.
+    An ignored option lets a user believe they ran BiP-PRISM when they did not, so
+    each one raises instead.
     """
     from abtem.prism._bipartite import focal_backprop_distance
 
