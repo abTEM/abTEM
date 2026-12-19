@@ -35,7 +35,7 @@ MEM_FLOOR_BYTES = 8 * 1024**3
 TIER_TIMEOUTS: dict[str, float | None] = {
     "quick": 120.0,
     "standard": 900.0,
-    "large": None,
+    "large": 3600.0,
 }
 LOG_TAIL_LINES = 40
 

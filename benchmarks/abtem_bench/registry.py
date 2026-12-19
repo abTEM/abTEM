@@ -35,18 +35,32 @@ class CaseDefinitionError(ValueError):
 
 
 class Tier:
-    """Parameters of one size tier, plus which devices it runs on."""
+    """Parameters of one size tier, plus which devices it runs on.
+
+    ``warmup`` maps a device to the warm-up policy this tier uses there,
+    overriding the case's; devices it leaves out keep the case's policy.
+    """
 
     def __init__(
         self,
         *,
         devices: tuple[str, ...] = DEVICES,
         timeout: float | None = None,
+        warmup: Mapping[str, str] | None = None,
         **params: Any,
     ):
         for d in devices:
             if d not in DEVICES:
                 raise CaseDefinitionError(f"unknown device {d!r}")
+        if warmup is not None and not (
+            isinstance(warmup, Mapping)
+            and all(d in devices and p in WARMUP_POLICIES for d, p in warmup.items())
+        ):
+            raise CaseDefinitionError(
+                f"tier warmup {warmup!r} must map a device of the tier"
+                f" {tuple(devices)} to one of {WARMUP_POLICIES}"
+            )
+        self.warmup = dict(warmup or {})
         self.devices = tuple(devices)
         self.timeout = timeout
         self.params: dict[str, Any] = dict(params)
@@ -149,6 +163,10 @@ class Case:
         merged["tier"] = tier
         merged["variant"] = variant
         return SimpleNamespace(**merged)
+
+    def warmup_for(self, tier: str, device: str) -> str:
+        """The warm-up policy of one tier on one device."""
+        return self.tiers[tier].warmup.get(device, self.warmup)
 
     def ids(self, tier: str, devices: Iterable[str] = DEVICES) -> list[CaseId]:
         t = self.tiers[tier]

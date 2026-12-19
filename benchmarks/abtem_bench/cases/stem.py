@@ -32,9 +32,11 @@ def _nominal_bytes(p) -> int:
             scan=(16, 16),
             max_batch=8,
             chunk=8,
-            # A cold CPU run takes about 45 minutes (16x16 positions, 41 slices
-            # of 1024², one thread); a GPU run takes seconds.
+            # A cold CPU run takes 20 to 45 minutes (16x16 positions, 41 slices
+            # of 1024², one thread), so CPU times the cold run alone; a GPU run
+            # takes seconds and keeps its warm repeats.
             timeout=5400,
+            warmup={"cpu": "cold_only"},
         ),
         "large": Tier(
             gpts=(4096, 4096),

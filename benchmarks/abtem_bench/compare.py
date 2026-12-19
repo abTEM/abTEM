@@ -1014,7 +1014,14 @@ def _pair_row(
                 a.exceeded.append(cand_id)
 
     tr, tc = rr["timings"].get("median"), rc["timings"].get("median")
-    if tr and tc:
+    # a record without warm repeats has its cold time as its median
+    if tr and tc and bool(rr["timings"].get("warm")) != bool(rc["timings"].get("warm")):
+        cold_side = "candidate" if rr["timings"].get("warm") else "reference"
+        row.notes.append(
+            f"time not compared: the {cold_side} has a cold run only,"
+            " the other side a warm median"
+        )
+    elif tr and tc:
         row.time_ref, row.time_cand, row.time_ratio = tr, tc, tc / tr
         flag = _speed_flag(row, thresholds["speed"], thresholds["min_delta"])
         if flag:
@@ -1394,7 +1401,8 @@ def to_markdown(report: Report) -> str:
         "above the case's `above_rel` fraction of the reference maximum; "
         "`intensity` = largest relative change of the integrated intensity; both "
         "name the output when the case has several. `time` = candidate/reference "
-        "warm median with the two medians in seconds; `cold` = "
+        "warm median with the two medians in seconds (the cold time where a "
+        "case is timed cold only); `cold` = "
         "candidate/reference first-call time; `rss` = candidate/reference peak "
         "resident memory of the worker process; `vram` = candidate/reference peak "
         "CuPy pool usage (GPU cases). Flags mark ratios beyond threshold "

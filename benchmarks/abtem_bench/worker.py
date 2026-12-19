@@ -176,11 +176,12 @@ def run(args: argparse.Namespace) -> int:
         timings: dict[str, Any] = {"setup": setup, "warm": [], "warm_cpu": []}
         result = None
         with meters.VRAMSampler(device=cid.device) as vram:
-            if case.warmup in ("cold_and_warm", "cold_only"):
+            warmup = case.warmup_for(cid.tier, cid.device)
+            if warmup in ("cold_and_warm", "cold_only"):
                 result, t = meters.timed(run_fn, cid.device)
                 timings["cold"] = t.wall
                 timings["cold_cpu"] = t.cpu
-            n_warm = 0 if case.warmup == "cold_only" else args.repeats
+            n_warm = 0 if warmup == "cold_only" else args.repeats
             for _ in range(n_warm):
                 meters.gpu_cleanup(cid.device)
                 result, t = meters.timed(run_fn, cid.device)

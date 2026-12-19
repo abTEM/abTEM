@@ -239,6 +239,7 @@ def test_case_timeout_prefers_the_declared_tier_timeout():
         runner.case_timeout(CaseId("stem.multidetector", tier="standard")) == declared
     )
     assert runner.case_timeout(CaseId("nosuch.case", tier="quick")) == 120.0
+    assert runner.case_timeout(CaseId("nosuch.case", tier="large")) == 3600.0
 
 
 def test_overwrite_refuses_a_manifest_that_is_not_a_bundles(tmp_path, this_checkout):
@@ -559,3 +560,27 @@ def test_capture_refuses_windows_before_doing_anything(tmp_path, monkeypatch):
             tmp_path, ["x"], [CID], tmp_path / "out", "accuracy", "quick", ["cpu"], None
         )
     assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(
+    "cid, n_warm",
+    [("demo.case@standard/cpu", 0), ("demo.case@quick/cpu", 2)],
+)
+def test_the_worker_times_warm_repeats_by_the_tiers_warmup(
+    tmp_path, monkeypatch, restored_config, cid, n_warm
+):
+    from abtem_bench import worker
+    from abtem_bench.registry import Tier
+
+    reg = {}
+    monkeypatch.setattr(registry, "REGISTRY", reg)
+    monkeypatch.setattr(registry, "load_cases", lambda: reg)
+    monkeypatch.setattr(worker.meters, "gpu_cleanup", lambda device: None)
+    tiers = {t: Tier(gpts=(4, 4)) for t in registry.TIER_NAMES}
+    tiers["standard"] = Tier(gpts=(4, 4), warmup={"cpu": "cold_only"})
+    registry.case("demo.case", tiers=tiers)(lambda p, d: lambda: np.ones(3))
+    args = _worker_args(tmp_path, cid)
+    args.repeats = 2
+    assert worker.run(args) == 0
+    t = store.Bundle(args.out).read_case(cid)["timings"]
+    assert len(t["warm"]) == n_warm and t["cold"] is not None

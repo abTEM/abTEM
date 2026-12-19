@@ -56,6 +56,24 @@ def test_a_nan_in_the_candidate_is_drift(tmp_path, registry_with_demo):
     assert row.verdict == cmp.DRIFT
 
 
+@pytest.mark.parametrize("cold_side", ["reference", "candidate"])
+def test_a_cold_only_time_is_not_compared_with_a_warm_median(
+    tmp_path, registry_with_demo, cold_side
+):
+    arr = np.ones((4, 4))
+    ref = one(tmp_path, "r", arr, median=1.0)
+    cand = one(tmp_path, "c", arr, median=1.5)
+    cold = ref if cold_side == "reference" else cand
+    rec = cold.read_case(CID)
+    rec["timings"]["warm"] = []
+    cold.write_case(CID, rec, {"out": (arr, [], {})})
+    report = cmp.compare(ref, cand, registry_with_demo)
+    row = report.rows[0]
+    assert row.flags == [] and row.time_ratio is None
+    assert f"the {cold_side} has a cold run only" in "; ".join(row.notes)
+    assert report.failures({"speed": None}) == []
+
+
 def test_speed_flags_and_the_short_marker(tmp_path, registry_with_demo):
     arr = np.ones((4, 4))
 

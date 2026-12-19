@@ -70,6 +70,39 @@ def test_register_rejects_bad_declarations(clean_registry):
         case("demo.five", tiers=_tiers())(lambda p, d: None)
 
 
+def test_a_tier_warmup_overrides_the_cases_on_the_devices_it_names(clean_registry):
+    tiers = _tiers()
+    tiers["standard"] = Tier(warmup={"cpu": "cold_only"})
+    tiers["large"] = Tier(devices=("gpu",), warmup={"gpu": "warm_only"})
+    case("demo.six", tiers=tiers, warmup="cold_and_warm")(lambda p, d: None)
+    c = clean_registry["demo.six"]
+    assert c.warmup_for("quick", "cpu") == "cold_and_warm"
+    assert c.warmup_for("standard", "cpu") == "cold_only"
+    assert c.warmup_for("standard", "gpu") == "cold_and_warm"
+    assert c.warmup_for("large", "gpu") == "warm_only"
+
+
+@pytest.mark.parametrize(
+    "warmup, devices",
+    [
+        ({"cpu": "sometimes"}, ("cpu", "gpu")),
+        ({"tpu": "cold_only"}, ("cpu", "gpu")),
+        ({"cpu": "cold_only"}, ("gpu",)),
+        ("cold_only", ("cpu", "gpu")),
+    ],
+)
+def test_an_invalid_tier_warmup_is_refused(warmup, devices):
+    with pytest.raises(CaseDefinitionError, match="tier warmup"):
+        Tier(devices=devices, warmup=warmup)
+
+
+def test_standard_stem_is_timed_cold_only_on_cpu_alone():
+    c = registry.load_cases()["stem.multidetector"]
+    assert c.warmup_for("standard", "cpu") == "cold_only"
+    assert c.warmup_for("standard", "gpu") == "cold_and_warm"
+    assert c.warmup_for("quick", "cpu") == "cold_and_warm"
+
+
 def test_validate_sources_rejects_sampling_keyword_but_not_prose(tmp_path):
     good = tmp_path / "good.py"
     good.write_text(
