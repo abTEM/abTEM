@@ -81,6 +81,7 @@ from abtem.slicing import (
     _validate_slice_thickness,
     commensurate_gpts,
     commensurate_slice_thickness,
+    commensurate_slicing,
     slice_limits,
 )
 
@@ -658,6 +659,12 @@ def _pbc_in_plane_frame(pbc, plane: str) -> tuple[bool, bool, bool]:
     return tuple(bool(pbc[axis]) for axis in plane_to_axes(plane))
 
 
+def _translate_along_z(atoms: Atoms, shift: float) -> None:
+    """Translate placed atoms along z by `shift` [Å] in place and wrap them into
+    their cell, which is periodic along z."""
+    atoms.positions[:, 2] = (atoms.positions[:, 2] + shift) % float(atoms.cell[2, 2])
+
+
 def _resolve_grid_and_slicing(
     frozen_phonons: BaseFrozenPhonons,
     gpts,
@@ -669,10 +676,12 @@ def _resolve_grid_and_slicing(
     plane,
     origin,
     periodic: bool,
+    z_shift: Optional[float] = None,
 ):
     """
     The `gpts`, `sampling` and `slice_thickness` a field built from atoms is given,
-    and whether its gpts are a default that yields to the grid of the waves.
+    whether its gpts are a default that yields to the grid of the waves, and the
+    translation along z [Å] of the placed atoms that its slicing assumes.
 
     A numeric `sampling` or `slice_thickness`, or the configured default when none
     is given, is the largest one to accept. With `commensurate` the grid and the
@@ -680,6 +689,15 @@ def _resolve_grid_and_slicing(
     and `commensurate_slice_thickness`); without it they are the plain grid and
     uniform slices. `gpts`, `num_slices` and a sequence of slice thicknesses are
     used exactly as given.
+
+    A crystal that is periodic along z, whose first plane lies less than half a base
+    step below the entrance face, is sliced as if translated along z so that every
+    plane lies at the centre of a full slice (see `commensurate_slicing`); the
+    translation is returned, and the field applies it to its placed atoms. It is
+    zero for atoms that are not periodic along z, for atoms that are not plain
+    `Atoms` or frozen phonons of one structure, and for a slicing that is given. A
+    `z_shift` that is given is used as it is, and the slicing is that of the atoms
+    translated by it.
     """
     if num_slices is not None:
         if slice_thickness is not None:
@@ -795,6 +813,8 @@ def _resolve_grid_and_slicing(
                 gpts = plain
             sampling = None
 
+    resolved_shift = 0.0 if z_shift is None else float(z_shift)
+
     if num_slices is not None:
         slice_thickness = (placed_box[2] / num_slices,) * num_slices
     else:
@@ -810,14 +830,27 @@ def _resolve_grid_and_slicing(
 
         if target_thickness is not None:
             placed_atoms = get_placed_atoms() if search and pbc[2] else None
-            if placed_atoms is not None:
+            if placed_atoms is None:
+                slice_thickness = target_thickness
+            elif z_shift is not None:
+                translated = placed_atoms.copy()
+                translated.positions[:, 2] += resolved_shift
                 slice_thickness = commensurate_slice_thickness(
+                    translated, target_thickness=target_thickness
+                )
+            elif periodic or needs_transform:
+                # A non-periodic potential of atoms it does not transform takes the
+                # atoms as they are, and never wraps them; one it cuts out of the
+                # repeated structure moves the box instead.
+                slice_thickness, resolved_shift = commensurate_slicing(
                     placed_atoms, target_thickness=target_thickness
                 )
             else:
-                slice_thickness = target_thickness
+                slice_thickness = commensurate_slice_thickness(
+                    placed_atoms, target_thickness=target_thickness
+                )
 
-    return gpts, sampling, slice_thickness, gpts_is_default
+    return gpts, sampling, slice_thickness, gpts_is_default, resolved_shift
 
 
 class _FieldBuilder(BaseField):
@@ -1282,13 +1315,20 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
         device: Optional[str] = None,
         num_slices: Optional[int] = None,
         commensurate: bool = True,
+        z_shift: Optional[float] = None,
     ):
         self._frozen_phonons = _validate_frozen_phonons(atoms)
         self._integrator = integrator
         self._sliced_atoms: Optional[BaseSlicedAtoms] = None
         self._array_object = array_object
 
-        gpts, sampling, slice_thickness, gpts_is_default = _resolve_grid_and_slicing(
+        (
+            gpts,
+            sampling,
+            slice_thickness,
+            gpts_is_default,
+            z_shift,
+        ) = _resolve_grid_and_slicing(
             self._frozen_phonons,
             gpts=gpts,
             sampling=sampling,
@@ -1299,7 +1339,9 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
             plane=plane,
             origin=origin,
             periodic=periodic,
+            z_shift=z_shift,
         )
+        self._z_shift = float(z_shift)
 
         super().__init__(
             array_object=array_object,
@@ -1414,6 +1456,20 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
             for number in unique_numbers
         )
 
+    @property
+    def z_shift(self) -> float:
+        """
+        The translation along z [Å] that the potential applies to its atoms, after
+        they are placed in its box and before they are sliced, wrapping them (the
+        atoms are periodic along z). By default the commensurate slicing chooses it
+        so that no atomic plane is cut by the entrance face: a periodic crystal whose
+        first plane lies less than half a slice step below the face is moved until
+        its planes lie in the middle of whole slices (see
+        `abtem.slicing.commensurate_slicing`). It is zero when the slicing is given,
+        or the atoms are not periodic along z.
+        """
+        return self._z_shift
+
     def get_transformed_atoms(self):
         """
         The atoms used in the multislice algorithm, transformed to the given plane,
@@ -1448,6 +1504,17 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
         return (margin, margin, margin)
 
     def _transform_atoms(self) -> tuple[Atoms, bool, np.ndarray]:
+        """The atoms as `_place_atoms` places them, translated along z by the
+        `z_shift` of a periodic potential."""
+        atoms, is_cut, frame = self._place_atoms()
+        # Atoms cut out of the repeated structure are cut at the translated origin
+        # instead (see `_place_atoms`): the atoms beyond a face are kept, and not
+        # wrapped.
+        if self._z_shift != 0.0 and not is_cut:
+            _translate_along_z(atoms, self._z_shift)
+        return atoms, is_cut, frame
+
+    def _place_atoms(self) -> tuple[Atoms, bool, np.ndarray]:
         """The transformed atoms; whether they were cut out of a larger
         repeated structure, in which case they already carry the integrator's
         margin and must not be padded again; and the linear map from the
@@ -1504,11 +1571,17 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
                 # infinite projection's cutoff is infinite, which cut every
                 # atom; it needs no margin.
                 plane_frame = _plane_frame(atoms, self.plane)
+                # The translation along z of the potential's frame moves the box
+                # the other way in the atoms' frame, where its z axis is the third
+                # column of the frame (a rotation, as a cut cell is not strained).
+                origin = np.asarray(self.origin, dtype=float) - (
+                    self._z_shift * plane_frame[:, 2]
+                )
                 atoms = cut_cell(
                     atoms,
                     cell=self.box,
                     plane=self.plane,
-                    origin=self.origin,
+                    origin=tuple(origin),
                     margin=self._margins(),
                 )
                 return atoms, True, plane_frame
@@ -1923,7 +1996,10 @@ class Potential(_FieldBuilderFromAtoms, BasePotential):
         neighbouring planes merged as long as the slice stays within the thickness
         (see `abtem.slicing.commensurate_slice_thickness`). Planes are atoms whose z
         positions agree within 0.2 Å, so with a thickness below that a slice limit
-        can fall inside a buckled plane. For
+        can fall inside a buckled plane. A periodic crystal whose first plane lies
+        less than half a base step below the entrance face (every ASE `bulk`
+        crystal, with a plane at z = 0) would have that plane cut by the face, so the
+        potential also translates its atoms along z (see `z_shift`). For
         atoms that are not periodic along the propagation direction, an
         `AtomsEnsemble` or `EnergyResolvedAtomsEnsemble` of several snapshots, or
         with `commensurate=False`,
@@ -2018,6 +2094,16 @@ class Potential(_FieldBuilderFromAtoms, BasePotential):
         `slice_thickness` (or their defaults) are commensurate with the atoms, as
         described above. If False, they are the plain grid and uniform slices.
         `gpts`, `num_slices` and a sequence of slice thicknesses are not affected.
+    z_shift : float, optional
+        Translation of the atoms along z [Å], applied after they are placed in the
+        box, wrapping them into it; the atoms have to be periodic along z. If not
+        given, the commensurate slicing chooses it: it is zero unless the first
+        atomic plane lies less than half a base step below the entrance face (every
+        ASE `bulk` crystal has one at z = 0), where the face would cut the plane
+        and it would act closer to the next plane than their spacing. The atoms are
+        then moved until every plane lies in the middle of a whole slice (see
+        `abtem.slicing.commensurate_slicing`). A given `slice_thickness` sequence,
+        `num_slices` and `commensurate=False` leave it at zero.
     """
 
     _exclude_from_copy = ("parametrization", "projection")
@@ -2041,6 +2127,7 @@ class Potential(_FieldBuilderFromAtoms, BasePotential):
         device: str | None = None,
         num_slices: int | None = None,
         commensurate: bool = True,
+        z_shift: float | None = None,
     ):
         if integrator is None:
             if projection == "finite":
@@ -2069,6 +2156,7 @@ class Potential(_FieldBuilderFromAtoms, BasePotential):
             integrator=integrator,
             num_slices=num_slices,
             commensurate=commensurate,
+            z_shift=z_shift,
         )
 
 

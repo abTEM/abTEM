@@ -1686,6 +1686,17 @@ def _extract_scattering_sites(potential, sites):
             sites = sites.copy()
             _fold_far_outside_faces(sites)
 
+        if explicit:
+            # The potential slices its atoms translated along z by its `z_shift`,
+            # which gives every plane a whole slice; explicit sites are given in
+            # its frame before the translation, and move with the atoms.
+            z_shift = getattr(
+                getattr(potential, "_potential_unit", potential), "z_shift", 0.0
+            )
+            if z_shift != 0.0:
+                sites = sites.copy()
+                sites.positions[:, 2] += z_shift
+
         sites = SliceIndexedAtoms(
             sites,
             slice_thickness=potential.slice_thickness,
