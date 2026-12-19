@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Literal, Union
 
 import dask.config
+import numpy as np
 import yaml  # type: ignore
 from dask.config import canonical_name, collect_yaml, interpret_value, merge, update
 
@@ -544,23 +545,31 @@ _absent = object()
 def _get_flag(key: str) -> Any:
     """The value of a configuration key that turns something on or off.
 
-    True, False, 1 and 0 (what an ``ABTEM_*`` variable set to 1 or 0 gives) count
-    as on or off, and null as off. A key that is absent, because the section that
-    holds it was replaced, gives its default in abTEM's defaults. These keys are
-    also read inside computations, where an error would end one late, so any other
-    value, such as the string "false" of a quoted YAML value, gives that default
-    with a warning naming the key.
+    True and False, the integers 0 and 1 (what an ``ABTEM_*`` variable set to 0 or 1
+    gives), NumPy integer and bool scalars of value 0 or 1, and the strings "true" and
+    "false" in any case count as on or off, and null as off. A key that is absent,
+    because the section that holds it was replaced, gives its default in abTEM's
+    defaults. These keys are also read inside computations, where an error would end
+    one late, so any other value (a float, an array, any other string) gives that
+    default with a warning naming the key.
     """
     value = get(key, _absent)
-    if value is not _absent and (value is None or value in (True, False)):
+    if value is None:
+        return False
+    if isinstance(value, str) and value.lower() in ("true", "false"):
+        return value.lower() == "true"
+    if isinstance(value, (int, np.bool_, np.integer)) and value in (0, 1):
         return bool(value)
     default = get(key, config=merge(*defaults))
     if value is not _absent:
+        # Imported here, since abtem.atoms depends on this module.
+        from abtem.atoms import _stacklevel_outside_package
+
         warnings.warn(
-            f"configuration '{key}' must be true or false, got {value!r}; "
-            f"using {default!r}",
+            f"configuration '{key}' is {value!r}, which is not true, false, 1, 0 "
+            f"or null; using {default!r}",
             UserWarning,
-            stacklevel=2,
+            stacklevel=_stacklevel_outside_package(),
         )
     return default
 

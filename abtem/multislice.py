@@ -1864,8 +1864,8 @@ class MultisliceTransform(WavesTransform[BaseMeasurements]):
             detectors = detectors + [WavesDetector()]
 
         if "pbar" not in multislice_func_kwargs:
-            multislice_func_kwargs["pbar"] = config.get(
-                "diagnostics.task_progress", False
+            multislice_func_kwargs["pbar"] = config._get_flag(
+                "diagnostics.task_progress"
             )
 
         self._detectors = detectors

@@ -781,7 +781,7 @@ def _get_progress_bar(
 ) -> Union[ProgressBar, TqdmCallback, nullcontext]:
     if progress_bar is None:
         progress_bar = config.get("diagnostics.progress_bar", None)
-        if progress_bar != "tqdm":
+        if not (isinstance(progress_bar, str) and progress_bar == "tqdm"):
             progress_bar = config._get_flag("diagnostics.progress_bar")
 
     progress_bar_obj: Union[ProgressBar, TqdmCallback, nullcontext]

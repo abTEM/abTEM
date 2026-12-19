@@ -9,6 +9,7 @@ exercised on ordinary (single-GPU or CPU) CI.
 import asyncio
 import sys
 import types
+import warnings
 from unittest import mock
 
 import pytest
@@ -454,18 +455,26 @@ def test_resolve_gpu_scheduler_explicit_scheduler_untouched(monkeypatch):
     assert kwargs["scheduler"] == "synchronous"
 
 
-def test_resolve_gpu_scheduler_a_quoted_false_starts_no_cluster(monkeypatch):
-    # The string "false" of a quoted YAML value is not a switch: it gives the
-    # default, off, with a warning naming the key.
+@pytest.mark.parametrize(
+    "value, warns", [("false", False), ("False", False), ("off", True)]
+)
+def test_resolve_gpu_scheduler_a_quoted_false_starts_no_cluster(
+    monkeypatch, value, warns
+):
+    # The string "false" of a quoted YAML value is off; any other string is no
+    # switch and gives the default, off, with a warning naming the key.
     import distributed
 
     _patch_no_cupy_check(monkeypatch)
     monkeypatch.setattr(distributed, "get_client", _no_client)
     started = []
     monkeypatch.setattr(abtem.array, "ensure_cuda_cluster", lambda: started.append(1))
-    with abtem.config.set({"dask.multi-gpu": "false"}):
-        with pytest.warns(UserWarning, match="configuration 'dask.multi-gpu'"):
+    with abtem.config.set({"dask.multi-gpu": value}):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
             kwargs = abtem.array._resolve_gpu_scheduler({})
+    named = [w for w in caught if "configuration 'dask.multi-gpu'" in str(w.message)]
+    assert len(named) == warns
     assert started == []
     assert kwargs.get("scheduler") == "synchronous"
 

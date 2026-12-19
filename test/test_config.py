@@ -14,6 +14,7 @@ import textwrap
 import warnings
 
 import dask.config
+import numpy as np
 import pytest
 
 from abtem.core import config
@@ -413,12 +414,12 @@ def _flag_is_on(key):
     import contextlib
 
     import matplotlib.pyplot as plt
-    import numpy as np
 
     import abtem
     from abtem.array import _get_progress_bar, validate_lazy
     from abtem.core.axes import LinearAxis
     from abtem.core.backend import emulates_float64
+    from abtem.core.diagnostics import TqdmWrapper
     from abtem.core.fft import get_fftw_object
     from abtem.core.grid import Grid
     from abtem.visualize.widgets import slider_from_axes_metadata
@@ -429,6 +430,8 @@ def _flag_is_on(key):
             on = validate_lazy(None)
         elif key == "diagnostics.progress_bar":
             on = not isinstance(_get_progress_bar(), contextlib.nullcontext)
+        elif key == "diagnostics.task_progress":
+            on = TqdmWrapper(total=1, disable=True)._pbar is not None
         elif key == "torch.emulate-float64":
             with config.set({"precision": "float64"}):
                 on = emulates_float64("cpu")
@@ -460,6 +463,7 @@ def _flag_is_on(key):
 _FLAG_DEFAULTS = {
     "dask.lazy": True,
     "diagnostics.progress_bar": True,
+    "diagnostics.task_progress": False,
     "torch.emulate-float64": False,
     "warnings.overspecified-grid": True,
     "fftw.allow_fallback": True,
@@ -474,16 +478,22 @@ _FLAG_DEFAULTS = {
 _VALID_FLAGS = [
     ("dask.lazy", value, expected)
     for value, expected in [(True, True), (1, True), (False, False), (0, False)]
-    + [(None, False)]
+    + [(None, False), ("true", True), ("TRUE", True), ("False", False)]
+    + [(np.True_, True), (np.int64(1), True), (np.bool_(False), False)]
+    + [(np.int8(0), False)]
 ] + [
     (key, value, expected)
     for key, default in _FLAG_DEFAULTS.items()
     if key != "dask.lazy"
     for value, expected in [(not default, not default), (None, False)]
+    + [("false", False), ("True", True)]
 ]
-_INVALID_FLAGS = [("dask.lazy", value) for value in ("false", "true", "off", [0])] + [
-    (key, "false") for key in _FLAG_DEFAULTS if key != "dask.lazy"
-]
+# Floats and arrays are no switch values, and an array must not raise.
+_INVALID_FLAGS = [
+    ("dask.lazy", value)
+    for value in ("off", "1", [0], 1.0, 0.0, 2, -1, np.array([1, 0]), np.float64(1))
+] + [(key, "off") for key in _FLAG_DEFAULTS if key != "dask.lazy"]
+_INVALID_FLAGS += [("diagnostics.progress_bar", np.array([1, 0]))]
 
 
 @pytest.mark.parametrize("key, value, expected", _VALID_FLAGS, ids=repr)
@@ -501,6 +511,8 @@ def test_any_other_value_of_a_switch_gives_its_default_with_a_warning(key, value
     assert bool(on) is _FLAG_DEFAULTS[key]
     assert len(named) == 1
     assert repr(value) in str(named[0].message)
+    # attributed to the code that reads the switch, which is not abTEM's
+    assert named[0].filename == __file__
 
 
 @pytest.mark.parametrize(
@@ -508,12 +520,14 @@ def test_any_other_value_of_a_switch_gives_its_default_with_a_warning(key, value
     [
         ("dask.lazy", {"dask": {"chunk-size": "64 MB"}}),
         ("diagnostics.progress_bar", {"diagnostics": {"task_progress": False}}),
+        ("diagnostics.task_progress", {"diagnostics": {"progress_bar": False}}),
         ("visualize.use_tex", {"visualize": {"cmap": "gray"}}),
         ("visualize.continuous_update", {"visualize": {}}),
     ],
     ids=[
         "dask.lazy",
         "diagnostics.progress_bar",
+        "diagnostics.task_progress",
         "visualize.use_tex",
         "visualize.continuous_update",
     ],

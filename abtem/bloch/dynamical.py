@@ -3231,7 +3231,7 @@ class BlochwaveEnsemble(Ensemble, CopyMixin):
         """
 
         if pbar is None:
-            pbar = config.get("diagnostics.task_progress", False)
+            pbar = config._get_flag("diagnostics.task_progress")
 
         if isinstance(thicknesses, (float, int)):
             ensemble_axes_metadata = []
@@ -3470,7 +3470,7 @@ class BlochwaveEnsemble(Ensemble, CopyMixin):
         )
 
         if pbar is None:
-            pbar = config.get("diagnostics.task_progress", False)
+            pbar = config._get_flag("diagnostics.task_progress")
 
         if extent is None:
             base_cell = np.array(self._structure_factor.cell)

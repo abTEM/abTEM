@@ -1702,7 +1702,7 @@ class SMatrixArray(BaseSMatrix, ArrayObject):
 
         reduction_scheme = self._validate_reduction_scheme(reduction_scheme)
 
-        pbar = config.get("diagnostics.task_progress", False)
+        pbar = config._get_flag("diagnostics.task_progress")
 
         if self.is_lazy:
             measurements = _no_chunks_reduce(
@@ -3627,7 +3627,7 @@ class CompressedSMatrixArray(BaseSMatrix, CopyMixin, EqualityMixin):
             shape, chunks, dtype=np.dtype(self._complex_dtype), device=self.device
         )[0][0]
 
-        pbar = config.get("diagnostics.task_progress", False)
+        pbar = config._get_flag("diagnostics.task_progress")
 
         if full_window and method == "expand":
             if max_batch_reduction == "auto":
@@ -5563,7 +5563,7 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
                 new_axes = {plane_symbol: exit_planes_shape[0]}
                 symbols = symbols[:-3] + (plane_symbol,) + symbols[-3:]
 
-            pbar = config.get("diagnostics.task_progress", False)
+            pbar = config._get_flag("diagnostics.task_progress")
 
             array = da.blockwise(
                 self._build_s_matrix,
@@ -5595,7 +5595,7 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
             else:
                 array = xp.zeros(shape, dtype=get_dtype(complex=True))
 
-            pbar = config.get("diagnostics.task_progress", False)
+            pbar = config._get_flag("diagnostics.task_progress")
 
             for i, _, s_matrix in self.generate_blocks(1):
                 s_matrix = s_matrix.item()
@@ -5658,7 +5658,7 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
 
         metadata = dict(s_matrix_array.metadata)
 
-        pbar = config.get("diagnostics.task_progress", False)
+        pbar = config._get_flag("diagnostics.task_progress")
         if pbar:
             print(
                 f"compressing scattering matrix: {len(self)} plane waves "
