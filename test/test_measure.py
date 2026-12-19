@@ -1116,7 +1116,9 @@ def test_lorentzian_filter_projects_to_a_lorentzian_of_the_half_width(
     response = asnumpy(response.lorentzian_filter(half_width).array).astype(float)
 
     assert response.sum() == pytest.approx(1.0, abs=1e-5)
-    # a zero width leaves the 1-D Lorentzian along the other axis, untruncated
+    # A zero width leaves the 1-D Lorentzian along the other axis. The ratios of
+    # its values do not depend on the truncation or the renormalization, so no
+    # truncate is passed to the oracle there.
     truncate = None if 0.0 in hw_pixels else 10.0
     for axis, hw in enumerate(hw_pixels):
         if hw == 0.0:

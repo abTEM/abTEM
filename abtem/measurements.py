@@ -1885,12 +1885,19 @@ class _BaseMeasurement2D(BaseMeasurements):
             (20 %, 61 % and 298 %). Use γ of about 2 px or more along an axis;
             at k = 0.5 the amplitude stays about twice the continuous value or
             more at any γ of 1 px or more, because the pixel grid aliases it.
-            A zero width gives the 1-D Lorentzian along the other axis.
+            A zero width gives the 1-D Lorentzian along the other axis, a line
+            source; pass 0 for one. A width below about 1 px keeps mostly the
+            centre slice (1 + u²)^(-3/2) of the sampled kernel, so the
+            projection onto the other axis is narrower than ``half_width``, down
+            to 0.766·``half_width``. With a width of 6 px along that axis, the
+            HWHM of its projection is 6.00, 4.62, 4.69, 5.28, 5.91 and 5.97 px
+            for a width of 0, 0.05, 0.2, 0.5, 1 and 3 px along this one.
         truncate : float, optional
             Truncate the kernel at this many half-widths along each axis and
             renormalize it to unit sum (default is 10.0). The kernel's tails fall
             as r⁻³, so the part cut off holds about 0.9 / truncate of its weight
-            (9 % at the default), and spatial frequencies above about
+            (9 % at the default; about 0.64 / truncate, 6 % at the default,
+            when one width is zero), and spatial frequencies above about
             1 / (truncate·γ) keep about that fraction more of their amplitude
             than under the untruncated kernel. Increase it for a converged
             result.
