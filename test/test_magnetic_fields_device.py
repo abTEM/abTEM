@@ -92,15 +92,17 @@ def test_build_on_device_matches_cpu(cls, device, precision):
 @pytest.mark.parametrize("device", ["cpu", gpu])
 def test_slices_without_atoms_on_device(cls, device):
     # A tall cell leaves slices with no atom within the cutoff, which takes
-    # integrate_on_grid's empty-slice return. Slice 11 (11-12 Å) is more than
-    # 4.25 Å from both atoms and from their periodic images.
+    # integrate_on_grid's empty-slice return: the slices from 11 to 12 Å are more
+    # than 4.25 Å from both atoms and from their periodic images (the potential
+    # moves the atoms along z by its `z_shift`, which moves the empty slices).
     atoms = _atoms(height=20.0)
     field = _build(cls, atoms, device, lazy=False)
     array = asnumpy(field.array)
 
     assert get_array_module(field.array) is get_array_module(device)
-    assert np.all(array[11] == 0)
-    assert np.abs(array[0]).max() > 0
+    empty = np.all(array.reshape(array.shape[0], -1) == 0, axis=1)
+    assert empty.sum() >= 2
+    assert np.abs(array[~empty]).max() > 0
 
 
 @pytest.mark.parametrize("cls", [MagneticField, VectorPotential])

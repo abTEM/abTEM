@@ -745,7 +745,7 @@ class MagneticField(_FieldBuilderFromAtoms, BaseMagneticField):
     """
     The magnetic field of a set of atoms in the independent atom model.
 
-    `gpts`, `sampling`, `slice_thickness`, `num_slices` and `commensurate` choose
+    `gpts`, `sampling`, `slice_thickness`, `num_slices`, `commensurate` and `z_shift` choose
     the grid and the slices as for `abtem.Potential`, so a `Potential` given the
     same atoms and the same arguments has the same grid and slices.
     """
@@ -769,6 +769,7 @@ class MagneticField(_FieldBuilderFromAtoms, BaseMagneticField):
         device: Optional[str] = None,
         num_slices: Optional[int] = None,
         commensurate: bool = True,
+        z_shift: Optional[float] = None,
     ):
         if integrator is None:
             integrator = QuasiDipoleMagneticFieldProjections(
@@ -790,6 +791,7 @@ class MagneticField(_FieldBuilderFromAtoms, BaseMagneticField):
             integrator=integrator,
             num_slices=num_slices,
             commensurate=commensurate,
+            z_shift=z_shift,
         )
 
 
@@ -797,7 +799,7 @@ class VectorPotential(_FieldBuilderFromAtoms, BaseVectorPotential):
     """
     The magnetic vector potential of a set of atoms in the independent atom model.
 
-    `gpts`, `sampling`, `slice_thickness`, `num_slices` and `commensurate` choose
+    `gpts`, `sampling`, `slice_thickness`, `num_slices`, `commensurate` and `z_shift` choose
     the grid and the slices as for `abtem.Potential`, so a `Potential` given the
     same atoms and the same arguments has the same grid and slices.
     """
@@ -821,6 +823,7 @@ class VectorPotential(_FieldBuilderFromAtoms, BaseVectorPotential):
         device: Optional[str] = None,
         num_slices: Optional[int] = None,
         commensurate: bool = True,
+        z_shift: Optional[float] = None,
     ):
         if integrator is None:
             integrator = QuasiDipoleVectorPotentialProjections(
@@ -842,4 +845,5 @@ class VectorPotential(_FieldBuilderFromAtoms, BaseVectorPotential):
             integrator=integrator,
             num_slices=num_slices,
             commensurate=commensurate,
+            z_shift=z_shift,
         )

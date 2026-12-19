@@ -31,7 +31,11 @@ from utils import gpu, jittered_snapshots
 
 import abtem
 from abtem.atoms import rotate_atoms_to_plane
-from abtem.slicing import commensurate_gpts, commensurate_slice_thickness
+from abtem.slicing import (
+    commensurate_gpts,
+    commensurate_slice_thickness,
+    commensurate_slicing,
+)
 
 THRESHOLD = 1e-3
 
@@ -486,8 +490,9 @@ def test_slice_thickness_splits_gaps_thicker_than_target():
     assert result == pytest.approx((s / 2, s, s, s, s, s, s / 2))
     assert len(set(result)) == 2
     assert max(result) <= 1.0 + 1e-9
+    # A potential translates the atoms off the face, so every slice is a whole one.
     potential = abtem.Potential(atoms)
-    assert potential.slice_thickness == pytest.approx(result)
+    assert potential.slice_thickness == pytest.approx((s,) * 6)
 
 
 def test_slice_thickness_merges_planes_closer_than_tolerance():
@@ -713,7 +718,7 @@ def test_default_slice_thickness_and_sampling_are_the_configured_targets():
 
     assert default.slice_thickness == pytest.approx(explicit.slice_thickness)
     assert default.slice_thickness == pytest.approx(
-        commensurate_slice_thickness(_gold(), 1.0)
+        commensurate_slicing(_gold(), 1.0)[0]
     )
     assert default.gpts == explicit.gpts == (168, 168)
     assert default.grid.gpts_is_default
@@ -992,7 +997,9 @@ def test_slices_are_commensurate_along_a_periodic_beam_direction_of_a_plane():
     assert sum(potential.slice_thickness) == pytest.approx(3 * a)
     assert max(potential.slice_thickness) <= 1.0 + 1e-9
     limits = np.cumsum((0.0,) + potential.slice_thickness)
-    planes = a / 4 * np.arange(12)
+    # The potential translates its atoms along z, so the planes are the translated
+    # ones.
+    planes = (a / 4 * np.arange(12) + potential.z_shift) % (3 * a)
     assert np.min(np.abs(limits[1:-1, None] - planes[None])) > 0.1
 
 
@@ -1062,31 +1069,31 @@ def _mean_haadf(potential, scan_extent, device):
 
 @pytest.mark.parametrize("device", ["cpu", gpu])
 def test_crystal_potential_tile_boundaries_do_not_bias_finite_haadf(device):
-    """A plane on the cell face is cut by it, and in a `CrystalPotential` the last
-    slice of one tile and the first of the next, each holding half of that plane, are
-    adjacent. With the planes on a lattice and equal slices the two halves add up, so
-    the finite-projection HAADF of six tiles stays within a few percent of the same
-    crystal sliced at 0.1 Å (-11.9 % with the previous midpoint slicing, -1.6 %
-    now)."""
+    """The unit moves its atoms off the cell face, so no plane is cut by it and
+    the planes act at their spacing from the next one also across the boundary
+    between two tiles: the finite-projection HAADF of six tiles stays within a few
+    percent of the same crystal sliced at 0.1 Å."""
     unit_atoms = bulk("Si", cubic=True) * (2, 2, 1)
     # The grid must cover the detector: the antialiasing cutoff of a 200 keV probe is
     # 148 mrad at this grid, beyond the 120 mrad outer angle.
     gpts = (192, 192)
     scan_extent = (unit_atoms.cell[0, 0] / 2, unit_atoms.cell[1, 1] / 2)
 
-    reference = abtem.Potential(
-        unit_atoms * (1, 1, 6),
-        gpts=gpts,
-        slice_thickness=0.1,
-        projection="finite",
-        commensurate=False,
-        device=device,
-    )
     unit = abtem.Potential(
         unit_atoms,
         gpts=gpts,
         slice_thickness=1.0,
         projection="finite",
+        device=device,
+    )
+    # The unit translates its atoms off the cell face, and the reference stacks them
+    # as they are, so that both hold the same crystal.
+    reference = abtem.Potential(
+        unit.get_transformed_atoms() * (1, 1, 6),
+        gpts=gpts,
+        slice_thickness=0.1,
+        projection="finite",
+        commensurate=False,
         device=device,
     )
     # The periodic stack, which is what the reference is; correct_surfaces would
@@ -1122,3 +1129,209 @@ def test_planes_closer_than_the_tolerance_are_not_a_lattice():
     from abtem.slicing import _plane_lattice_periods
 
     assert _plane_lattice_periods(np.array([0.0, 0.0005, 2.0]), 4.0) is None
+
+
+# ── a plane on the entrance face (issue #741) ───────────────────────────────
+def _planes_at_slice_centres(atoms, slice_thickness, base_step):
+    """Whether each atom lies in the middle of one of the base steps that make up a
+    slice: its distance to the nearest slice limit is a whole number of base steps
+    plus half of one."""
+    limits = np.concatenate([[0.0], np.cumsum(slice_thickness)])
+    z = atoms.positions[:, 2] % atoms.cell[2, 2]
+    offset = (z[:, None] - limits[None]) / base_step
+    return bool(np.all(np.abs(offset - np.floor(offset) - 0.5).min(axis=1) < 1e-6))
+
+
+@pytest.mark.parametrize("target", [0.5, 1.0, 2.0])
+def test_a_plane_on_the_face_is_moved_off_it_to_have_a_whole_slice(target):
+    """The plane at z = 0 of an ASE crystal gets the half slice [0, s / 2), and acts
+    s / 2 from the next plane instead of s. Translating the atoms by s / 2 gives
+    every plane a slice as thick as the others."""
+    atoms = bulk("Si", cubic=True) * (1, 1, 4)
+    d = atoms.cell[2, 2] / 16
+    s = d if d <= target else d / np.ceil(d / target)
+
+    thickness, shift = commensurate_slicing(atoms, target_thickness=target)
+
+    assert shift == pytest.approx(s / 2)
+    assert len(set(thickness)) == 1
+    assert sum(thickness) == pytest.approx(atoms.cell[2, 2])
+    shifted = atoms.copy()
+    shifted.positions[:, 2] += shift
+    assert _planes_at_slice_centres(shifted, thickness, s)
+    # The slicing of the atoms as they are is unchanged: half slices at the faces.
+    unshifted = commensurate_slice_thickness(atoms, target_thickness=target)
+    assert len(set(unshifted)) > 1
+
+
+def test_a_crystal_that_needs_no_translation_is_not_translated():
+    """A first plane at least half a base step below the face has an empty face slice
+    already, and every plane acts at its exact spacing."""
+    atoms = bulk("Si", cubic=True) * (1, 1, 4)
+    d = atoms.cell[2, 2] / 16
+    atoms.positions[:, 2] += 0.6 * d
+
+    thickness, shift = commensurate_slicing(atoms, target_thickness=2.0)
+
+    assert shift == 0.0
+    assert thickness == commensurate_slice_thickness(atoms, target_thickness=2.0)
+
+
+def test_translated_atoms_are_sliced_with_no_further_translation():
+    atoms = bulk("Si", cubic=True) * (1, 1, 4)
+    thickness, shift = commensurate_slicing(atoms, target_thickness=2.0)
+    atoms.positions[:, 2] = (atoms.positions[:, 2] + shift) % atoms.cell[2, 2]
+
+    assert commensurate_slicing(atoms, target_thickness=2.0) == (thickness, 0.0)
+
+
+def test_planes_that_are_not_on_a_lattice_are_translated_to_be_symmetric_in_the_cell():
+    """The face cuts the slice of the first (or last) plane short. The midpoint of
+    the gap between the last plane and the image of the first one is put on the face."""
+    atoms = _atoms_at_z([0.0, 1.0, 2.3], cell_z=3.5)
+
+    thickness, shift = commensurate_slicing(atoms, target_thickness=1.5)
+
+    assert shift == pytest.approx((3.5 - 2.3 - 0.0) / 2)
+    shifted = atoms.copy()
+    shifted.positions[:, 2] += shift
+    limits = np.cumsum(thickness)[:-1]
+    z = shifted.positions[:, 2]
+    assert np.abs(z[None] - limits[:, None]).min() > 0.1
+    assert sum(thickness) == pytest.approx(3.5)
+
+
+def test_a_potential_places_its_atoms_translated_and_leaves_the_given_ones():
+    atoms = bulk("Si", cubic=True) * (2, 2, 2)
+    given = atoms.copy()
+
+    potential = abtem.Potential(atoms, slice_thickness=2.0, gpts=32)
+
+    shift = commensurate_slicing(given, 2.0)[1]
+    assert shift > 0
+    assert potential.z_shift == pytest.approx(shift)
+    assert atoms == given
+    assert potential.frozen_phonons.atoms == given
+    expected = (given.positions[:, 2] + shift) % given.cell[2, 2]
+    placed = potential.get_transformed_atoms()
+    assert placed.positions[:, 2] == pytest.approx(expected)
+    assert len(set(potential.slice_thickness)) == 1
+    # A copy keeps the slices and the translation, and does not translate again.
+    copied = potential.copy()
+    assert copied.slice_thickness == potential.slice_thickness
+    assert copied.z_shift == potential.z_shift
+    assert copied.get_transformed_atoms().positions == pytest.approx(placed.positions)
+
+
+def test_a_given_z_shift_is_used_as_it_is():
+    atoms = bulk("Si", cubic=True) * (2, 2, 2)
+
+    none = abtem.Potential(atoms, slice_thickness=2.0, gpts=32, z_shift=0.0)
+    some = abtem.Potential(atoms, slice_thickness=2.0, gpts=32, z_shift=0.3)
+
+    assert none.z_shift == 0.0
+    assert len(set(none.slice_thickness)) > 1
+    assert some.z_shift == 0.3
+    assert some.get_transformed_atoms().positions[:, 2] == pytest.approx(
+        (atoms.positions[:, 2] + 0.3) % atoms.cell[2, 2]
+    )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"slice_thickness": (10.86 / 11,) * 11},
+        {"num_slices": 11},
+        {"commensurate": False, "slice_thickness": 1.0},
+        {"periodic": False, "slice_thickness": 2.0},
+    ],
+    ids=["tuple", "num_slices", "not-commensurate", "non-periodic"],
+)
+def test_atoms_are_translated_only_by_the_commensurate_slicing_of_a_periodic_cell(
+    kwargs,
+):
+    atoms = bulk("Si", cubic=True) * (2, 2, 2)
+
+    potential = abtem.Potential(atoms, gpts=32, **kwargs)
+
+    assert potential.z_shift == 0.0
+
+
+def test_a_plane_and_a_hand_rotated_crystal_are_translated_alike():
+    atoms = bulk("Si", cubic=True) * (2, 2, 2)
+    rotated = atoms.copy()
+    rotated.set_cell(atoms.cell[[2, 0, 1]], scale_atoms=False)
+    rotated.positions = atoms.positions[:, [2, 0, 1]]
+
+    in_plane = abtem.Potential(atoms, plane="yz", gpts=32, slice_thickness=2.0)
+    by_hand = abtem.Potential(rotated, gpts=32, slice_thickness=2.0)
+
+    assert in_plane.slice_thickness == pytest.approx(by_hand.slice_thickness)
+    assert in_plane.z_shift == pytest.approx(by_hand.z_shift)
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda a: abtem.FrozenPhonons(a, num_configs=2, sigmas=0.05, seed=1),
+        lambda a: abtem.AtomsEnsemble([a]),
+    ],
+    ids=["FrozenPhonons", "AtomsEnsemble"],
+)
+def test_frozen_phonons_of_a_plane_on_the_face_stay_in_the_slice_of_the_plane(make):
+    """Half of the atoms of a plane on the face are displaced below it, and were
+    wrapped into the empty slice at the exit, where they acted a whole cell too deep.
+    With the plane in the middle of its slice every configuration has all of its
+    atoms in their slice."""
+    atoms = bulk("Si", cubic=True) * (2, 2, 2)
+    potential = abtem.Potential(make(atoms), gpts=32, slice_thickness=2.0)
+
+    configurations = potential.build(lazy=False).array.reshape(
+        -1, potential.num_slices, 32 * 32
+    )
+    per_slice = configurations.sum(axis=2)
+
+    assert np.all(per_slice > 0)
+    # Every slice holds the same number of atoms (the displaced plane atoms move less
+    # than a base step), so the potential is the same in every slice.
+    assert per_slice.max(axis=1) / per_slice.min(axis=1) == pytest.approx(1.0, abs=0.2)
+
+
+def test_the_default_slicing_has_every_plane_at_its_exact_depth():
+    """Static Si [001] annular dark field at 47-84 mrad, against the same crystal
+    sliced at 0.1 Å: +7 % with a half slice on the face, -1.4 % with the plane in a
+    whole slice."""
+    gpts = (128, 128)
+    scan = abtem.CustomScan([(0.0, 0.0), (2.715, 2.715)])
+
+    def adf(**kwargs):
+        with abtem.config.set({"precision": "float64", "device": "cpu"}):
+            potential = abtem.Potential(
+                bulk("Si", cubic=True) * (2, 2, 8), gpts=gpts, **kwargs
+            )
+            probe = abtem.Probe(
+                energy=200e3, semiangle_cutoff=20, extent=potential.extent, gpts=gpts
+            )
+            detector = abtem.AnnularDetector(inner=47, outer=84)
+            measurement = probe.scan(
+                potential, scan=scan, detectors=detector, lazy=False
+            )
+            return float(np.sum(measurement.array))
+
+    reference = adf(slice_thickness=0.1, commensurate=False)
+
+    assert adf(slice_thickness=2.0) == pytest.approx(reference, rel=0.03)
+
+
+def test_explicit_scattering_sites_follow_the_translation_of_the_atoms():
+    from abtem.inelastic.core_loss import _extract_scattering_sites
+
+    atoms = bulk("Si", cubic=True) * (2, 2, 2)
+    potential = abtem.Potential(atoms, gpts=32, slice_thickness=2.0)
+
+    own = _extract_scattering_sites(potential, None)
+    given = _extract_scattering_sites(potential, atoms)
+
+    assert [len(given[i]) for i in range(len(given))] == [
+        len(own[i]) for i in range(len(own))
+    ]

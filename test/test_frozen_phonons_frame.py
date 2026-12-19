@@ -91,12 +91,15 @@ def test_frame_is_the_map_the_transform_applies_to_positions(name):
     """
     atoms, kwargs = TRANSFORMS[name]
 
-    potential = abtem.Potential(atoms, sampling=0.1, **kwargs)
+    # The translation along z that the slicing chooses is not part of the frame.
+    potential = abtem.Potential(atoms, sampling=0.1, z_shift=0.0, **kwargs)
     reference, _, frame = potential._transform_atoms()
     v = np.array([0.03, 0.07, 0.05]) @ np.linalg.inv(frame)
     shifted_atoms = atoms.copy()
     shifted_atoms.positions += v
-    shifted_potential = abtem.Potential(shifted_atoms, sampling=0.1, **kwargs)
+    shifted_potential = abtem.Potential(
+        shifted_atoms, sampling=0.1, z_shift=0.0, **kwargs
+    )
     shifted = shifted_potential._transform_atoms()[0]
 
     lengths = np.diag(reference.cell)
@@ -174,6 +177,7 @@ def test_rotated_potential_equals_displacing_the_input_atoms(plane):
         plane=plane,
         gpts=potential.gpts,
         slice_thickness=potential.slice_thickness,
+        z_shift=potential.z_shift,
     )
     expected = expected.build().compute()
 
@@ -212,6 +216,7 @@ def test_rotated_magnetic_field_equals_displacing_the_input_atoms(field):
         plane="xz",
         gpts=built.gpts,
         slice_thickness=built.slice_thickness,
+        z_shift=built.z_shift,
     )
     expected = expected.build(lazy=False).array
 
