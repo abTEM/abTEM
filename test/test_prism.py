@@ -819,6 +819,38 @@ def test_reduce_reduces_max_batch_reduction_positions_at_a_time(
 
 
 @devices
+def test_a_compressed_s_matrix_reads_task_progress_as_a_switch(device):
+    import ase.build
+
+    import abtem
+
+    potential = abtem.Potential(
+        ase.build.bulk("Si", cubic=True),
+        gpts=(16, 20),
+        slice_thickness=2,
+        device=device,
+    )
+    s_matrix = abtem.SMatrix(
+        potential=potential,
+        energy=100e3,
+        semiangle_cutoff=10,
+        interpolation=2,
+        upsample=True,
+        device=device,
+    ).build(lazy=False)
+    assert type(s_matrix).__name__ == "CompressedSMatrixArray"
+    with abtem.config.set({"diagnostics.task_progress": "off"}):
+        with pytest.warns(
+            UserWarning, match="configuration 'diagnostics.task_progress'"
+        ):
+            s_matrix.reduce(
+                scan=abtem.GridScan(gpts=(2, 3)),
+                detectors=abtem.AnnularDetector(0, 20),
+                method="modes",
+            )
+
+
+@devices
 @pytest.mark.parametrize("value", [0, "x", 1.5, None], ids=repr)
 @pytest.mark.parametrize(
     "lazy, disable_s_matrix_chunks",
