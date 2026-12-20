@@ -990,7 +990,8 @@ class _FieldBuilder(BaseField):
             potential and core-correction interpolators again. Small chunks
             therefore cost build time. A lazy multislice joins the chunks of a
             lazily built potential into one array, as it does a single chunk, so
-            chunking saves no memory there. An eager build checks it, and does not use it.
+            chunking saves no memory there. An eager build checks it, and does not
+            use it.
         lazy : bool, optional
             If True, create the wave functions lazily, otherwise, calculate instantly.
             If None, this defaults to the value set in the configuration file.
@@ -3278,7 +3279,8 @@ class CrystalPotential(_PotentialBuilder):
             Index of the last slice of the generated potential
         max_batch : int, str or None, optional
             The number of slices in a dask chunk along the slice axis of a lazy
-            build. See :meth:`.Potential.build`. An eager build checks it, and does not use it.
+            build. See :meth:`.Potential.build`. An eager build checks it, and does
+            not use it.
         lazy : bool, optional
             If True, create the wave functions lazily, otherwise, calculate instantly.
             If None, this defaults to the value set in the configuration file.
