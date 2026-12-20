@@ -78,7 +78,7 @@ Bugfixes:
   members, so small chunks cost build time, and a lazy multislice joins the chunks of a lazily built potential into
   one array, as it does a single chunk, so chunking saves no memory there. A `max_batch`, or a `chunk_size` of `generate_chunked_slices`, that is
   not a positive integer or `"auto"` raises a `ValueError` for `Potential` and the other builders that share this code;
-  the `generate_chunked_slices` of `CrystalPotential` and `PotentialArray` chunk in their own code, without the check
+  the `generate_chunked_slices` of `CrystalPotential` and `PotentialArray` chunk in their own code, without the check ([PR #745](https://github.com/abTEM/abTEM/pull/745))
 
 Performance:
 
