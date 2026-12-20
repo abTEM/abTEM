@@ -32,6 +32,7 @@ from utils import gpu, jittered_snapshots
 import abtem
 from abtem.atoms import rotate_atoms_to_plane
 from abtem.slicing import (
+    FACE_CLEARANCE,
     commensurate_gpts,
     commensurate_slice_thickness,
     commensurate_slicing,
@@ -1142,39 +1143,143 @@ def _planes_at_slice_centres(atoms, slice_thickness, base_step):
     return bool(np.all(np.abs(offset - np.floor(offset) - 0.5).min(axis=1) < 1e-6))
 
 
-@pytest.mark.parametrize("target", [0.5, 1.0, 2.0])
+def _lattice(atoms, target):
+    """The lattice step d and the base step s of the planes of a Si crystal."""
+    d = atoms.cell[2, 2] / 16
+    return d, d if d <= target else d / np.ceil(d / target)
+
+
+def _face_clearance(atoms):
+    """How far the nearest plane is from a cell face, taking the cell as periodic."""
+    z = atoms.positions[:, 2] % atoms.cell[2, 2]
+    return float(np.minimum(z, atoms.cell[2, 2] - z).min())
+
+
+@pytest.mark.parametrize("target", [0.25, 0.5, 1.0, 2.0])
 def test_a_plane_on_the_face_is_moved_off_it_to_have_a_whole_slice(target):
     """The plane at z = 0 of an ASE crystal gets the half slice [0, s / 2), and acts
-    s / 2 from the next plane instead of s. Translating the atoms by s / 2 gives
-    every plane a slice as thick as the others."""
+    s / 2 from the next plane instead of s. Translating the atoms puts every plane in
+    the middle of a base step, a whole slice, and at least `FACE_CLEARANCE` from the
+    faces where the planes are that far apart: with fine slices that takes more
+    than half a base step."""
     atoms = bulk("Si", cubic=True) * (1, 1, 4)
-    d = atoms.cell[2, 2] / 16
-    s = d if d <= target else d / np.ceil(d / target)
+    d, s = _lattice(atoms, target)
 
     thickness, shift = commensurate_slicing(atoms, target_thickness=target)
 
-    assert shift == pytest.approx(s / 2)
     assert len(set(thickness)) == 1
     assert sum(thickness) == pytest.approx(atoms.cell[2, 2])
     shifted = atoms.copy()
     shifted.positions[:, 2] += shift
     assert _planes_at_slice_centres(shifted, thickness, s)
+    # the farthest a plane can be from the faces in the middle of a base step
+    centres = (np.arange(round(d / s)) + 0.5) * s
+    best = np.max(np.minimum(centres, d - centres))
+    required = min(max(s / 2, FACE_CLEARANCE), d / 2)
+    assert _face_clearance(shifted) >= min(required, best) - 1e-9
     # The slicing of the atoms as they are is unchanged: half slices at the faces.
     unshifted = commensurate_slice_thickness(atoms, target_thickness=target)
     assert len(set(unshifted)) > 1
 
 
-def test_a_crystal_that_needs_no_translation_is_not_translated():
-    """A first plane at least half a base step below the face has an empty face slice
-    already, and every plane acts at its exact spacing."""
+def test_a_crystal_with_its_planes_in_a_base_step_is_not_translated():
     atoms = bulk("Si", cubic=True) * (1, 1, 4)
     d = atoms.cell[2, 2] / 16
-    atoms.positions[:, 2] += 0.6 * d
+    atoms.positions[:, 2] += d / 2
 
     thickness, shift = commensurate_slicing(atoms, target_thickness=2.0)
 
     assert shift == 0.0
     assert thickness == commensurate_slice_thickness(atoms, target_thickness=2.0)
+
+
+@pytest.mark.parametrize("offset", [0.1, 0.3, 0.45, 0.55, 0.7, 0.9])
+def test_every_offset_of_the_planes_ends_in_the_same_frame_up_to_the_lattice(offset):
+    """The translation is the least that puts the planes in the middle of a base
+    step, so the result of a crystal and of the same crystal translated by a lattice
+    step is the same, and no offset makes the crystal jump by more than a base step."""
+    atoms = bulk("Si", cubic=True) * (1, 1, 4)
+    d = atoms.cell[2, 2] / 16
+    atoms.positions[:, 2] += offset * d
+    again = atoms.copy()
+    again.positions[:, 2] += d
+
+    thickness, shift = commensurate_slicing(atoms, target_thickness=2.0)
+    thickness_again, shift_again = commensurate_slicing(again, target_thickness=2.0)
+
+    assert thickness == thickness_again
+    assert shift == pytest.approx(shift_again, abs=1e-9)
+    assert abs(shift) <= d / 2 + 1e-9
+    placed = (atoms.positions[:, 2] + shift) % atoms.cell[2, 2]
+    assert np.all(np.isclose((placed / d) % 1.0, 0.5))
+
+
+def test_a_plane_just_below_the_exit_face_is_moved_like_one_just_above_the_entrance():
+    """`_planes` folds a plane within the tolerance below the cell to just below the
+    entrance face, where the face cuts it too: the crystals a rounding error either
+    side of the face are the same crystal, translated by a lattice step."""
+    d = bulk("Si", cubic=True).cell[2, 2] / 4
+    results = {}
+    for name, dz in (("above", 1e-3), ("below", -1e-3)):
+        atoms = bulk("Si", cubic=True) * (2, 2, 6)
+        atoms.translate((0, 0, dz))
+        atoms.wrap()
+        results[name] = commensurate_slicing(atoms, target_thickness=2.0)
+
+    assert results["above"][0] == results["below"][0]
+    assert len(set(results["below"][0])) == 1
+    # translated to the same place: half a lattice step above the face
+    for translation in (1e-3, -1e-3):
+        atoms = bulk("Si", cubic=True) * (2, 2, 6)
+        atoms.translate((0, 0, translation))
+        atoms.wrap()
+        shift = commensurate_slicing(atoms, target_thickness=2.0)[1]
+        placed = (atoms.positions[:, 2] + shift) % atoms.cell[2, 2]
+        assert np.allclose((placed / d) % 1.0, 0.5)
+
+
+@pytest.mark.parametrize("vacuum", [10.0, 20.0])
+def test_a_slab_with_vacuum_is_moved_only_to_clear_the_faces(vacuum):
+    """Planes that are not on a lattice (a slab with vacuum) are moved the least that
+    keeps the first one half a slice or `FACE_CLEARANCE` from the face, not into the
+    middle of the cell."""
+    slab = bulk("Si", cubic=True) * (2, 2, 3)
+    slab.cell[2, 2] += vacuum
+    # a plane on the face needs the least that clears it
+    thickness, shift = commensurate_slicing(slab, target_thickness=1.0)
+    assert shift == pytest.approx(FACE_CLEARANCE)
+    assert sum(thickness) == pytest.approx(slab.cell[2, 2])
+    # a slab that is far from the faces is not moved
+    deeper = slab.copy()
+    deeper.positions[:, 2] += vacuum / 2
+    assert commensurate_slicing(deeper, target_thickness=1.0)[1] == 0.0
+    # and one that is near the exit face is moved away from it
+    near_exit = slab.copy()
+    near_exit.positions[:, 2] += slab.cell[2, 2] - near_exit.positions[:, 2].max() - 0.1
+    shift = commensurate_slicing(near_exit, target_thickness=1.0)[1]
+    assert shift < 0
+    placed = near_exit.positions[:, 2] + shift
+    assert slab.cell[2, 2] - placed.max() >= FACE_CLEARANCE - 1e-9
+
+
+@pytest.mark.parametrize("target", [0.25, 0.5, 1.0, 2.0])
+def test_frozen_phonons_do_not_wrap_atoms_of_the_face_plane_at_any_slicing(target):
+    """The translation keeps the planes at least `FACE_CLEARANCE` from the faces, so a
+    displacement of 0.1 Å (a few standard deviations) leaves every atom of the plane
+    that was on the face in its cell, also with the fine slicing of a convergence
+    study (it was 12.8 % of them with half a base step at 0.25 Å)."""
+    atoms = bulk("Si", cubic=True) * (2, 2, 2)
+    face = np.isclose(atoms.positions[:, 2], 0.0)
+    wrapped = 0
+    for seed in range(60):
+        configuration = abtem.Potential(
+            abtem.FrozenPhonons(atoms, 1, sigmas=0.1, seed=seed),
+            gpts=32,
+            slice_thickness=target,
+        )
+        placed = configuration._configuration()[0].positions[:, 2]
+        wrapped += int(np.sum(np.abs(placed[face] - configuration.z_shift) > 0.5))
+    assert wrapped == 0
 
 
 def test_translated_atoms_are_sliced_with_no_further_translation():
@@ -1323,15 +1428,50 @@ def test_the_default_slicing_has_every_plane_at_its_exact_depth():
     assert adf(slice_thickness=2.0) == pytest.approx(reference, rel=0.03)
 
 
-def test_explicit_scattering_sites_follow_the_translation_of_the_atoms():
+def _slice_of_each_atom(sites):
+    """The slice that holds each atom of `sites`, by the tags the atoms carry."""
+    slices = {}
+    for index in range(len(sites)):
+        for tag in sites[index].get_tags():
+            slices[int(tag)] = index
+    return [slices[tag] for tag in sorted(slices)]
+
+
+@pytest.mark.parametrize("plane", ["xy", "xz"])
+def test_explicit_scattering_sites_are_given_before_the_translation(plane):
+    """Explicit sites are in the frame of the given atoms placed in the box, which
+    is `get_transformed_atoms(translate=False)`, and go to the slices of the same
+    atoms in the potential's own sites. The translated atoms of
+    `get_transformed_atoms()` are not in that frame."""
     from abtem.inelastic.core_loss import _extract_scattering_sites
 
-    atoms = bulk("Si", cubic=True) * (2, 2, 2)
-    potential = abtem.Potential(atoms, gpts=32, slice_thickness=2.0)
+    atoms = bulk("Si", cubic=True) * (1, 1, 2)
+    atoms.set_tags(range(len(atoms)))
+    potential = abtem.Potential(atoms, gpts=32, slice_thickness=2.0, plane=plane)
+    assert potential.z_shift > 0.5
 
-    own = _extract_scattering_sites(potential, None)
-    given = _extract_scattering_sites(potential, atoms)
+    own = _slice_of_each_atom(_extract_scattering_sites(potential, None))
+    placed = potential.get_transformed_atoms(translate=False)
+    given = _slice_of_each_atom(_extract_scattering_sites(potential, placed))
+    translated = potential.get_transformed_atoms()
+    twice = _slice_of_each_atom(_extract_scattering_sites(potential, translated))
 
-    assert [len(given[i]) for i in range(len(given))] == [
-        len(own[i]) for i in range(len(own))
-    ]
+    assert len(own) == len(atoms)
+    assert given == own
+    assert twice != own
+    if plane == "xy":
+        by_hand = _slice_of_each_atom(_extract_scattering_sites(potential, atoms))
+        assert by_hand == own
+        assert placed.positions == pytest.approx(atoms.positions)
+    z_translation = translated.positions[:, 2] - placed.positions[:, 2]
+    expected = potential.z_shift % atoms.cell[2, 2]
+    assert np.allclose(z_translation % placed.cell[2, 2], expected)
+
+
+def test_a_crystal_potential_has_the_translation_of_its_unit():
+    unit = abtem.Potential(bulk("Si", cubic=True), gpts=32, slice_thickness=2.0)
+
+    crystal = abtem.CrystalPotential(unit, (1, 1, 3))
+
+    assert unit.z_shift > 0
+    assert crystal.z_shift == unit.z_shift

@@ -27,6 +27,12 @@ from abtem.core.utils import (
 # misplaced atom or a wrong cell height does.
 FACE_SLICE_WARNING_DISTANCE = 2.0
 
+# How far [Å] the atomic planes of a periodic crystal are kept from the cell faces
+# when the slicing translates the atoms along z (see `commensurate_slicing`): about
+# five standard deviations of a thermal displacement of 0.1 Å, so that frozen phonons
+# do not displace an atom out of the cell and wrap it to the other end.
+FACE_CLEARANCE = 0.5
+
 
 def crystal_slice_thicknesses(atoms: Atoms, tolerance: float = 0.2) -> np.ndarray:
     """
@@ -205,10 +211,10 @@ def _thicknesses(
 
 def _lattice_steps(
     planes: np.ndarray, cell_z: float, target_thickness: float
-) -> tuple[float, float] | None:
+) -> tuple[float, float, float] | None:
     """
-    The base step s and the slice width of planes that lie on a lattice along z, or
-    None when they do not.
+    The lattice step d, the base step s and the slice width of planes that lie on a
+    lattice along z, or None when they do not.
 
     With a lattice step d between planes, the base step is s = d if d fits the target
     and else d divided into the fewest equal parts that fit. The slice width is as
@@ -230,39 +236,63 @@ def _lattice_steps(
     q = 1 if d <= limit else safe_ceiling_int(d / target_thickness)
     s = d / q
     m = max(1, int(limit // s))
-    return s, m * s
+    return d, s, m * s
 
 
 def _frame_shift(planes: np.ndarray, cell_z: float, target_thickness: float) -> float:
     """
-    The translation along z [Å] that gives every plane of a crystal that is periodic
-    along z a slice as thick as the others, or zero when no plane is cut by a cell
-    face.
+    The translation along z [Å] of the planes of a crystal that is periodic along z
+    that leaves no plane in a slice that a cell face cuts short, with every plane at
+    least `FACE_CLEARANCE` from the faces where the planes are that far apart, or
+    zero when they already are.
 
-    A plane is cut when it lies in the slice that the face cuts short: for planes on a
-    lattice, when the first plane is less than half a base step above the face; for
-    other planes, whenever the first and last plane are not symmetric about the cell
-    faces. The translation puts the limit that lies half a base step before the
-    first plane, or the midpoint between the last plane and the periodic image of the
-    first one, on the entrance face.
+    Planes on a lattice (step d, base step s = d / q) are put in the middle of a base
+    step, at (k + 1/2) s from the face, in the step k that is nearest to where the
+    plane already is among those with the clearance (or the farthest from the faces,
+    when none has it): the translation is at most half a base step unless the
+    clearance needs more. The limits then fall on the faces. Other planes are
+    translated by the least that puts the first plane no closer to the face than half
+    a slice, or `FACE_CLEARANCE`, and the gap to the last plane's image no wider than
+    the planes need: when that gap is narrower than a slice the face is put midway
+    in it.
     """
     if len(planes) == 0:
         return 0.0
 
     steps = _lattice_steps(planes, cell_z, target_thickness)
     if steps is not None:
-        s = steps[0]
-        # The position of the first plane in its base step. A plane a rounding error
-        # below the face is on it.
-        offset = float(planes[0]) % s
-        if s - offset < 1e-9:
-            offset = 0.0
-        if offset >= s / 2 - 1e-9:
-            return 0.0
-        return s / 2 - offset
+        return _lattice_frame_shift(float(planes[0]), *steps[:2])
 
-    shift = (cell_z - float(planes[-1]) - float(planes[0])) / 2
+    # The planes as they are in the cell (`_planes` puts those just below the exit face
+    # just below the entrance face), the gap from the last across the cell face to the
+    # image of the first, and how far the first is from the entrance face.
+    z = np.sort(planes % cell_z)
+    first = float(z[0])
+    gap = cell_z - float(z[-1]) + first
+    clearance = min(max(min(target_thickness, gap) / 2, FACE_CLEARANCE), gap / 2)
+    shift = min(max(first, clearance), gap - clearance) - first
     return shift if abs(shift) > 1e-9 else 0.0
+
+
+def _lattice_frame_shift(first: float, d: float, s: float) -> float:
+    """The translation of planes at `first` + j d, a lattice of step d and base step
+    s, into the middle of a base step; see `_frame_shift`."""
+    q = int(round(d / s))
+    offset = first % d
+    if d - offset < 1e-9:
+        offset = 0.0
+    centres = (np.arange(q) + 0.5) * s
+    clearances = np.minimum(centres, d - centres)
+    required = min(max(s / 2, FACE_CLEARANCE), d / 2)
+    allowed = clearances >= required - 1e-9
+    if not allowed.any():
+        allowed = clearances >= clearances.max() - 1e-9
+    # Where the plane is already, taking the lattice as periodic.
+    moves = centres - offset
+    moves -= d * np.round(moves / d)
+    moves = np.where(allowed, moves, np.inf)
+    move = float(moves[np.argmin(np.abs(moves))])
+    return move if abs(move) > 1e-9 else 0.0
 
 
 def _lattice_pieces(
@@ -281,7 +311,7 @@ def _lattice_pieces(
     steps = _lattice_steps(planes, cell_z, target_thickness)
     if steps is None:
         return None
-    s, width = steps
+    _, s, width = steps
 
     # First limit: half a base step off the lattice, within the first base step.
     first = (planes[0] + s / 2) % s

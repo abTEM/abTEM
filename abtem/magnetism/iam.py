@@ -745,9 +745,10 @@ class MagneticField(_FieldBuilderFromAtoms, BaseMagneticField):
     """
     The magnetic field of a set of atoms in the independent atom model.
 
-    `gpts`, `sampling`, `slice_thickness`, `num_slices`, `commensurate` and `z_shift` choose
-    the grid and the slices as for `abtem.Potential`, so a `Potential` given the
-    same atoms and the same arguments has the same grid and slices.
+    `gpts`, `sampling`, `slice_thickness`, `num_slices`, `commensurate` and
+    `z_shift` choose the grid, the slices and the translation of the atoms along z as
+    for `abtem.Potential`, so a `Potential` given the same atoms and the same
+    arguments has the same grid, slices and translation.
     """
 
     _exclude_from_copy = ("parametrization",)
@@ -799,9 +800,10 @@ class VectorPotential(_FieldBuilderFromAtoms, BaseVectorPotential):
     """
     The magnetic vector potential of a set of atoms in the independent atom model.
 
-    `gpts`, `sampling`, `slice_thickness`, `num_slices`, `commensurate` and `z_shift` choose
-    the grid and the slices as for `abtem.Potential`, so a `Potential` given the
-    same atoms and the same arguments has the same grid and slices.
+    `gpts`, `sampling`, `slice_thickness`, `num_slices`, `commensurate` and
+    `z_shift` choose the grid, the slices and the translation of the atoms along z as
+    for `abtem.Potential`, so a `Potential` given the same atoms and the same
+    arguments has the same grid, slices and translation.
     """
 
     _exclude_from_copy = ("parametrization",)

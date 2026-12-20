@@ -1462,25 +1462,41 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
         The translation along z [Å] that the potential applies to its atoms, after
         they are placed in its box and before they are sliced, wrapping them (the
         atoms are periodic along z). By default the commensurate slicing chooses it
-        so that no atomic plane is cut by the entrance face: a periodic crystal whose
-        first plane lies less than half a slice step below the face is moved until
-        its planes lie in the middle of whole slices (see
-        `abtem.slicing.commensurate_slicing`). It is zero when the slicing is given,
-        or the atoms are not periodic along z.
+        so that no atomic plane is in a slice that the entrance or exit face cuts
+        short (see `abtem.slicing.commensurate_slicing`): planes on a lattice go to
+        the middle of a base step, and other planes are moved the least that keeps
+        the first one at least half a slice (and not less than 0.5 Å) from the
+        face, which leaves a slab with vacuum where it is unless a plane is near a
+        face. It is zero when the slicing is given, or the atoms are not periodic
+        along z.
+
+        The potential's atoms, `get_transformed_atoms()`, are translated by it, and
+        go with `slice_thickness`. Explicit scattering sites of the core-loss
+        simulations are given in the frame of `get_transformed_atoms(translate=False)`,
+        which is the given atoms placed in the box (the given atoms for the default
+        plane, box and origin), and are translated by it as well.
         """
         return self._z_shift
 
-    def get_transformed_atoms(self):
+    def get_transformed_atoms(self, translate: bool = True):
         """
         The atoms used in the multislice algorithm, transformed to the given plane,
         origin and box.
+
+        Parameters
+        ----------
+        translate : bool, optional
+            If True (default), the atoms are translated along z by `z_shift`, as the
+            potential slices them, so they go with `slice_thickness`. If False,
+            they are as the given atoms are placed in the box, which is the frame
+            in which explicit scattering sites are given (see `z_shift`).
 
         Returns
         -------
         transformed_atoms : Atoms
             Transformed atoms.
         """
-        atoms = self._transform_atoms()[0]
+        atoms = self._transform_atoms(translate=translate)[0]
         atoms.arrays.pop(SOURCE_INDEX, None)
         return atoms
 
@@ -1503,18 +1519,21 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
 
         return (margin, margin, margin)
 
-    def _transform_atoms(self) -> tuple[Atoms, bool, np.ndarray]:
+    def _transform_atoms(
+        self, translate: bool = True
+    ) -> tuple[Atoms, bool, np.ndarray]:
         """The atoms as `_place_atoms` places them, translated along z by the
-        `z_shift` of a periodic potential."""
-        atoms, is_cut, frame = self._place_atoms()
+        `z_shift` unless `translate` is False."""
+        z_shift = self._z_shift if translate else 0.0
+        atoms, is_cut, frame = self._place_atoms(z_shift)
         # Atoms cut out of the repeated structure are cut at the translated origin
         # instead (see `_place_atoms`): the atoms beyond a face are kept, and not
         # wrapped.
-        if self._z_shift != 0.0 and not is_cut:
-            _translate_along_z(atoms, self._z_shift)
+        if z_shift != 0.0 and not is_cut:
+            _translate_along_z(atoms, z_shift)
         return atoms, is_cut, frame
 
-    def _place_atoms(self) -> tuple[Atoms, bool, np.ndarray]:
+    def _place_atoms(self, z_shift: float = 0.0) -> tuple[Atoms, bool, np.ndarray]:
         """The transformed atoms; whether they were cut out of a larger
         repeated structure, in which case they already carry the integrator's
         margin and must not be padded again; and the linear map from the
@@ -1575,7 +1594,7 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
                 # the other way in the atoms' frame, where its z axis is the third
                 # column of the frame (a rotation, as a cut cell is not strained).
                 origin = np.asarray(self.origin, dtype=float) - (
-                    self._z_shift * plane_frame[:, 2]
+                    z_shift * plane_frame[:, 2]
                 )
                 atoms = cut_cell(
                     atoms,
@@ -2097,13 +2116,16 @@ class Potential(_FieldBuilderFromAtoms, BasePotential):
     z_shift : float, optional
         Translation of the atoms along z [Å], applied after they are placed in the
         box, wrapping them into it; the atoms have to be periodic along z. If not
-        given, the commensurate slicing chooses it: it is zero unless the first
-        atomic plane lies less than half a base step below the entrance face (every
-        ASE `bulk` crystal has one at z = 0), where the face would cut the plane
-        and it would act closer to the next plane than their spacing. The atoms are
-        then moved until every plane lies in the middle of a whole slice (see
-        `abtem.slicing.commensurate_slicing`). A given `slice_thickness` sequence,
-        `num_slices` and `commensurate=False` leave it at zero.
+        given, the commensurate slicing chooses it, so that no atomic plane is in a
+        slice that the entrance or exit face cuts short, and none is within 0.5 Å of
+        a face where the planes are that far apart (see
+        `abtem.slicing.commensurate_slicing`). Every ASE `bulk` crystal has a plane
+        on the entrance face, which the face would cut, so that plane would act
+        closer to the next plane than their spacing and, under frozen phonons, half
+        of its atoms would be wrapped to the exit. The potential's atoms are the
+        translated ones (`get_transformed_atoms`); the atoms given are unchanged. A
+        given `slice_thickness` sequence, `num_slices` and `commensurate=False`
+        leave it at zero, and `z_shift=0.0` gives the slicing of abTEM 1.1.
     """
 
     _exclude_from_copy = ("parametrization", "projection")
@@ -3336,6 +3358,12 @@ class CrystalPotential(_PotentialBuilder):
     @property
     def potential_unit(self) -> BasePotential:
         return self._potential_unit
+
+    @property
+    def z_shift(self) -> float:
+        """The translation along z [Å] that the potential unit applied to its atoms
+        (see `Potential.z_shift`), zero for a unit that is not built from atoms."""
+        return float(getattr(self._potential_unit, "z_shift", 0.0))
 
     @property
     def gpts(self) -> tuple[int, int] | None:
