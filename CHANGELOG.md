@@ -76,9 +76,10 @@ Bugfixes:
   chunk, and `"auto"` as many as the memory budget or `potential.slice-chunk-size` allows for the members of one
   chunk. The default `None` keeps one chunk, as before. Each chunk repeats the setup of the potential for its
   members, so small chunks cost build time, and a lazy multislice joins the chunks of a lazily built potential into
-  one array, as it does a single chunk, so chunking saves no memory there. A `max_batch`, or a `chunk_size` of `generate_chunked_slices`, that is
-  not a positive integer or `"auto"` raises a `ValueError` for `Potential` and the other builders that share this code;
-  the `generate_chunked_slices` of `CrystalPotential` and `PotentialArray` chunk in their own code, without the check ([PR #745](https://github.com/abTEM/abTEM/pull/745))
+  one array, as it does a single chunk, so chunking saves no memory there. A `max_batch` of any build (an eager one
+  too), a `chunk_size` of any `generate_chunked_slices` and a `potential_chunk_size` of a multislice (which a
+  phase-scrambled crystal does not read) that is not a positive integer or `"auto"` (`None` also for `max_batch`)
+  raises a `ValueError` naming it; `chunk_size=0` of a `CrystalPotential` raised a `ZeroDivisionError` ([PR #745](https://github.com/abTEM/abTEM/pull/745))
 
 Performance:
 
