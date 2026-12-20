@@ -53,7 +53,8 @@ def _nominal_bytes(p) -> int:
             compare_as="default",
             requires=has_fourier_multislice,
         ),
-        "eager": Variant(lazy=False),
+        # Eager holds every scan position at once; README.md, GPU memory.
+        "eager": Variant(lazy=False, tiers=("quick", "standard")),
         "auto": Variant(max_batch="auto", chunk=None, flag=False),
     },
     outputs=("bf", "adf", "segmented"),

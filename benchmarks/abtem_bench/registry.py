@@ -77,7 +77,8 @@ class Variant:
     compared to ``x`` on a reference. ``flag=False`` keeps speed and memory
     ratios in the report but never flags them (used for ``auto`` sizing).
     ``requires`` has the meaning of ``Case.requires``, for this variant alone:
-    a ref where it is false records the variant ``UNSUPPORTED``.
+    a ref where it is false records the variant ``UNSUPPORTED``. ``tiers``
+    names the tiers the variant exists in; ``None`` means every tier.
     """
 
     def __init__(
@@ -86,9 +87,11 @@ class Variant:
         compare_as: str | None = None,
         flag: bool = True,
         requires: Callable[[Any], bool] | None = None,
+        tiers: Iterable[str] | None = None,
         **params: Any,
     ):
         self.compare_as = compare_as
+        self.tiers = None if tiers is None else tuple(tiers)
         self.flag = flag
         self.requires = requires
         self.params: dict[str, Any] = dict(params)
@@ -175,7 +178,9 @@ class Case:
             if device not in t.devices:
                 continue
             out.append(CaseId(self.name, DEFAULT_VARIANT, tier, device))
-            for v in self.variants:
+            for v, var in self.variants.items():
+                if var.tiers is not None and tier not in var.tiers:
+                    continue
                 out.append(CaseId(self.name, v, tier, device))
         return out
 
@@ -213,6 +218,11 @@ def case(
     if DEFAULT_VARIANT in variants:
         raise CaseDefinitionError(f"case {name}: 'default' is implicit, not a variant")
     for v, var in variants.items():
+        if var.tiers is not None and not set(var.tiers) <= set(TIER_NAMES):
+            raise CaseDefinitionError(
+                f"case {name}: variant {v} names tiers {var.tiers},"
+                f" not all of {TIER_NAMES}"
+            )
         if (
             var.compare_as is not None
             and var.compare_as != DEFAULT_VARIANT

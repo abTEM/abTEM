@@ -103,6 +103,36 @@ def test_standard_stem_is_timed_cold_only_on_cpu_alone():
     assert c.warmup_for("quick", "cpu") == "cold_and_warm"
 
 
+def test_a_variant_exists_only_in_the_tiers_it_names(clean_registry):
+    @case(
+        "demo.tiered",
+        tiers=_tiers(),
+        variants={"eager": Variant(lazy=False, tiers=("quick",))},
+    )
+    def demo(p, device):
+        return lambda: None
+
+    c = clean_registry["demo.tiered"]
+    assert [str(i) for i in c.ids("quick", ("cpu",))] == [
+        "demo.tiered@quick/cpu",
+        "demo.tiered[eager]@quick/cpu",
+    ]
+    assert [str(i) for i in c.ids("large", ("gpu",))] == ["demo.tiered@large/gpu"]
+    with pytest.raises(CaseDefinitionError, match="names tiers"):
+        case(
+            "demo.badtier",
+            tiers=_tiers(),
+            variants={"x": Variant(tiers=("huge",))},
+        )(lambda p, d: None)
+
+
+def test_eager_stem_is_left_out_of_the_large_tier():
+    c = registry.load_cases()["stem.multidetector"]
+    large = [i.variant for i in c.ids("large", ("gpu",))]
+    assert "eager" not in large and "auto" in large
+    assert "eager" in [i.variant for i in c.ids("standard", ("gpu",))]
+
+
 def test_validate_sources_rejects_sampling_keyword_but_not_prose(tmp_path):
     good = tmp_path / "good.py"
     good.write_text(
