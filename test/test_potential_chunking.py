@@ -714,6 +714,10 @@ class TestEnsembleChunksShareTheirMembers:
         )
 
 
+_BUILD_ENTRIES = ("lazy_build", "eager_build")
+_CHUNKER_ENTRIES = ("Potential", "CrystalPotential", "PotentialArray")
+
+
 class TestLazyBuildChunksAlongSlices:
     """A lazy build puts ``max_batch`` slices in a dask chunk, along the slice axis,
     and the chunks compute to the eager build."""
@@ -919,22 +923,133 @@ class TestLazyBuildChunksAlongSlices:
         "entry, bad",
         [
             (entry, bad)
-            for bad in (0, -1, 2.5, "fast", "AUTO")
-            for entry in ("build", "generate_chunked_slices")
+            for bad in (0, -1, 2.5, "fast", "AUTO", True, False)
+            for entry in _BUILD_ENTRIES + _CHUNKER_ENTRIES
         ]
-        + [("generate_chunked_slices", None)],
+        + [(entry, None) for entry in _CHUNKER_ENTRIES],
         ids=lambda value: repr(value) if not isinstance(value, str) else value,
     )
     def test_a_wrong_chunk_size_names_the_value(self, entry, bad):
-        """Only the lowercase ``"auto"`` is a size. ``None`` is one of a lazy build
+        """Only a positive integer and the lowercase ``"auto"`` are sizes, by every
+        build and every ``generate_chunked_slices``. ``None`` is a size of a build
         only."""
         potential = self._potential("cpu")
+        crystal = CrystalPotential(
+            Potential(si_cubic_atoms(), gpts=(16, 16), slice_thickness=2.0),
+            repetitions=(1, 1, 2),
+        )
+        chunkers = {
+            "lazy_build": lambda: potential.build(lazy=True, max_batch=bad),
+            "eager_build": lambda: potential.build(lazy=False, max_batch=bad),
+            "Potential": lambda: potential.generate_chunked_slices(chunk_size=bad),
+            "CrystalPotential": lambda: crystal.generate_chunked_slices(chunk_size=bad),
+            "PotentialArray": lambda: potential.build(
+                lazy=False
+            ).generate_chunked_slices(chunk_size=bad),
+        }
 
         with pytest.raises(ValueError, match=re.escape(repr(bad))):
-            if entry == "build":
-                potential.build(lazy=True, max_batch=bad)
-            else:
-                list(potential.generate_chunked_slices(chunk_size=bad))
+            result = chunkers[entry]()
+            if entry in _CHUNKER_ENTRIES:
+                list(result)
+
+    @pytest.mark.parametrize(
+        "kind", ["Potential", "CrystalPotential", "PotentialArray"]
+    )
+    def test_multislice_refuses_a_wrong_potential_chunk_size(self, kind):
+        unit = Potential(si_cubic_atoms(), gpts=(16, 16), slice_thickness=2.0)
+        potential = {
+            "Potential": unit,
+            "CrystalPotential": CrystalPotential(unit, repetitions=(1, 1, 2)),
+            "PotentialArray": unit.build(lazy=False),
+        }[kind]
+        waves = PlaneWave(energy=100e3, gpts=(16, 16), extent=potential.extent)
+
+        with pytest.raises(ValueError, match="got 0"):
+            waves.multislice(potential, potential_chunk_size=0, lazy=False)
+
+    @devices
+    def test_a_frozen_phonon_crystal_is_chunked_like_it_is_built(self, device):
+        """Mosaic of 4 members drawn at random over the 4 lateral tiles; the
+        chunks equal the eager build exactly. The chunks assertion fails on dev; the
+        equality is a guard of the chunked build."""
+        crystal = _frozen_phonon_crystal(
+            4, (2, 2, 2), device=device, seeds=(5,), mixing="random"
+        )
+        assert len(crystal) == 8
+        eager = crystal.build(lazy=False)
+
+        built = crystal.build(lazy=True, max_batch=3)
+
+        assert built.array.chunks[-3] == (2, 3, 3)
+        np.testing.assert_array_equal(
+            asnumpy(built.compute().array), asnumpy(eager.array)
+        )
+
+    @devices
+    def test_frozen_phonons_with_exit_planes_are_chunked_like_they_are_built(
+        self, device
+    ):
+        """The chunks assertion fails on dev; the values, exit planes and ensemble
+        shape are guards of the chunked build."""
+        potential = Potential(
+            FrozenPhonons(bulk("Si", cubic=True) * (1, 1, 3), 3, sigmas=0.05, seed=3),
+            gpts=(16, 16),
+            slice_thickness=2.0,
+            exit_planes=(2, 7, 12),
+            device=device,
+        )
+        assert len(potential) == 13
+        eager = potential.build(lazy=False)
+
+        built = potential.build(lazy=True, max_batch=4)
+
+        assert built.array.chunks[-3] == (3, 3, 3, 4)
+        assert built.exit_planes == eager.exit_planes == (2, 7, 12)
+        assert built.ensemble_shape == eager.ensemble_shape == (3,)
+        np.testing.assert_array_equal(
+            asnumpy(built.compute().array), asnumpy(eager.array)
+        )
+
+    @staticmethod
+    def _chunked_and_eager_array(device):
+        atoms = ase.Atoms("Si", positions=[(2.0, 2.0, 1.0)], cell=(4, 4, 3), pbc=True)
+        potential = Potential(atoms, gpts=32, slice_thickness=1.0, device=device)
+        chunked = potential.build(lazy=True, max_batch=2)
+        assert len(chunked.array.chunks[0]) == 2
+        return chunked, potential.build(lazy=False)
+
+    @devices
+    def test_a_chunked_potential_array_gives_the_prism_s_matrix_of_the_eager_one(
+        self, device
+    ):
+        """Chunks assertion in the helper fails on dev; the equality is a guard."""
+        chunked, eager = self._chunked_and_eager_array(device)
+
+        def run(potential):
+            s_matrix = abtem.SMatrix(
+                energy=100e3, semiangle_cutoff=20, potential=potential, interpolation=2
+            )
+            return asnumpy(s_matrix.build(lazy=True).compute().array)
+
+        np.testing.assert_array_equal(run(chunked), run(eager))
+
+    @devices
+    def test_a_chunked_potential_array_gives_the_real_space_exit_wave_of_the_eager_one(
+        self, device
+    ):
+        """Chunks assertion in the helper fails on dev; the equality is a guard."""
+        chunked, eager = self._chunked_and_eager_array(device)
+        waves = PlaneWave(energy=100e3, gpts=32, extent=4.0, device=device)
+
+        def run(potential):
+            return asnumpy(
+                waves.multislice(potential, algorithm=RealSpaceMultislice(), lazy=True)
+                .compute()
+                .array
+            )
+
+        np.testing.assert_array_equal(run(chunked), run(eager))
 
 
 class TestCrystalPotentialChunking:

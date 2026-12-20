@@ -6,6 +6,7 @@ import itertools
 import warnings
 from functools import reduce
 from itertools import accumulate
+from numbers import Integral
 from operator import mul
 from typing import Generator, Optional, TypeGuard, Union
 
@@ -463,6 +464,32 @@ def _effective_free_gpu_memory() -> int | None:
     # cuFFT plan cache eviction), making free_mem higher than the
     # live-data picture suggests.
     return min(free_mem + pool.free_bytes(), total_mem - pool.used_bytes())
+
+
+def validate_slice_chunk_size(chunk_size: int | str) -> int | str:
+    """
+    Check the number of potential slices in a chunk: a positive integer, or
+    ``"auto"`` for the size ``estimate_potential_chunk_size`` gives.
+
+    Raises
+    ------
+    ValueError
+        For anything else, a bool and ``"AUTO"`` included.
+    """
+    if isinstance(chunk_size, str) and chunk_size == "auto":
+        return chunk_size
+
+    if (
+        isinstance(chunk_size, Integral)
+        and not isinstance(chunk_size, bool)
+        and chunk_size > 0
+    ):
+        return chunk_size
+
+    raise ValueError(
+        "the number of slices in a chunk must be a positive integer or "
+        f"'auto', got {chunk_size!r}"
+    )
 
 
 def estimate_potential_chunk_size(

@@ -7,7 +7,7 @@ import warnings
 from abc import ABCMeta, abstractmethod
 from contextlib import contextmanager, nullcontext
 from functools import partial, reduce
-from numbers import Integral, Number
+from numbers import Number
 from operator import mul
 from typing import TYPE_CHECKING, NamedTuple, Optional, Sequence, Type
 
@@ -45,7 +45,13 @@ from abtem.core.axes import (
     _find_axes_type,
 )
 from abtem.core.backend import get_array_module, validate_device
-from abtem.core.chunks import Chunks, chunk_ranges, generate_chunks, validate_chunks
+from abtem.core.chunks import (
+    Chunks,
+    chunk_ranges,
+    generate_chunks,
+    validate_chunks,
+    validate_slice_chunk_size,
+)
 from abtem.core.complex import complex_exponential, complex_exponential_scaled
 from abtem.core.energy import Accelerator, HasAcceleratorMixin, energy2sigma
 from abtem.core.ensemble import Ensemble, _wrap_with_array, unpack_blockwise_args
@@ -984,7 +990,7 @@ class _FieldBuilder(BaseField):
             potential and core-correction interpolators again. Small chunks
             therefore cost build time. A lazy multislice joins the chunks of a
             lazily built potential into one array, as it does a single chunk, so
-            chunking saves no memory there. Not used by an eager build.
+            chunking saves no memory there. An eager build checks it, and does not use it.
         lazy : bool, optional
             If True, create the wave functions lazily, otherwise, calculate instantly.
             If None, this defaults to the value set in the configuration file.
@@ -995,6 +1001,9 @@ class _FieldBuilder(BaseField):
             The built potential as an array.
         """
         lazy = validate_lazy(lazy)
+
+        if max_batch is not None:
+            validate_slice_chunk_size(max_batch)
 
         self.grid.check_is_defined()
 
@@ -1114,20 +1123,15 @@ class _FieldBuilder(BaseField):
 
         ``chunk_size`` is a positive integer or ``"auto"``, which sizes a chunk by the
         memory budget, pricing a slice of the ensemble ``ensemble_shape`` that the
-        chunk holds. Anything else raises a ValueError."""
+        chunk holds (see `validate_slice_chunk_size`)."""
         from abtem.core.chunks import (
             estimate_potential_chunk_size,
             generate_chunks,
         )
 
-        if isinstance(chunk_size, str) and chunk_size == "auto":
+        if validate_slice_chunk_size(chunk_size) == "auto":
             chunk_size = estimate_potential_chunk_size(
                 ensemble_shape + self.base_shape[1:], self.device
-            )
-        elif not (isinstance(chunk_size, Integral) and chunk_size > 0):
-            raise ValueError(
-                "the number of slices in a chunk must be a positive integer or "
-                f"'auto', got {chunk_size!r}"
             )
 
         # Cap so the whole range is one chunk when it fits in the budget,
@@ -2286,7 +2290,7 @@ class FieldArray(BaseField, ArrayObject):
 
         first_slice, last_slice = self._slice_range(first_slice, last_slice)
 
-        if chunk_size == "auto":
+        if validate_slice_chunk_size(chunk_size) == "auto":
             chunk_size = estimate_potential_chunk_size(
                 self.base_shape[1:], self.device
             )
@@ -3274,7 +3278,7 @@ class CrystalPotential(_PotentialBuilder):
             Index of the last slice of the generated potential
         max_batch : int, str or None, optional
             The number of slices in a dask chunk along the slice axis of a lazy
-            build. See :meth:`.Potential.build`. Not used by an eager build.
+            build. See :meth:`.Potential.build`. An eager build checks it, and does not use it.
         lazy : bool, optional
             If True, create the wave functions lazily, otherwise, calculate instantly.
             If None, this defaults to the value set in the configuration file.
@@ -4301,7 +4305,7 @@ class CrystalPotential(_PotentialBuilder):
 
         first_slice, last_slice = self._slice_range(first_slice, last_slice)
 
-        if chunk_size == "auto":
+        if validate_slice_chunk_size(chunk_size) == "auto":
             chunk_size = estimate_potential_chunk_size(self.gpts, self.device)
         chunk_size = min(chunk_size, last_slice - first_slice)
 
