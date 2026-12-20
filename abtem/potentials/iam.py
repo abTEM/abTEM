@@ -296,12 +296,16 @@ class BaseField(Ensemble, HasGrid2DMixin, EqualityMixin, CopyMixin, metaclass=AB
         projection_axis: str = "y",
         depth: Optional[float] = None,
     ) -> Images:
-        """Create a depth profile by projecting the potential along a spatial axis.
+        """Create a depth profile by integrating the potential along a spatial axis.
+
+        The values of each slice are summed along the axis and multiplied by its
+        sampling, so they do not depend on the sampling. The units of the profile are
+        those of the potential times Å, e.g. V·Å² for a projected potential.
 
         Parameters
         ----------
         projection_axis : str
-            Spatial axis to project (sum) along. ``"y"`` (default) produces an
+            Spatial axis to integrate along. ``"y"`` (default) produces an
             x–z cross-section; ``"x"`` produces a y–z cross-section.
         depth : float, optional
             If given, project only over a finite slab of this thickness [Å],
@@ -344,7 +348,7 @@ class BaseField(Ensemble, HasGrid2DMixin, EqualityMixin, CopyMixin, metaclass=AB
         Parameters
         ----------
         projection_axis : str
-            Spatial axis to project (sum) along. ``"y"`` (default) produces an
+            Spatial axis to integrate along. ``"y"`` (default) produces an
             x–z cross-section; ``"x"`` produces a y–z cross-section.
         depth : float, optional
             If given, project only over a finite slab of this thickness [Å],
@@ -488,6 +492,19 @@ class BasePotential(BaseField, metaclass=ABCMeta):
                 label="y", sampling=self.sampling[1], units="Å", endpoint=False
             ),
         ]
+
+
+def _units_times_length(units: Optional[str]) -> Optional[str]:
+    """The unit `units` multiplied by a length in Å: the unit of the integral of a
+    quantity in `units` along a spatial axis. ``"V·Å"`` becomes ``"V·Å²"``, ``"ÅT"``
+    ``"Å²T"`` and ``"Å²T"`` ``"Å³T"``. No units stay none."""
+    if units is None:
+        return None
+    if "Å²" in units:
+        return units.replace("Å²", "Å³", 1)
+    if "Å" in units:
+        return units.replace("Å", "Å²", 1)
+    return f"{units}·Å" if units else "Å"
 
 
 def validate_potential(
@@ -2381,12 +2398,16 @@ class FieldArray(BaseField, ArrayObject):
         projection_axis: str = "y",
         depth: Optional[float] = None,
     ) -> Images:
-        """Create a depth profile by projecting the potential along a spatial axis.
+        """Create a depth profile by integrating the potential along a spatial axis.
+
+        The values of each slice are summed along the axis and multiplied by its
+        sampling, so they do not depend on the sampling. The units of the profile are
+        those of the potential times Å, e.g. V·Å² for a projected potential.
 
         Parameters
         ----------
         projection_axis : str
-            Spatial axis to project (sum) along. ``"y"`` (default) produces an
+            Spatial axis to integrate along. ``"y"`` (default) produces an
             x–z cross-section; ``"x"`` produces a y–z cross-section.
         depth : float, optional
             If given, project only over a finite slab of this thickness [Å],
@@ -2426,7 +2447,12 @@ class FieldArray(BaseField, ArrayObject):
             slices[sum_axis] = slice(start, start + n)
             array = array[tuple(slices)]
 
-        array = array.sum(axis=sum_axis)
+        # an integral along the axis, in the units of the field times Å, not a sum of
+        # pixels, which grows as the sampling gets finer
+        integrated_sampling = (
+            self.sampling[1] if projection_axis == "y" else self.sampling[0]
+        )
+        array = array.sum(axis=sum_axis) * float(integrated_sampling)
 
         # the depth axis, the first base axis, goes last (the vector components of a
         # magnetic field or vector potential, between the depth and the spatial axis,
@@ -2443,6 +2469,8 @@ class FieldArray(BaseField, ArrayObject):
         z_sampling = z_extent / n_z if n_z > 0 else 1.0
 
         metadata = copy(self.metadata)
+        if "units" in metadata:
+            metadata["units"] = _units_times_length(metadata["units"])
 
         return Images(
             array,
@@ -2527,7 +2555,10 @@ class PotentialArray(BasePotential, FieldArray):
     ):
         if metadata is None:
             metadata = {}
-        metadata = {"label": "potential", "units": "eV / e", **metadata}
+        # Each slice holds the potential integrated along z over its thickness, so its
+        # unit is that of a potential times a length, the unit that multiplies the
+        # interaction parameter sigma [rad / (V·Å)] to give a phase.
+        metadata = {"label": "projected potential", "units": "V·Å", **metadata}
 
         super().__init__(
             array=array,
