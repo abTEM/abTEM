@@ -421,7 +421,7 @@ class GaussianProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         ValueError. Default is the Peng parametrization.
     cutoff_tolerance : float, optional
         The error tolerance used for deciding the radial cutoff distance of the
-        potential [eV / e]. Default is 1e-3.
+        potential [V]. Default is 1e-3.
 
     Notes
     -----
@@ -503,7 +503,7 @@ class GaussianProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
     @property
     def cutoff_tolerance(self):
         """The error tolerance used for deciding the radial cutoff distance of the
-        potential [eV / e]."""
+        potential [V]."""
         return self._cutoff_tolerance
 
     @property
@@ -1273,7 +1273,7 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         Default is 'lobato'.
     cutoff_tolerance : float, optional
         The error tolerance used for deciding the radial cutoff distance of the
-        potential [eV / e]. Default is 1e-3.
+        potential [V]. Default is 1e-3.
     taper : float, optional
         The fraction from the cutoff of the radial distance from the core where the
         atomic potential starts tapering
@@ -1343,7 +1343,7 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
     @property
     def cutoff_tolerance(self) -> float:
         """The error tolerance used for deciding the radial cutoff distance of the
-        potential [eV / e]."""
+        potential [V]."""
         return self._cutoff_tolerance
 
     @property

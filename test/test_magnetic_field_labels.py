@@ -73,7 +73,9 @@ def test_depth_profile_of_a_vector_field_keeps_its_components(
     profile = profile.compute() if lazy else profile
 
     summed = array.sum(axis=-1 if projection_axis == "y" else -2)  # (.., z, c, space)
-    expected = np.moveaxis(summed, -3, -1)
+    # an integral along the axis: the sum times the sampling along it
+    integrated = summed * built.sampling[1 if projection_axis == "y" else 0]
+    expected = np.moveaxis(integrated, -3, -1)
     assert expected.shape[-1] == 5 and expected.shape[-3] == 3
     np.testing.assert_allclose(
         to_host_array(profile.array),
@@ -99,3 +101,16 @@ def test_gpaw_fields_keep_the_labelled_component_axis_of_their_base_class(cls):
     assert inspect.getattr_static(builder, "base_axes_metadata") is (
         base.__dict__["base_axes_metadata"]
     )
+
+
+@pytest.mark.parametrize(
+    "cls, units, profile_units",
+    [(MagneticField, "ÅT", "Å²T"), (VectorPotential, "Å²T", "Å³T")],
+)
+def test_depth_profile_of_a_field_has_the_units_of_the_integral(
+    cls, units, profile_units
+):
+    built = cls(_iron_atoms(depth=5.0), gpts=(10, 12), num_slices=5).build()
+
+    assert built.metadata["units"] == units
+    assert built.depth_profile().metadata["units"] == profile_units
