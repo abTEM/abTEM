@@ -1,6 +1,7 @@
 """Tests verifying that potential chunking does not affect numerical results."""
 
 import gc
+import re
 import sys
 import types
 import warnings
@@ -39,6 +40,7 @@ from abtem.magnetism.iam import (
     VectorPotential,
     VectorPotentialArray,
 )
+from abtem.multislice import FourierMultislice, RealSpaceMultislice
 from abtem.potentials.iam import BasePotential, CrystalPotential, PotentialArray
 from abtem.prism.s_matrix import SMatrixArray
 
@@ -710,6 +712,229 @@ class TestEnsembleChunksShareTheirMembers:
             np.concatenate([asnumpy(c.array) for c in chunks], axis=-3),
             asnumpy(potential.build(lazy=False).array),
         )
+
+
+class TestLazyBuildChunksAlongSlices:
+    """A lazy build puts ``max_batch`` slices in a dask chunk, along the slice axis,
+    and the chunks compute to the eager build."""
+
+    @staticmethod
+    def _potential(device, phonons=None):
+        atoms = bulk("Si", cubic=True) * (1, 1, 5)
+        if phonons is not None:
+            atoms = FrozenPhonons(atoms, phonons, sigmas=0.05, seed=3)
+        # 21 slices, which none of the batch sizes below divides
+        return Potential(atoms, gpts=(32, 32), slice_thickness=2.0, device=device)
+
+    @devices
+    @pytest.mark.parametrize(
+        "max_batch, expected",
+        [
+            (1, (1,) * 21),
+            (4, (3, 3, 3, 4, 4, 4)),
+            (5, (4, 4, 4, 4, 5)),
+            pytest.param(21, (21,), id="21-guard"),
+            pytest.param(100, (21,), id="100-guard"),
+        ],
+    )
+    def test_max_batch_slices_per_chunk(self, device, max_batch, expected):
+        """The cases that put the whole range in one chunk (21 and 100) are guards:
+        they pass on dev, which ignores ``max_batch``."""
+        potential = self._potential(device)
+        assert len(potential) == 21
+
+        built = potential.build(lazy=True, max_batch=max_batch)
+
+        assert built.array.chunks == (expected, (32,), (32,))
+
+    @devices
+    def test_auto_follows_the_slice_chunk_size_configuration(self, device):
+        potential = self._potential(device)
+
+        with abtem.config.set({"potential.slice-chunk-size": 4}):
+            auto = potential.build(lazy=True, max_batch="auto")
+
+        assert auto.array.chunks[0] == (3, 3, 3, 4, 4, 4)
+
+    @devices
+    def test_the_default_is_one_chunk_and_asks_for_no_estimate(
+        self, device, monkeypatch
+    ):
+        """Guard: the default keeps the whole slice range in one chunk, whatever
+        ``potential.slice-chunk-size`` says, without estimating a chunk size."""
+
+        def estimate(*args, **kwargs):
+            raise AssertionError("the default build estimated a chunk size")
+
+        monkeypatch.setattr("abtem.core.chunks.estimate_potential_chunk_size", estimate)
+        potential = self._potential(device)
+
+        with abtem.config.set({"potential.slice-chunk-size": 4}):
+            default = potential.build(lazy=True)
+            crystal = CrystalPotential(potential, repetitions=(1, 1, 2)).build(
+                lazy=True
+            )
+
+        assert default.array.chunks[0] == (21,)
+        assert crystal.array.chunks[0] == (42,)
+
+    @devices
+    @pytest.mark.parametrize("phonons", [None, 3], ids=["plain", "frozen_phonons"])
+    @pytest.mark.parametrize(
+        "max_batch, num_chunks",
+        [(1, 21), (4, 6), pytest.param(100, 1, id="100-1-guard")],
+    )
+    def test_the_chunks_compute_to_the_eager_build(
+        self, device, phonons, max_batch, num_chunks
+    ):
+        """The case of one chunk (``max_batch=100``) is a guard: it passes on dev."""
+        potential = self._potential(device, phonons)
+        eager = potential.build(lazy=False)
+
+        built = potential.build(lazy=True, max_batch=max_batch)
+
+        # the ensemble axis keeps its chunks, the slice axis is chunked
+        whole = potential.build(lazy=True, max_batch=100)
+        assert built.array.chunks[:-3] == whole.array.chunks[:-3]
+        assert len(built.array.chunks[-3]) == num_chunks
+        assert built.exit_planes == eager.exit_planes
+        assert built.slice_thickness == eager.slice_thickness
+        assert built.ensemble_axes_metadata == eager.ensemble_axes_metadata
+        np.testing.assert_array_equal(
+            asnumpy(built.compute().array), asnumpy(eager.array)
+        )
+
+    def test_an_empty_range_is_one_empty_chunk(self):
+        """Guard: an empty slice range stays one empty chunk, as on dev."""
+        built = self._potential("cpu").build(2, 2, lazy=True)
+
+        assert built.array.chunks == ((0,), (32,), (32,))
+        assert built.compute().shape == (0, 32, 32)
+
+    @devices
+    @pytest.mark.parametrize(
+        "algorithm",
+        [FourierMultislice(), RealSpaceMultislice(expansion_scope="full")],
+        ids=["fourier", "realspace_full"],
+    )
+    def test_multislice_of_the_chunks_equals_multislice_of_the_eager_build(
+        self, device, algorithm
+    ):
+        """A lazily built potential in several slice chunks gives the exit waves of
+        the eager build, with an exit plane at the end of a chunk (2) and one inside
+        another (13). The chunks assertion fails on dev; the equality of the exit
+        waves is a guard, which passes there."""
+        atoms = bulk("Si", cubic=True) * (1, 1, 5)
+        potential = Potential(
+            atoms,
+            gpts=(32, 32),
+            slice_thickness=2.0,
+            exit_planes=(2, 13, 20),
+            device=device,
+        )
+        waves = PlaneWave(
+            energy=100e3, gpts=(32, 32), extent=potential.extent, device=device
+        )
+        expected = asnumpy(
+            waves.multislice(
+                potential.build(lazy=False), algorithm=algorithm, lazy=False
+            ).array
+        )
+
+        built = potential.build(lazy=True, max_batch=4)
+        assert built.array.chunks[0] == (3, 3, 3, 4, 4, 4)
+        result = asnumpy(
+            waves.multislice(built, algorithm=algorithm, lazy=True).compute().array
+        )
+
+        assert result.shape[0] == 3
+        np.testing.assert_allclose(
+            result, expected, rtol=0, atol=1e-6 * np.abs(expected).max()
+        )
+
+    @devices
+    @pytest.mark.parametrize("cls", [MagneticField, VectorPotential])
+    def test_a_field_with_components_is_chunked_along_its_slices(self, cls, device):
+        field = cls(
+            _fe_atoms_with_moments(), gpts=(16, 20), num_slices=4, device=device
+        )
+        eager = field.build(lazy=False)
+
+        built = field.build(lazy=True, max_batch=3)
+
+        assert built.array.chunks == ((2, 2), (3,), (16,), (20,))
+        np.testing.assert_array_equal(
+            asnumpy(built.compute().array), asnumpy(eager.array)
+        )
+
+    @devices
+    def test_a_crystal_is_chunked_along_its_slices(self, device):
+        unit = Potential(
+            si_cubic_atoms(), gpts=(32, 32), slice_thickness=2.0, device=device
+        )
+        crystal = CrystalPotential(unit, repetitions=(2, 2, 10))
+        assert len(crystal) == 50
+        eager = crystal.build(lazy=False)
+
+        built = crystal.build(lazy=True, max_batch=15)
+
+        assert built.array.chunks == ((12, 12, 13, 13), (64,), (64,))
+        np.testing.assert_array_equal(
+            asnumpy(built.compute().array), asnumpy(eager.array)
+        )
+
+        with abtem.config.set({"potential.slice-chunk-size": 20}):
+            auto = crystal.build(lazy=True, max_batch="auto")
+        assert auto.array.chunks[0] == (16, 17, 17)
+
+    def test_auto_prices_the_members_of_one_chunk(self, monkeypatch):
+        """A lazy chunk holds one member of an ensemble, which the size of "auto"
+        prices; ``generate_chunked_slices`` prices every member."""
+        shapes = []
+
+        def estimate(slice_shape, device="cpu", dtype=None):
+            shapes.append(tuple(slice_shape))
+            return max(1, 1300 // int(np.prod(slice_shape)))
+
+        monkeypatch.setattr("abtem.core.chunks.estimate_potential_chunk_size", estimate)
+        potential = Potential(
+            FrozenPhonons(bulk("Si", cubic=True) * (1, 1, 2), 3, sigmas=0.05, seed=3),
+            gpts=(16, 20),
+            slice_thickness=2.0,
+        )
+        assert len(potential) == 9
+
+        built = potential.build(lazy=True, max_batch="auto")
+
+        assert shapes == [(1, 16, 20)]
+        assert built.array.chunks == ((1, 1, 1), (3, 3, 3), (16,), (20,))
+
+        shapes.clear()
+        chunks = list(potential.generate_chunked_slices())
+
+        assert shapes == [(3, 16, 20)]
+        assert [len(chunk) for chunk in chunks] == [1] * 9
+
+    @pytest.mark.parametrize(
+        "entry, bad",
+        [
+            (entry, bad)
+            for bad in (0, -1, 2.5, "fast", "AUTO")
+            for entry in ("build", "generate_chunked_slices")
+        ]
+        + [("generate_chunked_slices", None)],
+        ids=lambda value: repr(value) if not isinstance(value, str) else value,
+    )
+    def test_a_wrong_chunk_size_names_the_value(self, entry, bad):
+        """Only the lowercase ``"auto"`` is a size. ``None`` is one of a lazy build
+        only."""
+        potential = self._potential("cpu")
+
+        with pytest.raises(ValueError, match=re.escape(repr(bad))):
+            if entry == "build":
+                potential.build(lazy=True, max_batch=bad)
+            else:
+                list(potential.generate_chunked_slices(chunk_size=bad))
 
 
 class TestCrystalPotentialChunking:

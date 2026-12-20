@@ -473,10 +473,12 @@ def estimate_potential_chunk_size(
     """
     Estimate the number of potential slices that fit in the memory budget.
 
-    ``build()`` places the entire slice dimension into a single dask chunk, so
-    the full potential must fit in memory at once. This function calculates how
-    many slices can be held simultaneously when the potential is instead built
-    in smaller chunks via ``generate_chunked_slices()``.
+    This function calculates how many slices can be held simultaneously in one
+    chunk of a potential built in chunks: a dask chunk along the slice axis of a
+    lazy ``build(max_batch="auto")``, and a chunk of ``generate_chunked_slices()``.
+    A lazy multislice joins the chunks of a lazily built potential into one array,
+    as it does a single chunk, so only ``generate_chunked_slices()`` bounds the
+    memory of a multislice.
 
     On GPU the per-slice cost accounts for CuPy memory pool fragmentation —
     the pool may hold large contiguous blocks for live arrays (waves, probes)

@@ -7,7 +7,7 @@ import warnings
 from abc import ABCMeta, abstractmethod
 from contextlib import contextmanager, nullcontext
 from functools import partial, reduce
-from numbers import Number
+from numbers import Integral, Number
 from operator import mul
 from typing import TYPE_CHECKING, NamedTuple, Optional, Sequence, Type
 
@@ -959,7 +959,7 @@ class _FieldBuilder(BaseField):
         self,
         first_slice: int = 0,
         last_slice: Optional[int] = None,
-        max_batch: int | str = 1,
+        max_batch: int | str | None = None,
         lazy: Optional[bool] = None,
         _members: Optional[list] = None,
     ) -> FieldArray:
@@ -972,8 +972,19 @@ class _FieldBuilder(BaseField):
             Index of the first slice of the generated potential.
         last_slice : int, optional
             Index of the last slice of the generated potential
-        max_batch : int or str, optional
-            Maximum number of slices to calculate in task. Default is 1.
+        max_batch : int, str or None, optional
+            The number of slices in a dask chunk along the slice axis of a lazy
+            build; one task builds a chunk. ``None`` (default) puts the whole slice
+            range in one chunk, an integer gives at most that many slices per chunk,
+            and ``"auto"`` the number that
+            ``abtem.core.chunks.estimate_potential_chunk_size`` gives for the members
+            of one ensemble chunk. Each chunk repeats the setup
+            of the potential for its members: a frozen-phonon member is made and its
+            atoms sliced again, and a ``GPAWPotential`` computes its valence
+            potential and core-correction interpolators again. Small chunks
+            therefore cost build time. A lazy multislice joins the chunks of a
+            lazily built potential into one array, as it does a single chunk, so
+            chunking saves no memory there. Not used by an eager build.
         lazy : bool, optional
             If True, create the wave functions lazily, otherwise, calculate instantly.
             If None, this defaults to the value set in the configuration file.
@@ -993,8 +1004,9 @@ class _FieldBuilder(BaseField):
             blocks = self.ensemble_blocks(self._default_ensemble_chunks)
 
             xp = get_array_module(self.device)
-            chunks = validate_chunks(self.ensemble_shape, self._default_ensemble_chunks)
-            chunks = chunks + (last_slice - first_slice,) + self.base_shape[1:]
+            ensemble_chunks = validate_chunks(
+                self.ensemble_shape, self._default_ensemble_chunks
+            )
 
             if self.ensemble_shape:
                 new_axis = tuple(
@@ -1008,15 +1020,31 @@ class _FieldBuilder(BaseField):
 
             # new_axis = (0, 1, 2) # This was causing problems with FrozenPhonons
 
-            array = da.map_blocks(
-                self._wrap_build_potential,
-                blocks,
-                new_axis=new_axis,
-                first_slice=first_slice,
-                last_slice=last_slice,
-                chunks=chunks,
-                meta=xp.array((), dtype=get_dtype(complex=False)),
-            )
+            if max_batch is None:
+                ranges = [(first_slice, last_slice)]
+            else:
+                # a task builds the members of one ensemble chunk; an empty range is
+                # one empty chunk
+                ranges = self._slice_chunk_ranges(
+                    first_slice,
+                    last_slice,
+                    max_batch,
+                    tuple(max(chunk) for chunk in ensemble_chunks),
+                ) or [(first_slice, last_slice)]
+
+            arrays = [
+                da.map_blocks(
+                    self._wrap_build_potential,
+                    blocks,
+                    new_axis=new_axis,
+                    first_slice=start,
+                    last_slice=stop,
+                    chunks=ensemble_chunks + (stop - start,) + self.base_shape[1:],
+                    meta=xp.array((), dtype=get_dtype(complex=False)),
+                )
+                for start, stop in ranges
+            ]
+            array = da.concatenate(arrays, axis=len(self.ensemble_shape))
 
         else:
             xp = get_array_module(self.device)
@@ -1074,6 +1102,45 @@ class _FieldBuilder(BaseField):
             first_slice=first_slice, last_slice=last_slice, lazy=False
         )
 
+    def _slice_chunk_ranges(
+        self,
+        first_slice: int,
+        last_slice: int,
+        chunk_size: int | str,
+        ensemble_shape: tuple[int, ...],
+    ) -> list[tuple[int, int]]:
+        """The ranges of slices that `generate_chunked_slices` builds as chunks, and
+        a lazy `build` makes dask chunks of, for a validated slice range.
+
+        ``chunk_size`` is a positive integer or ``"auto"``, which sizes a chunk by the
+        memory budget, pricing a slice of the ensemble ``ensemble_shape`` that the
+        chunk holds. Anything else raises a ValueError."""
+        from abtem.core.chunks import (
+            estimate_potential_chunk_size,
+            generate_chunks,
+        )
+
+        if isinstance(chunk_size, str) and chunk_size == "auto":
+            chunk_size = estimate_potential_chunk_size(
+                ensemble_shape + self.base_shape[1:], self.device
+            )
+        elif not (isinstance(chunk_size, Integral) and chunk_size > 0):
+            raise ValueError(
+                "the number of slices in a chunk must be a positive integer or "
+                f"'auto', got {chunk_size!r}"
+            )
+
+        # Cap so the whole range is one chunk when it fits in the budget,
+        # then distribute evenly so the last chunk is never smaller than
+        # necessary (equal_sized_chunks inside generate_chunks handles this).
+        chunk_size = min(chunk_size, last_slice - first_slice)
+
+        return list(
+            generate_chunks(
+                last_slice - first_slice, chunks=chunk_size, start=first_slice
+            )
+        )
+
     def generate_chunked_slices(
         self,
         first_slice: int = 0,
@@ -1087,7 +1154,7 @@ class _FieldBuilder(BaseField):
         lazy=False)``, so it has the sampling and ensemble axes of the built
         field. The caller discards a chunk after use, which bounds the memory
         (on a GPU, the VRAM) held at once to one chunk instead of the whole
-        slice axis of ``build()``. The GPAW magnetic builders compute their
+        potential that ``build()`` returns. The GPAW magnetic builders compute their
         field once, on the first chunk, and keep its slices for the others.
 
         Parameters
@@ -1110,29 +1177,14 @@ class _FieldBuilder(BaseField):
             builder builds (``PotentialArray`` for a potential), with exit planes
             counted from its first slice.
         """
-        from abtem.core.chunks import (
-            estimate_potential_chunk_size,
-            generate_chunks,
-        )
-
         first_slice, last_slice = self._slice_range(first_slice, last_slice)
-
-        if chunk_size == "auto":
-            # A chunk holds every member of the ensemble.
-            chunk_size = estimate_potential_chunk_size(
-                self.ensemble_shape + self.base_shape[1:], self.device
-            )
-
-        # Cap so the whole range is one chunk when it fits in the budget,
-        # then distribute evenly so the last chunk is never smaller than
-        # necessary (equal_sized_chunks inside generate_chunks handles this).
-        chunk_size = min(chunk_size, last_slice - first_slice)
 
         exit_plane_after = self._exit_plane_after
         build_chunk = self._chunk_builder()
 
-        for chunk_start, chunk_end in generate_chunks(
-            last_slice - first_slice, chunks=chunk_size, start=first_slice
+        # A chunk holds every member of the ensemble.
+        for chunk_start, chunk_end in self._slice_chunk_ranges(
+            first_slice, last_slice, chunk_size, self.ensemble_shape
         ):
             chunk = build_chunk(chunk_start, chunk_end)
 
@@ -2197,15 +2249,14 @@ class FieldArray(BaseField, ArrayObject):
         Generate potential slices in memory-budgeted chunks.
 
         For a pre-built ``PotentialArray`` the data is already in memory
-        (or backed by a dask array whose single chunk spans all slices).
+        (or backed by a dask array).
         This method yields views into the existing array without any new
         allocation or copy, so chunking only controls iteration grouping.
 
         Note: if the array is dask-backed, the full potential is still
-        materialized as a single chunk when computed (dask never chunks
-        along the slice axis). To benefit from true memory-bounded
-        slice chunking, pass an unbuilt :class:`.Potential` to the
-        multislice algorithm instead.
+        materialized when computed, whatever its dask chunks along the slice
+        axis. To benefit from true memory-bounded slice chunking, pass an
+        unbuilt :class:`.Potential` to the multislice algorithm instead.
 
         An array with an ensemble axis (frozen phonons) of more than one member
         generates the chunks of its first member, with a warning.
@@ -3208,7 +3259,7 @@ class CrystalPotential(_PotentialBuilder):
         self,
         first_slice: int = 0,
         last_slice: Optional[int] = None,
-        max_batch: int | str = 1,
+        max_batch: int | str | None = None,
         lazy: Optional[bool] = None,
         _members: Optional[list] = None,
     ) -> FieldArray:
@@ -3221,8 +3272,9 @@ class CrystalPotential(_PotentialBuilder):
             Index of the first slice of the generated potential.
         last_slice : int, optional
             Index of the last slice of the generated potential
-        max_batch : int or str, optional
-            Maximum number of slices to calculate in task. Default is 1.
+        max_batch : int, str or None, optional
+            The number of slices in a dask chunk along the slice axis of a lazy
+            build. See :meth:`.Potential.build`. Not used by an eager build.
         lazy : bool, optional
             If True, create the wave functions lazily, otherwise, calculate instantly.
             If None, this defaults to the value set in the configuration file.

@@ -1045,9 +1045,8 @@ def multislice_and_detect(
     The potential is consumed in chunks of contiguous slices. For an unbuilt
     :class:`.Potential`, each chunk is eagerly computed into memory, the wave
     functions are propagated through those slices, and the chunk is discarded
-    before the next one is built. This keeps peak memory bounded — previously,
-    ``build()`` placed the entire slice dimension into a single dask chunk, so
-    the full potential had to fit in memory (or VRAM) at once.
+    before the next one is built. This keeps peak memory bounded: the full
+    potential does not have to fit in memory (or VRAM) at once.
 
     On GPU, where dask uses a synchronous scheduler and the full dask chunk is
     materialized at once, this chunking is critical for simulations whose
@@ -1055,7 +1054,10 @@ def multislice_and_detect(
 
     When the potential is already a pre-built :class:`.PotentialArray` (eager or
     dask-backed), the chunks are views into the existing array and the memory
-    savings only apply if an unbuilt :class:`.Potential` is passed instead.
+    savings only apply if an unbuilt :class:`.Potential` is passed instead. A lazy
+    multislice joins the dask chunks of a lazily built :class:`.PotentialArray` into
+    one array, as it does a single chunk, so building it with ``max_batch`` saves no
+    memory there.
 
     Parameters
     ----------

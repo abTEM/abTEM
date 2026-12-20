@@ -51,6 +51,21 @@ def test_build_paths_and_a_4d_density_give_one_potential(
     np.testing.assert_array_equal(four_dimensional.build(lazy=False).array, eager)
 
 
+def test_a_lazy_build_in_chunks_equals_the_eager_build(carbon_atoms, charge_density_3d):
+    """The lazy build splits the 5 slices into chunks of at most 2 along z."""
+    potential = ChargeDensityPotential(
+        carbon_atoms, charge_density_3d, sampling=0.2, slice_thickness=1.0
+    )
+    assert len(potential) == 5
+
+    built = potential.build(lazy=True, max_batch=2)
+
+    assert built.array.chunks[0] == (1, 2, 2)
+    np.testing.assert_array_equal(
+        built.compute().array, potential.build(lazy=False).array
+    )
+
+
 def test_slices_of_any_thickness_add_up_to_the_projected_potential(
     carbon_atoms, charge_density_3d
 ):
