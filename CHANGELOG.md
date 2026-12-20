@@ -70,6 +70,15 @@ Bugfixes:
   beyond the width. A slit of width 0 stays a line cut, weighted as a strip `min(sampling)` wide (one pixel row
   for square pixels), a negative slit width raises a `ValueError`, and so does a negative `width` in
   `interpolate_line` and `interpolate_line_at_position`, where it was a line cut
+- `max_batch` of a lazy `Potential.build()` (and of the builds of `CrystalPotential`, `ChargeDensityPotential`,
+  `GPAWPotential`, `MagneticField` and `VectorPotential`) sets the size of a dask chunk along the slice axis; it
+  had no effect, and the whole slice range was always one chunk. An integer gives at most that many slices per
+  chunk, and `"auto"` as many as the memory budget or `potential.slice-chunk-size` allows for the members of one
+  chunk. The default `None` keeps one chunk, as before. Each chunk repeats the setup of the potential for its
+  members, so small chunks cost build time, and a lazy multislice joins the chunks of a lazily built potential into
+  one array, as it does a single chunk, so chunking saves no memory there. A `max_batch`, or a `chunk_size` of `generate_chunked_slices`, that is
+  not a positive integer or `"auto"` raises a `ValueError` for `Potential` and the other builders that share this code;
+  the `generate_chunked_slices` of `CrystalPotential` and `PotentialArray` chunk in their own code, without the check
 
 Performance:
 
