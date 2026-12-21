@@ -121,6 +121,18 @@ def test_generate_slices_of_a_range_with_frozen_phonons(calculator):
     )
 
 
+def test_a_lazy_build_in_chunks_equals_the_eager_build(calculator):
+    potential = _potential(calculator, (1, 1, 2))
+    assert len(potential) == 8
+
+    built = potential.build(lazy=True, max_batch=3)
+
+    assert built.array.chunks[0] == (2, 3, 3)
+    np.testing.assert_array_equal(
+        built.compute().array, potential.build(lazy=False).array
+    )
+
+
 def _chunked_potential(calculator, reps):
     # One frozen-phonon configuration without displacement: the multislice needs a
     # configuration count, which a GPAWPotential of a single calculator does not give.

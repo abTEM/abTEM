@@ -616,7 +616,7 @@ class _GPAWMagnetics(_FieldBuilder):
         self,
         first_slice: int = 0,
         last_slice: Optional[int] = None,
-        max_batch: int | str = 1,
+        max_batch: int | str | None = None,
         lazy: Optional[bool] = None,
     ):
         if lazy:
