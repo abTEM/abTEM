@@ -931,8 +931,8 @@ class TestLazyBuildChunksAlongSlices:
     )
     def test_a_wrong_chunk_size_names_the_value(self, entry, bad):
         """Only a positive integer and the lowercase ``"auto"`` are sizes, by every
-        build and every ``generate_chunked_slices``. ``None`` is a size of a build
-        only."""
+        build and every ``generate_chunked_slices``, which raise at the call: the
+        generators are not iterated. ``None`` is a size of a build only."""
         potential = self._potential("cpu")
         crystal = CrystalPotential(
             Potential(si_cubic_atoms(), gpts=(16, 16), slice_thickness=2.0),
@@ -949,39 +949,56 @@ class TestLazyBuildChunksAlongSlices:
         }
 
         with pytest.raises(ValueError, match=re.escape(repr(bad))):
-            result = chunkers[entry]()
-            if entry in _CHUNKER_ENTRIES:
-                list(result)
+            chunkers[entry]()
 
+    @pytest.mark.filterwarnings("ignore:mixing='phase_scramble'")
+    @pytest.mark.parametrize("lazy", [False, True], ids=["eager", "lazy"])
     @pytest.mark.parametrize(
-        "kind", ["Potential", "CrystalPotential", "PotentialArray"]
+        "kind",
+        ["Potential", "CrystalPotential", "PotentialArray", "PhaseScrambledCrystal"],
     )
-    def test_multislice_refuses_a_wrong_potential_chunk_size(self, kind):
+    def test_multislice_refuses_a_wrong_potential_chunk_size_at_the_call(
+        self, kind, lazy
+    ):
+        """A lazy multislice raises when it is called, not at ``compute()``; a
+        phase-scrambled crystal does not read the size and is refused too."""
         unit = Potential(si_cubic_atoms(), gpts=(16, 16), slice_thickness=2.0)
+        phonon_unit = Potential(
+            FrozenPhonons(si_cubic_atoms(), 2, sigmas=0.05, seed=1),
+            gpts=(16, 16),
+            slice_thickness=2.0,
+        )
         potential = {
             "Potential": unit,
             "CrystalPotential": CrystalPotential(unit, repetitions=(1, 1, 2)),
             "PotentialArray": unit.build(lazy=False),
+            "PhaseScrambledCrystal": CrystalPotential(
+                phonon_unit, repetitions=(1, 1, 2), mixing="phase_scramble"
+            ),
         }[kind]
         waves = PlaneWave(energy=100e3, gpts=(16, 16), extent=potential.extent)
 
         with pytest.raises(ValueError, match="got 0"):
-            waves.multislice(potential, potential_chunk_size=0, lazy=False)
+            waves.multislice(potential, potential_chunk_size=0, lazy=lazy)
 
     @devices
-    def test_a_frozen_phonon_crystal_is_chunked_like_it_is_built(self, device):
-        """Mosaic of 4 members drawn at random over the 4 lateral tiles; the
-        chunks equal the eager build exactly. The chunks assertion fails on dev; the
-        equality is a guard of the chunked build."""
+    @pytest.mark.parametrize("seeds", [(5,), (5, 6, 7)], ids=["1_member", "3_members"])
+    def test_a_frozen_phonon_crystal_is_chunked_like_it_is_built(self, device, seeds):
+        """A crystal of 1 or 3 members, each drawing a mosaic from a pool of 4
+        configurations over the 4 lateral tiles; the chunks equal the eager build
+        exactly. The chunks assertion fails on dev; the equality is a guard of the
+        chunked build."""
         crystal = _frozen_phonon_crystal(
-            4, (2, 2, 2), device=device, seeds=(5,), mixing="random"
+            4, (2, 2, 2), device=device, seeds=seeds, mixing="random"
         )
         assert len(crystal) == 8
+        assert crystal.ensemble_shape == (len(seeds),)
         eager = crystal.build(lazy=False)
 
         built = crystal.build(lazy=True, max_batch=3)
 
         assert built.array.chunks[-3] == (2, 3, 3)
+        assert built.shape == eager.shape == (len(seeds), 8, 32, 32)
         np.testing.assert_array_equal(
             asnumpy(built.compute().array), asnumpy(eager.array)
         )

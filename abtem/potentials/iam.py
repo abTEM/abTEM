@@ -1182,6 +1182,12 @@ class _FieldBuilder(BaseField):
             builder builds (``PotentialArray`` for a potential), with exit planes
             counted from its first slice.
         """
+        validate_slice_chunk_size(chunk_size)
+        return self._generate_chunked_slices(first_slice, last_slice, chunk_size)
+
+    def _generate_chunked_slices(
+        self, first_slice: int, last_slice: Optional[int], chunk_size: int | str
+    ):
         first_slice, last_slice = self._slice_range(first_slice, last_slice)
 
         exit_plane_after = self._exit_plane_after
@@ -2282,6 +2288,12 @@ class FieldArray(BaseField, ArrayObject):
             A view into the existing array covering a chunk of slices, of the
             same class as this array.
         """
+        validate_slice_chunk_size(chunk_size)
+        return self._generate_chunked_slices(first_slice, last_slice, chunk_size)
+
+    def _generate_chunked_slices(
+        self, first_slice: int, last_slice: Optional[int], chunk_size: int | str
+    ):
         self._warn_if_ensemble()
 
         from abtem.core.chunks import (
@@ -2291,7 +2303,7 @@ class FieldArray(BaseField, ArrayObject):
 
         first_slice, last_slice = self._slice_range(first_slice, last_slice)
 
-        if validate_slice_chunk_size(chunk_size) == "auto":
+        if chunk_size == "auto":
             chunk_size = estimate_potential_chunk_size(
                 self.base_shape[1:], self.device
             )
@@ -4295,6 +4307,7 @@ class CrystalPotential(_PotentialBuilder):
         are potentials, and the mixed slices are transmission functions.
         """
         self._require_unmixed("generate_chunked_slices()")
+        validate_slice_chunk_size(chunk_size)
         return self._generate_chunked_slices(first_slice, last_slice, chunk_size)
 
     def _generate_chunked_slices(
@@ -4307,7 +4320,7 @@ class CrystalPotential(_PotentialBuilder):
 
         first_slice, last_slice = self._slice_range(first_slice, last_slice)
 
-        if validate_slice_chunk_size(chunk_size) == "auto":
+        if chunk_size == "auto":
             chunk_size = estimate_potential_chunk_size(self.gpts, self.device)
         chunk_size = min(chunk_size, last_slice - first_slice)
 

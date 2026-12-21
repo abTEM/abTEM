@@ -18,7 +18,12 @@ from abtem.antialias import AntialiasAperture, antialias_aperture
 from abtem.core import config
 from abtem.core.axes import AxisMetadata
 from abtem.core.backend import emulates_float64, get_array_module
-from abtem.core.chunks import Chunks, ValidatedChunks, validate_chunks
+from abtem.core.chunks import (
+    Chunks,
+    ValidatedChunks,
+    validate_chunks,
+    validate_slice_chunk_size,
+)
 from abtem.core.complex import abs2, complex_exponential
 from abtem.core.diagnostics import TqdmWrapper
 from abtem.core.energy import energy2wavelength
@@ -1085,6 +1090,9 @@ def multislice_and_detect(
         during propagation. ``"auto"`` (default) selects based on the configured
         memory budget (``dask.chunk-size`` / ``dask.chunk-size-gpu``). Can also
         be set globally via the ``potential.slice-chunk-size`` configuration key.
+        A multislice transform refuses anything but a positive integer or ``"auto"``
+        with a ValueError when it is made, a phase-scrambled crystal's included, which
+        does not read it.
 
     """
     waves = waves.ensure_real_space()
@@ -1845,6 +1853,9 @@ class MultisliceTransform(WavesTransform[BaseMeasurements]):
     ):
         if multislice_func is None:
             multislice_func = multislice_and_detect
+
+        if "potential_chunk_size" in multislice_func_kwargs:
+            validate_slice_chunk_size(multislice_func_kwargs["potential_chunk_size"])
 
         potential = validate_potential(potential)
         # refused here as well as in the drivers, so that a lazy run fails when it
