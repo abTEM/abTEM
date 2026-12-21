@@ -119,15 +119,33 @@ def commensurate_slicing(
     Find slice thicknesses commensurate with the crystal planes, and the translation
     along z of the atoms that gives every plane a full slice.
 
-    The planes of a crystal that is periodic along z and has its first plane less than
-    half a base step below the entrance face are cut by that face: the plane gets a
-    slice of its own that is shorter than the others (see
-    `commensurate_slice_thickness`). The multislice step transmits a slice at its
-    entrance, so that plane then acts closer to the next one than their spacing, and
-    under frozen phonons the atoms that are displaced out of the cell are put at the
-    exit. Translating the atoms along z, and wrapping them, until every plane lies at
-    the centre of its base step removes the face slice, so that every plane acts at
-    its spacing from the next, and no atom is near a slice limit.
+    A cell face that cuts a slice short puts an atomic plane in a short slice: the
+    multislice step transmits a slice at its entrance, so that plane acts closer to
+    the next than their spacing (every ASE ``bulk`` crystal has a plane on the
+    entrance face), and under frozen phonons the atoms displaced out of the cell are
+    wrapped to the other end, a whole cell too deep. The atoms are translated along z,
+    and wrapped, so that no plane is in such a slice. This is the one description of
+    the rule; the other docstrings refer to it.
+
+    - Planes on a lattice (step ``d``, base step ``s``, see
+      `commensurate_slice_thickness`) go to the middle of a base step, which makes the
+      slices at the faces whole. Of the ``d / s`` centres in the first lattice step
+      (the plane stays the first plane, and the specimen is the one given), the
+      centre is taken that is at least ``FACE_CLEARANCE`` (0.5 Å) from the faces, or
+      the farthest from them where none is (``d / 4`` when ``d / s = 2``, so Si at
+      1 Å slices is 0.34 Å from a face, and a displacement of that size wraps an
+      atom), and
+      among those the one that puts the crystal nearest to the depth it was built at.
+      The crystal then acts ``s / 2 - z_shift`` early (the transmission is at the
+      entrance of a slice): not at all for a plane on the face when the clearance
+      allows the first centre, and by at most a base step when it does not.
+    - Other planes (a slab with vacuum) are moved the least that keeps the first
+      one half a slice, and at least ``FACE_CLEARANCE``, from the entrance face (and
+      the last from the exit face), so a slab that is not near a face stays where it
+      is.
+
+    A single plane (a monolayer) is a lattice of step ``d`` the height of the cell,
+    and is moved to the middle of a slice, by at most ``s / 2``.
 
     Parameters
     ----------
@@ -240,22 +258,9 @@ def _lattice_steps(
 
 
 def _frame_shift(planes: np.ndarray, cell_z: float, target_thickness: float) -> float:
-    """
-    The translation along z [Å] of the planes of a crystal that is periodic along z
-    that leaves no plane in a slice that a cell face cuts short, with every plane at
-    least `FACE_CLEARANCE` from the faces where the planes are that far apart, or
-    zero when they already are.
-
-    Planes on a lattice (step d, base step s = d / q) are put in the middle of a base
-    step, at (k + 1/2) s from the face, in the step k that is nearest to where the
-    plane already is among those with the clearance (or the farthest from the faces,
-    when none has it): the translation is at most half a base step unless the
-    clearance needs more. The limits then fall on the faces. Other planes are
-    translated by the least that puts the first plane no closer to the face than half
-    a slice, or `FACE_CLEARANCE`, and the gap to the last plane's image no wider than
-    the planes need: when that gap is narrower than a slice the face is put midway
-    in it.
-    """
+    """The translation along z [Å] of the planes of a crystal that is periodic along z
+    that leaves no plane in a slice that a cell face cuts short; the rule is described
+    in `commensurate_slicing`."""
     if len(planes) == 0:
         return 0.0
 
@@ -270,29 +275,34 @@ def _frame_shift(planes: np.ndarray, cell_z: float, target_thickness: float) -> 
     first = float(z[0])
     gap = cell_z - float(z[-1]) + first
     clearance = min(max(min(target_thickness, gap) / 2, FACE_CLEARANCE), gap / 2)
-    shift = min(max(first, clearance), gap - clearance) - first
-    return shift if abs(shift) > 1e-9 else 0.0
+    return _snap(min(max(first, clearance), gap - clearance) - first)
 
 
 def _lattice_frame_shift(first: float, d: float, s: float) -> float:
-    """The translation of planes at `first` + j d, a lattice of step d and base step
-    s, into the middle of a base step; see `_frame_shift`."""
+    """The translation of planes at `first` + j d, a lattice of step d and base step s,
+    into the middle of a base step; see `commensurate_slicing`."""
     q = int(round(d / s))
     offset = first % d
     if d - offset < 1e-9:
+        # A plane within rounding of the exit face is on the entrance face.
         offset = 0.0
+    # The centres in the first lattice step, with no wrap across a face: the lowest
+    # plane stays the lowest, so the crystal keeps its termination.
     centres = (np.arange(q) + 0.5) * s
     clearances = np.minimum(centres, d - centres)
     required = min(max(s / 2, FACE_CLEARANCE), d / 2)
-    allowed = clearances >= required - 1e-9
-    if not allowed.any():
-        allowed = clearances >= clearances.max() - 1e-9
-    # Where the plane is already, taking the lattice as periodic.
-    moves = centres - offset
-    moves -= d * np.round(moves / d)
-    moves = np.where(allowed, moves, np.inf)
-    move = float(moves[np.argmin(np.abs(moves))])
-    return move if abs(move) > 1e-9 else 0.0
+    allowed = clearances >= min(required, clearances.max()) - 1e-9
+    # How early the crystal then acts: s / 2 for the transmission at the entrance of
+    # a slice, less the depth the plane is moved by. Ties are by the lowest centre
+    # (rounded, as the tied values differ in the last bit).
+    early = np.round(np.abs(offset + s / 2 - centres), 9)
+    early = np.where(allowed, early, np.inf)
+    return _snap(float(centres[int(np.argmin(early))]) - offset)
+
+
+def _snap(shift: float) -> float:
+    """`shift`, or exactly zero when it is below rounding."""
+    return shift if abs(shift) > 1e-9 else 0.0
 
 
 def _lattice_pieces(

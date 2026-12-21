@@ -690,14 +690,12 @@ def _resolve_grid_and_slicing(
     uniform slices. `gpts`, `num_slices` and a sequence of slice thicknesses are
     used exactly as given.
 
-    A crystal that is periodic along z, whose first plane lies less than half a base
-    step below the entrance face, is sliced as if translated along z so that every
-    plane lies at the centre of a full slice (see `commensurate_slicing`); the
-    translation is returned, and the field applies it to its placed atoms. It is
-    zero for atoms that are not periodic along z, for atoms that are not plain
-    `Atoms` or frozen phonons of one structure, and for a slicing that is given. A
-    `z_shift` that is given is used as it is, and the slicing is that of the atoms
-    translated by it.
+    Atoms that are periodic along z are sliced as if translated along z, by the
+    `z_shift` of `commensurate_slicing`, which describes the rule; the translation
+    is returned, and the field applies it to its placed atoms. It is zero for atoms
+    that are not periodic along z, for atoms that are not plain `Atoms` or frozen
+    phonons of one structure, and for a slicing that is given. A `z_shift` that is
+    given is used as it is, and the slicing is that of the atoms translated by it.
     """
     if num_slices is not None:
         if slice_thickness is not None:
@@ -1461,14 +1459,9 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
         """
         The translation along z [Å] that the potential applies to its atoms, after
         they are placed in its box and before they are sliced, wrapping them (the
-        atoms are periodic along z). By default the commensurate slicing chooses it
-        so that no atomic plane is in a slice that the entrance or exit face cuts
-        short (see `abtem.slicing.commensurate_slicing`): planes on a lattice go to
-        the middle of a base step, and other planes are moved the least that keeps
-        the first one at least half a slice (and not less than 0.5 Å) from the
-        face, which leaves a slab with vacuum where it is unless a plane is near a
-        face. It is zero when the slicing is given, or the atoms are not periodic
-        along z.
+        atoms are periodic along z). By default the commensurate slicing chooses it,
+        by the rule of `abtem.slicing.commensurate_slicing`. It is zero when the
+        slicing is given, or the atoms are not periodic along z.
 
         The potential's atoms, `get_transformed_atoms()`, are translated by it, and
         go with `slice_thickness`. Explicit scattering sites of the core-loss
@@ -2015,10 +2008,9 @@ class Potential(_FieldBuilderFromAtoms, BasePotential):
         neighbouring planes merged as long as the slice stays within the thickness
         (see `abtem.slicing.commensurate_slice_thickness`). Planes are atoms whose z
         positions agree within 0.2 Å, so with a thickness below that a slice limit
-        can fall inside a buckled plane. A periodic crystal whose first plane lies
-        less than half a base step below the entrance face (every ASE `bulk`
-        crystal, with a plane at z = 0) would have that plane cut by the face, so the
-        potential also translates its atoms along z (see `z_shift`). For
+        can fall inside a buckled plane. Atoms that are periodic along z are also
+        translated along z so that no plane is in a slice a cell face cuts short
+        (see `z_shift`). For
         atoms that are not periodic along the propagation direction, an
         `AtomsEnsemble` or `EnergyResolvedAtomsEnsemble` of several snapshots, or
         with `commensurate=False`,
@@ -2116,16 +2108,13 @@ class Potential(_FieldBuilderFromAtoms, BasePotential):
     z_shift : float, optional
         Translation of the atoms along z [Å], applied after they are placed in the
         box, wrapping them into it; the atoms have to be periodic along z. If not
-        given, the commensurate slicing chooses it, so that no atomic plane is in a
-        slice that the entrance or exit face cuts short, and none is within 0.5 Å of
-        a face where the planes are that far apart (see
-        `abtem.slicing.commensurate_slicing`). Every ASE `bulk` crystal has a plane
-        on the entrance face, which the face would cut, so that plane would act
-        closer to the next plane than their spacing and, under frozen phonons, half
-        of its atoms would be wrapped to the exit. The potential's atoms are the
-        translated ones (`get_transformed_atoms`); the atoms given are unchanged. A
-        given `slice_thickness` sequence, `num_slices` and `commensurate=False`
-        leave it at zero, and `z_shift=0.0` gives the slicing of abTEM 1.1.
+        given, the commensurate slicing chooses it by the rule of
+        `abtem.slicing.commensurate_slicing`, so that no atomic plane is in a slice
+        that a cell face cuts short: every ASE `bulk` crystal has a plane on the
+        entrance face. The potential's atoms are the translated ones
+        (`get_transformed_atoms`); the atoms given are unchanged. A given
+        `slice_thickness` sequence, `num_slices` and `commensurate=False` leave it at
+        zero, and `z_shift=0.0` gives the slicing of abTEM 1.1.
     """
 
     _exclude_from_copy = ("parametrization", "projection")

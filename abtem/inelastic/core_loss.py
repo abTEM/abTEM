@@ -1645,6 +1645,29 @@ class TransitionPotentialArray(ArrayObject, BaseTransitionPotential):
         return self.to_images().show(**kwargs)
 
 
+def _are_translated_atoms_of(sites: Atoms, potential) -> bool:
+    """Whether every site is an atom of the potential's atoms as it slices them,
+    translated along z by its `z_shift`, and not an atom of the untranslated atoms:
+    the sites are then in the potential's frame already."""
+    from scipy.spatial import cKDTree
+
+    unit = potential
+    if not hasattr(unit, "get_transformed_atoms"):
+        unit = getattr(potential, "potential_unit", None)
+    if not hasattr(unit, "get_transformed_atoms") or len(sites) == 0:
+        return False
+
+    def contains(reference: Atoms) -> bool:
+        distance, _ = cKDTree(reference.positions).query(
+            sites.positions, distance_upper_bound=1e-5
+        )
+        return bool(np.all(np.isfinite(distance)))
+
+    return contains(unit.get_transformed_atoms()) and not contains(
+        unit.get_transformed_atoms(translate=False)
+    )
+
+
 def _extract_scattering_sites(potential, sites):
     """Extract scattering sites from a potential, or validate provided sites.
 
@@ -1692,7 +1715,18 @@ def _extract_scattering_sites(potential, sites):
             # translation, `get_transformed_atoms(translate=False)`, and move with
             # them.
             z_shift = getattr(potential, "z_shift", 0.0)
-            if z_shift != 0.0:
+            if z_shift != 0.0 and _are_translated_atoms_of(sites, potential):
+                # `sites=potential.get_transformed_atoms()` was the way to pass the
+                # potential's atoms, and they are in its frame already.
+                warnings.warn(
+                    "The scattering sites are the atoms of the potential translated "
+                    f"along z by its z_shift ({z_shift:.3g} Å), and are used as "
+                    "they are. Pass sites=potential.get_transformed_atoms("
+                    "translate=False) for the frame that sites are given in.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            elif z_shift != 0.0:
                 sites = sites.copy()
                 sites.positions[:, 2] += z_shift
 

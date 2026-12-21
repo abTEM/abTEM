@@ -6047,7 +6047,11 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
         detectors : BaseDetector or list, optional
             Detectors. Defaults to a ``FlexibleAnnularDetector``.
         sites : Atoms or SliceIndexedAtoms, optional
-            Scattering sites. Auto-extracted from the potential if not given.
+            Scattering sites. Auto-extracted from the potential if not given. Atoms
+            are given in the frame of the atoms the potential was made from, placed
+            in its box (the potential's ``get_transformed_atoms(translate=False)``),
+            not translated along z by its ``z_shift``; they move with the potential's
+            atoms.
         double_channel : bool, optional
             If True, propagate the scattered wave through the remaining
             potential slices to the exit before detection (matching the
