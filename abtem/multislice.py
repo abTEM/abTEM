@@ -1090,9 +1090,10 @@ def multislice_and_detect(
         during propagation. ``"auto"`` (default) selects based on the configured
         memory budget (``dask.chunk-size`` / ``dask.chunk-size-gpu``). Can also
         be set globally via the ``potential.slice-chunk-size`` configuration key.
-        A multislice transform refuses anything but a positive integer or ``"auto"``
-        with a ValueError when it is made, a phase-scrambled crystal's included, which
-        does not read it.
+        The ``multislice`` and ``scan`` methods refuse anything but a positive
+        integer or ``"auto"`` with a ValueError when they are called, for a
+        phase-scrambled crystal as well, which does not read it. Called directly,
+        this function refuses it when the potential's chunks are made.
 
     """
     waves = waves.ensure_real_space()
