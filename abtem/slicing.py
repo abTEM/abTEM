@@ -28,9 +28,10 @@ from abtem.core.utils import (
 FACE_SLICE_WARNING_DISTANCE = 2.0
 
 # How far [Å] the atomic planes of a periodic crystal are kept from the cell faces
-# when the slicing translates the atoms along z (see `commensurate_slicing`): about
-# five standard deviations of a thermal displacement of 0.1 Å, so that frozen phonons
-# do not displace an atom out of the cell and wrap it to the other end.
+# when the slicing translates the atoms along z (see `commensurate_slicing`), as far as
+# the planes allow: about five standard deviations of a thermal displacement of 0.1 Å,
+# so that frozen phonons do not displace an atom out of the cell and wrap it to the
+# other end.
 FACE_CLEARANCE = 0.5
 
 
@@ -131,21 +132,27 @@ def commensurate_slicing(
       `commensurate_slice_thickness`) go to the middle of a base step, which makes the
       slices at the faces whole. Of the ``d / s`` centres in the first lattice step
       (the plane stays the first plane, and the specimen is the one given), the
-      centre is taken that is at least ``FACE_CLEARANCE`` (0.5 Å) from the faces, or
-      the farthest from them where none is (``d / 4`` when ``d / s = 2``, so Si at
-      1 Å slices is 0.34 Å from a face, and a displacement of that size wraps an
-      atom), and
-      among those the one that puts the crystal nearest to the depth it was built at.
-      The crystal then acts ``s / 2 - z_shift`` early (the transmission is at the
-      entrance of a slice): not at all for a plane on the face when the clearance
-      allows the first centre, and by at most a base step when it does not.
-    - Other planes (a slab with vacuum) are moved the least that keeps the first
-      one half a slice, and at least ``FACE_CLEARANCE``, from the entrance face (and
-      the last from the exit face), so a slab that is not near a face stays where it
-      is.
+      allowed ones are at least ``FACE_CLEARANCE`` (0.5 Å, or ``s / 2`` if that is
+      more) from the faces, or the farthest from them where none is, which is
+      ``d / 4`` when ``d / s = 2`` (Si at 1 Å slices is 0.34 Å from a face, and a
+      displacement of that size wraps an atom). Of those the centre is taken that
+      puts the crystal nearest to the depth it was built at: it then acts
+      ``s / 2 - z_shift`` early (the transmission is at the entrance of a slice). That
+      is at most a base step where the nearest centre is allowed, and nothing for a
+      plane on the face when the first centre is. Where the clearance excludes the
+      nearest centres it is up to ``FACE_CLEARANCE`` plus two base steps: a plane on
+      the face acts 0.45 Å late at 0.5 Å and 0.25 Å slices of Si.
+    - Other planes (a slab with vacuum) are moved the least that puts the first
+      plane at least half a slice and ``FACE_CLEARANCE`` from the entrance face, and
+      the last plane as far from the exit face, so a slab that is not near a face
+      stays where it is. The distance is at most half the gap across the face, which
+      is all there is when the planes are closer than that (a gap of 0.32 Å in
+      wurtzite GaN).
 
     A single plane (a monolayer) is a lattice of step ``d`` the height of the cell,
-    and is moved to the middle of a slice, by at most ``s / 2``.
+    and is moved to the middle of a slice: by at most ``s / 2`` when the clearance
+    allows the first centre, and by more where it needs a centre further in (graphene
+    on the face moves 0.75 Å at 0.5 Å slices).
 
     Parameters
     ----------

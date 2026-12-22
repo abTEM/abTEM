@@ -1647,14 +1647,14 @@ class TransitionPotentialArray(ArrayObject, BaseTransitionPotential):
 
 def _are_translated_atoms_of(sites: Atoms, potential) -> bool:
     """Whether every site is an atom of the potential's atoms as it slices them,
-    translated along z by its `z_shift`, and not an atom of the untranslated atoms:
-    the sites are then in the potential's frame already."""
+    translated along z by its `z_shift`, and not an atom of the untranslated atoms,
+    to 1e-5 Å: the sites are then a copy (or a part of one) of
+    `get_transformed_atoms()`, in the frame the translation gives, and not in the
+    frame that sites are given in. Positions that are only close to those (noise,
+    other configurations, tiles) are not recognised."""
     from scipy.spatial import cKDTree
 
-    unit = potential
-    if not hasattr(unit, "get_transformed_atoms"):
-        unit = getattr(potential, "potential_unit", None)
-    if not hasattr(unit, "get_transformed_atoms") or len(sites) == 0:
+    if not hasattr(potential, "get_transformed_atoms") or len(sites) == 0:
         return False
 
     def contains(reference: Atoms) -> bool:
@@ -1663,8 +1663,8 @@ def _are_translated_atoms_of(sites: Atoms, potential) -> bool:
         )
         return bool(np.all(np.isfinite(distance)))
 
-    return contains(unit.get_transformed_atoms()) and not contains(
-        unit.get_transformed_atoms(translate=False)
+    return contains(potential.get_transformed_atoms()) and not contains(
+        potential.get_transformed_atoms(translate=False)
     )
 
 
@@ -1716,17 +1716,14 @@ def _extract_scattering_sites(potential, sites):
             # them.
             z_shift = getattr(potential, "z_shift", 0.0)
             if z_shift != 0.0 and _are_translated_atoms_of(sites, potential):
-                # `sites=potential.get_transformed_atoms()` was the way to pass the
-                # potential's atoms, and they are in its frame already.
-                warnings.warn(
-                    "The scattering sites are the atoms of the potential translated "
-                    f"along z by its z_shift ({z_shift:.3g} Å), and are used as "
-                    "they are. Pass sites=potential.get_transformed_atoms("
-                    "translate=False) for the frame that sites are given in.",
-                    UserWarning,
-                    stacklevel=2,
+                raise ValueError(
+                    "The scattering sites are atoms of the potential translated along "
+                    f"z by its z_shift ({z_shift:.3g} Å), and would be translated "
+                    "again. Sites are given in the frame of the atoms before the "
+                    "translation: pass sites=potential.get_transformed_atoms("
+                    "translate=False), or leave sites=None."
                 )
-            elif z_shift != 0.0:
+            if z_shift != 0.0:
                 sites = sites.copy()
                 sites.positions[:, 2] += z_shift
 
@@ -2157,7 +2154,9 @@ def prism_transition_potential_scan(
         ``transition_potential_multislice_and_detect``. Atoms are given in the
         frame of the atoms the potential was made from, placed in its box (the
         potential's ``get_transformed_atoms(translate=False)``), not translated
-        along z by its ``z_shift``; they move with the potential's atoms.
+        along z by its ``z_shift``; they move with the potential's atoms. Sites that
+        are an exact copy of ``get_transformed_atoms()``, which is translated, raise a
+        ``ValueError``; translated positions that differ from it are not detected.
     inelastic_crop : float or tuple of float, optional
         Real-space side length [Å] of the window on which the transition
         potential ``H_n0`` and the scattered wave are evaluated, following
@@ -2979,7 +2978,9 @@ def prism_transition_potential_scan_beam_basis(
         Scattering sites. Auto-extracted from the potential if not given. Atoms are
         given in the frame of the atoms the potential was made from, placed in its
         box (``get_transformed_atoms(translate=False)``), not translated along z by
-        its ``z_shift``; they move with the potential's atoms.
+        its ``z_shift``; they move with the potential's atoms. An exact copy of
+        ``get_transformed_atoms()``, which is translated, raises a ``ValueError``;
+        translated positions that differ from it are not detected.
     double_channel : bool, optional
         If ``True`` (default), propagate the scattered state to the exit via
         a reverse-multislice ``S2`` before reducing. If ``False``, detect

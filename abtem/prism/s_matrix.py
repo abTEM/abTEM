@@ -6051,7 +6051,8 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
             are given in the frame of the atoms the potential was made from, placed
             in its box (the potential's ``get_transformed_atoms(translate=False)``),
             not translated along z by its ``z_shift``; they move with the potential's
-            atoms.
+            atoms. An exact copy of ``get_transformed_atoms()``, which is translated,
+            raises a ``ValueError``; other translated positions are not detected.
         double_channel : bool, optional
             If True, propagate the scattered wave through the remaining
             potential slices to the exit before detection (matching the

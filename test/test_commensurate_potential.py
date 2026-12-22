@@ -1457,15 +1457,12 @@ def test_explicit_scattering_sites_are_given_before_the_translation(plane):
 
     assert len(own) == len(atoms)
     assert given == own
-    # The translated atoms are in the potential's frame already: they are used as
-    # they are, with a warning, and not translated again.
-    with pytest.warns(UserWarning, match="translate=False"):
-        again = _slice_of_each_atom(_extract_scattering_sites(potential, translated))
-    assert again == own
-    # a subset of them as well
-    with pytest.warns(UserWarning, match="translate=False"):
-        subset = _extract_scattering_sites(potential, translated[:4])
-    assert _slice_of_each_atom(subset) == own[:4]
+    # The translated atoms are not in that frame, and would be translated again:
+    # an exact copy of them, or of a part of them, is refused.
+    with pytest.raises(ValueError, match="translate=False"):
+        _extract_scattering_sites(potential, translated)
+    with pytest.raises(ValueError, match="translate=False"):
+        _extract_scattering_sites(potential, translated[:4])
     if plane == "xy":
         by_hand = _slice_of_each_atom(_extract_scattering_sites(potential, atoms))
         assert by_hand == own
@@ -1520,23 +1517,50 @@ def test_the_plane_on_the_face_is_never_sent_to_the_exit_face():
         assert placed[face].max() == pytest.approx(placed.min(), abs=1e-6), label
 
 
+def _srtio3_with(a):
+    from ase import Atoms
+
+    positions = [(0, 0, 0), (0.5, 0.5, 0.5), (0.5, 0.5, 0), (0.5, 0, 0.5)]
+    positions += [(0, 0.5, 0.5)]
+    return Atoms("SrTiO3", scaled_positions=positions, cell=[a] * 3, pbc=True)
+
+
 @pytest.mark.parametrize("below", [1e-12, 1e-10, 1e-8, 1e-3])
-def test_a_plane_a_rounding_error_below_the_exit_face(below):
+@pytest.mark.parametrize(
+    "crystal, target",
+    [
+        (lambda: bulk("Si", cubic=True), 2.0),
+        # the lattice rounding of these tied for a plane on the face: the last bit
+        # decided between a move of +c and -c, and the plane went to the exit face
+        (lambda: _srtio3_with(3.905), 1.0),
+        (lambda: bulk("Cu", cubic=True), 1.0),
+        (lambda: bulk("Au", cubic=True), 0.41),
+    ],
+    ids=["Si-2", "SrTiO3-1", "Cu-1", "Au-0.41"],
+)
+def test_a_plane_a_rounding_error_below_the_exit_face(crystal, target, below):
     """A plane within 1e-9 Å below the exit face is on the entrance face (the
     rounding of a wrap, and the same snap as a plane at z = 0), and a plane further
-    below it is just below the exit face; both are put into the first lattice step
-    of the crystal as it is built."""
-    atoms = bulk("Si", cubic=True) * (2, 2, 6)
+    below it is just below the exit face. In both the lowest plane of the crystal as
+    it is built stays the lowest, so the termination is the one given."""
+    atoms = crystal() * (2, 2, 6)
     atoms.translate((0, 0, -below))
     atoms.wrap()
-    d = bulk("Si", cubic=True).cell[2, 2] / 4
+    height = atoms.cell[2, 2]
 
-    thickness, shift = commensurate_slicing(atoms, target_thickness=2.0)
+    _, shift = commensurate_slicing(atoms, target_thickness=target)
 
-    placed = np.sort((atoms.positions[:, 2] + shift) % atoms.cell[2, 2])
-    assert shift > 0 if below < 1e-9 else shift < 0
-    assert placed[0] == pytest.approx(d / 2, abs=1e-6)
-    assert len(set(thickness)) == 1
+    z = atoms.positions[:, 2] % height
+    placed = (atoms.positions[:, 2] + shift) % height
+    if below < 1e-9:
+        # the plane that is on the face is the lowest one, at z = 0 as built
+        on_face = z > height - 1e-6
+        assert on_face.any()
+        assert shift > 0
+        assert placed[on_face].max() == pytest.approx(placed.min(), abs=1e-6)
+    else:
+        lowest = z < z.min() + 1e-6
+        assert placed[lowest].max() == pytest.approx(placed.min(), abs=1e-6)
 
 
 @pytest.mark.parametrize(
@@ -1547,14 +1571,18 @@ def test_a_plane_a_rounding_error_below_the_exit_face(below):
         (0.6, 1.0, -0.079),
         (0.6, 2.0, 0.6),
         (1.3, 1.0, 0.62),
+        # where the clearance needs a centre further in, up to several base steps
+        (0.0, 0.5, -0.452),
+        (0.0, 0.25, -0.452),
+        (0.9, 0.5, 0.448),
+        (1.3, 0.5, 0.847),
+        (1.3, 0.25, 0.621),
     ],
 )
 def test_the_translation_acts_early_by_the_documented_amount(
     first_plane, target, early
 ):
-    """`commensurate_slicing` says the crystal then acts s / 2 - z_shift early, which
-    is nothing for a plane on the face when the clearance allows the first centre,
-    and at most a base step."""
+    """`commensurate_slicing` says the crystal then acts s / 2 - z_shift early."""
     d = bulk("Si", cubic=True).cell[2, 2] / 4
     atoms = bulk("Si", cubic=True) * (2, 2, 6)
     atoms.translate((0, 0, first_plane))
@@ -1564,10 +1592,37 @@ def test_the_translation_acts_early_by_the_documented_amount(
     _, shift = commensurate_slicing(atoms, target_thickness=target)
 
     assert s / 2 - shift == pytest.approx(early, abs=2e-3)
-    assert abs(s / 2 - shift) <= s + 1e-9
 
 
-def test_the_clearance_is_the_most_there_is_when_no_centre_has_half_a_nanometre():
+def test_the_offset_is_bounded_as_documented():
+    """At most a base step where the nearest centre is allowed, and `FACE_CLEARANCE`
+    plus two base steps where the clearance excludes it (which is not a base step:
+    a plane on the face of Si acts two base steps late at 0.25 Å)."""
+    from abtem.slicing import _lattice_frame_shift
+
+    rng = np.random.default_rng(1)
+    worst_allowed = worst_excluded = 0.0
+    for _ in range(4000):
+        q = int(rng.integers(1, 13))
+        d = rng.uniform(0.5, 6.0)
+        s = d / q
+        offset = rng.uniform(0.0, d)
+        early = abs(s / 2 - _lattice_frame_shift(offset, d, s))
+        centres = (np.arange(q) + 0.5) * s
+        nearest = centres[np.argmin(np.abs(offset + s / 2 - centres))]
+        required = min(max(s / 2, FACE_CLEARANCE), d / 2)
+        best = np.minimum(centres, d - centres).max()
+        if min(nearest, d - nearest) >= min(required, best) - 1e-9:
+            worst_allowed = max(worst_allowed, early / s)
+        else:
+            worst_excluded = max(worst_excluded, (early - FACE_CLEARANCE) / s)
+
+    assert worst_allowed <= 1.0 + 1e-9
+    assert worst_excluded <= 2.0
+    assert worst_excluded > 1.0  # so that the documented bound is not just one step
+
+
+def test_the_clearance_is_the_most_there_is_when_no_centre_has_half_an_angstrom():
     """For two base steps per lattice step with d < 2 Å (Si at the default 1 Å) the
     middle of a base step is d / 4 from a face, which is all there is: that is what
     is taken, so the documented limit holds."""
@@ -1581,14 +1636,33 @@ def test_the_clearance_is_the_most_there_is_when_no_centre_has_half_a_nanometre(
     assert np.minimum(placed, atoms.cell[2, 2] - placed).min() == pytest.approx(d / 4)
 
 
-def test_a_monolayer_is_moved_to_the_middle_of_a_slice_by_at_most_half_a_step():
+def test_a_monolayer_is_moved_to_the_middle_of_a_slice():
+    """By at most half a step where the clearance allows the first centre, and by more
+    where it needs a centre further in (0.75 Å at 0.5 Å slices on the face)."""
     from ase.build import graphene
 
-    atoms = graphene(vacuum=10.0)
-    atoms.pbc = True
-    atoms.center(axis=2)
+    centred = graphene(vacuum=10.0)
+    centred.pbc = True
+    centred.center(axis=2)
+    on_the_face = centred.copy()
+    on_the_face.positions[:, 2] = 0.0
+    on_the_face.cell[2, 2] = 20.0
 
-    thickness, shift = commensurate_slicing(atoms, target_thickness=1.0)
-
+    thickness, shift = commensurate_slicing(centred, target_thickness=1.0)
     assert shift == pytest.approx(0.5)
-    assert sum(thickness) == pytest.approx(atoms.cell[2, 2])
+    assert sum(thickness) == pytest.approx(centred.cell[2, 2])
+    assert commensurate_slicing(on_the_face, 1.0)[1] == pytest.approx(0.5)
+    assert commensurate_slicing(on_the_face, 0.5)[1] == pytest.approx(0.75)
+    assert commensurate_slicing(on_the_face, 0.25)[1] == pytest.approx(0.625)
+
+
+def test_the_planes_are_at_most_as_far_from_the_faces_as_the_gap_across_them_allows():
+    """Planes closer than twice the clearance across a face (wurtzite GaN at 0.5 Å:
+    0.32 Å) are put midway in the gap, which is all there is."""
+    atoms = bulk("GaN", "wurtzite", a=3.19, c=5.19, orthorhombic=True) * (1, 1, 4)
+
+    _, shift = commensurate_slicing(atoms, target_thickness=0.5)
+
+    placed = (atoms.positions[:, 2] + shift) % atoms.cell[2, 2]
+    distance = min(placed.min(), atoms.cell[2, 2] - placed.max())
+    assert distance == pytest.approx(0.162, abs=2e-3)
