@@ -331,12 +331,12 @@ def test_finite_projection_slices_match_slab_integrals(name, Z, device):
 
     * Slices not containing the atom: smooth in-plane integrand, so the pixel
       sum is spectrally accurate; what remains is linear interpolation of the
-      integral table (0.02 A steps in z, a geometric radial grid with ~1.7 %
-      spacing, so h^2/8 ~ 4e-5 relative) and the taper beyond 0.85 of the
+      integral table (0.02 A steps in z, a geometric radial grid with 2 %
+      spacing, so h^2/8 ~ 5e-5 relative) and the taper beyond 0.85 of the
       cutoff (< 1e-7 eV there). 2e-3 is ~10x that budget.
-    * The atom's own slice holds the log-singular core, clamped to the table's
-      innermost radius sampling/2; that pixel error scales as dx^2 (see
-      test_finite_projection_atom_slice_converges). 2 % at dx = 0.05 A.
+    * The atom's own slice holds the log-singular core, which the table holds
+      band-limited to the grid (see
+      test_finite_projection_atom_slice_does_not_depend_on_the_sampling).
 
     The atom's slice must also be the peak, and the slices must sum to the
     k = 0 sum rule F(0) = int V d^3r -- which the infinite projection meets
@@ -361,23 +361,22 @@ def test_finite_projection_slices_match_slab_integrals(name, Z, device):
 
 
 @pytest.mark.parametrize("Z", (14, 79))
-def test_finite_projection_atom_slice_converges(Z):
-    """The atom-slice error must shrink as dx^2 when the sampling is halved,
-    identifying it as the discretisation error of the singular core (the
-    premise of the 2 % bound above). 3 separates second order (4) from
-    first (2)."""
+def test_finite_projection_atom_slice_does_not_depend_on_the_sampling(Z):
+    """The table holds the potential band-limited to the grid, whose samples have
+    the exact k = 0 coefficient at any pixel size: the slice of the singular core
+    is as good on coarse pixels as on fine ones, with no dx^2 error left."""
     parametrization = LobatoParametrization()
     atom_slice = int(_FINITE_Z0 // _FINITE_DZ)
     errors = []
     with config.set({"precision": "float64"}):
-        for sampling in (0.1, 0.05):
+        for sampling in (0.2, 0.1, 0.05):
             potential = _finite_potential(
                 parametrization, Z, sampling, "cpu", _TIGHT_CUTOFF
             )
             numeric = _slice_integrals(potential)
             oracle = _slab_oracle(parametrization, Z, potential)
             errors.append(abs(numeric[atom_slice] / oracle[atom_slice] - 1))
-    assert errors[0] / errors[1] > 3, errors
+    assert max(errors) < 1e-3, errors
 
 
 @pytest.mark.parametrize("Z", ELEMENTS)
@@ -590,10 +589,12 @@ def test_charge_density_point_charges_give_the_ewald_projected_potential(device)
 
     ChargeDensityPotential subtracts each slice's minimum, so the comparison
     is up to one additive constant (sum of the per-slice minima). Tolerance:
-    1e-3 of the oracle's range over 0.2 < rho < 3 A -- above the order-2
+    1e-3 of the oracle's range over 0.4 < rho < 3 A -- above the order-2
     spline interpolation of the smooth 3 A-wide long-range part from the
-    0.125 A density grid, ~(0.125/3)^3 ~ 7e-5, and excluding the log-singular
-    core pixels.
+    0.125 A density grid, ~(0.125/3)^3 ~ 7e-5, and excluding the core: the
+    projected potential holds no frequency above the Nyquist frequency of the
+    grid, which changes a singular potential within a few pixels of it (by 2 %
+    at 2-4 pixels, 0.4 % at 4-6).
     """
     from scipy.special import exp1
 
@@ -635,7 +636,7 @@ def test_charge_density_point_charges_give_the_ewald_projected_potential(device)
     oracle += np.real(np.fft.ifft2(coefficients * phase)) * gpts[0] * gpts[1]
 
     R = np.hypot(X - centre[0], Y - centre[1])
-    band = (R > 0.2) & (R < 3.0)
+    band = (R > 0.4) & (R < 3.0)
     difference = projected[band] - oracle[band]
     difference -= difference.mean()
     assert np.abs(difference).max() < 1e-3 * np.ptp(oracle[band]), (

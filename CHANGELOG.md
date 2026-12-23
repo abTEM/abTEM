@@ -95,6 +95,28 @@ Planned for this release (not yet merged):
 
 Bugfixes:
 
+- The infinite projection, the default, places atoms at their exact positions
+  ([#747](https://github.com/abTEM/abTEM/issues/747)). Each atom was shared between four pixels, so the
+  high-angle signal depended on where it sat inside a pixel: a carbon atom between two or four 0.1 Å pixels
+  was 9 % or 19 % low in a 50–90 mrad annular signal, and with frozen phonons of 0.08 Å rms the mean was 12 %
+  low, however the gpts matched the equilibrium structure. Each atom is now spread over 10 × 10 pixels
+  (18 × 18 in double precision) with a smooth kernel whose transform is divided out, so that up to the
+  antialiasing cutoff a potential on a coarse grid holds the same frequencies as one on a fine grid, to the
+  rounding of the precision. Beyond the cutoff, where the simulation discards it, the potential is tapered to
+  zero at the Nyquist frequency, which keeps what `build()` returns from ringing around an atom between
+  pixels. **Results change** for every infinite projection, also of `GaussianProjectionIntegrals`:
+  high-angle signals rise. Simulations of large models take up to about 1.15 times as long as before on a
+  GPU and 1.4 times on six CPU cores; building a potential with `GaussianProjectionIntegrals` takes up to
+  1.7 times as long. With `antialias.cutoff` set above 2/3 the phase factors of the atoms are summed directly
+  instead, at a cost that grows with the number of atoms
+- The finite projection, `projection="finite"`, no longer depends on where an atom sits inside a pixel either
+  ([#747](https://github.com/abTEM/abTEM/issues/747)). It interpolated the potential itself at the pixels,
+  which aliased its sharp core: in the same test a carbon atom on 0.1 Å pixels was 17 % low on a pixel, 5 %
+  between two and 11 % between four. Its radial tables now hold the potential band-limited to the grid.
+  **Results change**: high-angle signals rise, `GPAWPotential` and `ChargeDensityPotential` included, and
+  values of the potential within about five pixels of a nucleus differ, by a few per cent closest to it,
+  as for the infinite projection. It builds about as fast as before on a CPU and up to 8 times as fast on a GPU,
+  where the integrals along z are now interpolated on the device
 - `grid.round-to-fast-fft` takes `1` and `0` as `true` and `false`, so `ABTEM_GRID__ROUND_TO_FAST_FFT=1` works; it
   raised a `ValueError` at every `Potential` ([PR #734](https://github.com/abTEM/abTEM/pull/734))
 - `potential.slice-chunk-size` set to a value that `int()` does not turn into a positive integer (`null`, `0`,

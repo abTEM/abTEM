@@ -7,8 +7,8 @@ master patterns use the same source.
 
 The emitting atoms are placed on the multislice grid the way abTEM places them
 for an infinite projection: each in its own slice
-(:class:`~abtem.slicing.SliceIndexedAtoms`), as a sub-pixel delta
-(:func:`~abtem.integrals.superpose_deltas`) with the sinc correction, weighted
+(:class:`~abtem.slicing.SliceIndexedAtoms`), as a delta function at its exact
+position (:func:`~abtem.integrals.delta_spectrum`), weighted
 atom by atom by how the incident beam lights them. Thermal smearing of the
 emitters comes from building the specimen as :class:`~abtem.FrozenPhonons`.
 """
@@ -23,10 +23,10 @@ from ase import Atoms
 from abtem.antialias import antialias_aperture
 from abtem.core.backend import get_array_module
 from abtem.core.energy import energy2wavelength
-from abtem.core.fft import fft2, ifft2
+from abtem.core.fft import real_from_half_spectrum
 from abtem.core.utils import get_dtype
 from abtem.inelastic.phonons import SOURCE_INDEX
-from abtem.integrals import sinc, superpose_deltas
+from abtem.integrals import delta_spectrum
 from abtem.parametrizations import validate_parametrization
 from abtem.slicing import SliceIndexedAtoms
 
@@ -149,8 +149,9 @@ class EmissionSlices:
 
         # abTEM's infinite-projection kernel, band-limited like the waves
         xp = get_array_module(device)
-        self._kernel = antialias_aperture(self._gpts, self._sampling, xp=xp) / sinc(
-            self._gpts, self._sampling, device
+        aperture = antialias_aperture(self._gpts, self._sampling, xp=xp)
+        self._kernel = aperture[:, : self._gpts[1] // 2 + 1] / float(
+            self._sampling[0] * self._sampling[1]
         )
 
     @property
@@ -185,13 +186,15 @@ class EmissionSlices:
         positions = atoms.positions[:, :2] / np.array(self._sampling)
         weights = atoms.arrays["emission"].reshape(len(atoms), -1)
 
-        real, complex_ = get_dtype(complex=False), get_dtype(complex=True)
+        real = get_dtype(complex=False)
         maps = []
         for source in range(self._n_sources):
-            array = xp.zeros(self._gpts, dtype=real)
-            array = superpose_deltas(
-                positions, array, weights=xp.asarray(weights[:, source], real)
+            deltas = delta_spectrum(
+                positions,
+                self._gpts,
+                weights=xp.asarray(weights[:, source], real),
+                xp=xp,
             )
-            maps.append(ifft2(fft2(array.astype(complex_)) * self._kernel).real)
+            maps.append(real_from_half_spectrum(deltas * self._kernel, self._gpts))
 
         return xp.stack(maps).astype(real)

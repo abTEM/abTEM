@@ -6,6 +6,7 @@ from abc import ABCMeta, abstractmethod
 from collections import OrderedDict
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from typing import TYPE_CHECKING, Callable, Optional
 
 import numba  # type: ignore
@@ -15,9 +16,9 @@ from ase.data import chemical_symbols
 from numba import jit  # type: ignore
 from scipy import integrate  # type: ignore
 from scipy.optimize import brentq  # type: ignore
-from scipy.special import erf  # type: ignore
+from scipy.special import erf, j0  # type: ignore
 
-from abtem.core import _numba_threads, backend
+from abtem.core import _numba_threads, backend, config
 from abtem.core.backend import (
     asnumpy,
     cp,
@@ -25,7 +26,7 @@ from abtem.core.backend import (
     get_array_module,
     get_ndimage_module,
 )
-from abtem.core.fft import fft2, ifft2, irfft2, real_fft2_available, rfft2
+from abtem.core.fft import full_spectrum, half_spectrum, real_from_half_spectrum
 from abtem.core.grid import (
     disk_meshgrid,
     polar_spatial_frequencies,
@@ -55,10 +56,10 @@ class _CacheStateMixin:
     """Normalise cache attributes restored from an older pickle.
 
     ``__setstate__`` gets ``__dict__`` verbatim, so an integrator pickled
-    before these caches existed -- ``_sinc_cache`` only arrived in PR #269 --
-    comes back missing them, and one pickled while they were plain dicts comes
-    back with objects that have ``.get`` but not ``.put``. The miss path, not
-    the hit path, would then raise. Restore both to the current container.
+    before one of these caches existed comes back missing it, and one pickled
+    while they were plain dicts comes back with objects that have ``.get`` but
+    not ``.put``. The miss path, not the hit path, would then raise. Restore both
+    to the current container.
     """
 
     _cache_attributes: tuple[str, ...] = ()
@@ -99,10 +100,10 @@ class _CacheStateMixin:
         miss and gives the same answer.
 
         The attribute still has to be replaced rather than trusted: an
-        integrator pickled before these caches existed (_sinc_cache post-dates
-        PR #269) comes back missing them entirely, and one pickled while they
-        were plain dicts comes back with an object that has .get but not .put,
-        so the miss path -- not the hit path -- raised AttributeError.
+        integrator pickled before one of these caches existed comes back missing it
+        entirely, and one pickled while they were plain dicts comes back with an
+        object that has .get but not .put, so the miss path -- not the hit path --
+        raised AttributeError.
         """
         self.__dict__.update(state)
         for name in self._cache_attributes:
@@ -310,12 +311,8 @@ def correction_projected_scattering_factors(
     long_range = long_range.projected_scattering_factor(symbol)
 
     correction = short_range(k**2) - long_range(k**2)
-    # A commented-out `correction /= sinc()` sat here and read like an
-    # unfinished step. It is not: integrate_on_grid divides the *summed*
-    # gaussian-plus-correction array by sinc once, so dividing here as well
-    # double-divides. Restoring it makes the result diverge rather than
-    # converge as the sampling is refined -- total ratio against the quadrature
-    # integrator goes 2.70 / 7.78 / 28.12 at gpts 128 / 256 / 512.
+    # Nothing is divided out here: `delta_spectrum` places the atoms exactly, so
+    # there is no pixel response to compensate.
     return correction
 
 
@@ -348,21 +345,6 @@ def gaussian_projection_weights(symbol, a, b, parametrization="peng"):
 
     weights = np.abs(erf(scales * b[None]) - erf(scales * a[None])) / 2
     return weights
-
-
-def _sinc_on_device(gpts, sampling, device, device_key):
-    """``sinc`` built inside the context of the device its key names."""
-    if device_key == "cpu":
-        return sinc(gpts, sampling, "cpu")
-
-    if device_key == "mps":
-        # one Metal device, and no context to enter
-        return sinc(gpts, sampling, "mps")
-
-    import cupy as cp  # noqa: PLC0415 -- optional dependency
-
-    with cp.cuda.Device(device_key[1]):
-        return sinc(gpts, sampling, "gpu")
 
 
 # Largest scale-relative deviation between a Gaussian-form parametrization and
@@ -462,7 +444,7 @@ class GaussianProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
     a slice matters, and this class where periodicity does.
     """
 
-    _cache_attributes = ("_gaussians", "_corrections", "_sinc_cache")
+    _cache_attributes = ("_gaussians", "_corrections", "_band_limits")
 
     def __init__(
         self,
@@ -498,7 +480,7 @@ class GaussianProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         # here with the key they always needed and excluded from __getstate__.
         self._gaussians = _DeviceArrayCache()
         self._corrections = _DeviceArrayCache()
-        self._sinc_cache = _DeviceArrayCache()
+        self._band_limits = _DeviceArrayCache()
 
     @property
     def cutoff_tolerance(self):
@@ -582,7 +564,7 @@ class GaussianProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         xp = get_array_module(device)
         fp_dtype = get_dtype(complex=False)
         cx_dtype = get_dtype(complex=True)
-        positions = (positions[:, :2] / sampling).astype(fp_dtype)
+        positions = positions[:, :2] / sampling
         # The parametrization helpers are host-only, so move their results
         # across before they meet a device array. Cast on the way: the
         # parameters are float64 regardless of the configured precision, so
@@ -592,27 +574,21 @@ class GaussianProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
             gaussians = xp.asarray(gaussians, dtype=fp_dtype)
             weights = xp.asarray(weights, dtype=fp_dtype)
 
-        array = xp.zeros(gpts, dtype=cx_dtype)
+        spectrum = xp.zeros((gpts[0], gpts[1] // 2 + 1), dtype=cx_dtype)
         # Was hardcoded to 5 while the parametrization became configurable, so
         # a six-term parametrization silently dropped its last Gaussian and a
         # three-term one raised IndexError.
         for i in range(len(gaussians)):
-            # Superpose into a real array and cast afterwards, as the infinite
-            # projection does: cupy's scatter-add has no complex overload.
-            temp = xp.zeros(gpts, dtype=fp_dtype)
-            superpose_deltas(positions, temp, weights=weights[i])
-            array += fft2(temp.astype(cx_dtype), overwrite_x=True) * gaussians[
-                i
-            ].astype(cx_dtype)
+            deltas = delta_spectrum(positions, gpts, weights=weights[i], xp=xp)
+            spectrum += deltas * gaussians[i][:, : spectrum.shape[1]].astype(cx_dtype)
 
-        return array
+        return spectrum
 
     def _integrate_corrections(self, positions, symbol, a, b, gpts, sampling, device):
         corrections = self.get_corrections(symbol, gpts, sampling)
 
         xp = get_array_module(device)
         fp_dtype = get_dtype(complex=False)
-        cx_dtype = get_dtype(complex=True)
         if xp is not np:
             # Real, not complex: the imaginary part is identically zero, so a
             # complex cast saved nothing at float32 and doubled the transfer at
@@ -620,15 +596,9 @@ class GaussianProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
             corrections = xp.asarray(corrections, dtype=fp_dtype)
 
         positions = positions[(positions[:, 2] >= a) * (positions[:, 2] < b)]
-        positions = (positions[:, :2] / sampling).astype(fp_dtype)
+        deltas = delta_spectrum(positions[:, :2] / sampling, gpts, xp=xp)
 
-        array = xp.zeros(gpts, dtype=fp_dtype)
-
-        superpose_deltas(positions, array)
-
-        corrections = fft2(array.astype(cx_dtype), overwrite_x=False) * corrections
-
-        return corrections
+        return deltas * corrections[:, : deltas.shape[1]]
 
     def integrate_on_grid(
         self,
@@ -641,31 +611,24 @@ class GaussianProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
     ) -> np.ndarray:
         xp = get_array_module(device)
 
-        array = xp.zeros(gpts, dtype=get_dtype(complex=True))
+        spectrum = xp.zeros(
+            (gpts[0], gpts[1] // 2 + 1), dtype=get_dtype(complex=True)
+        )
         for number in np.unique(atoms.numbers):
             positions = atoms.positions[atoms.numbers == number]
             symbol = chemical_symbols[number]
 
-            array += self._integrate_gaussians(
+            spectrum += self._integrate_gaussians(
                 positions, symbol, a, b, gpts, sampling, device
             )
-            array += self._integrate_corrections(
+            spectrum += self._integrate_corrections(
                 positions, symbol, a, b, gpts, sampling, device
             )
 
-        # `array` is already on the device this result must live on, so use it
-        # as the anchor rather than the ambient CUDA context, and build the
-        # sinc there too -- keying on one device while allocating on another is
-        # the half-fix PR #388 had to correct.
-        device_key = _device_cache_key(device, like=array)
-        sinc_key = (tuple(gpts), tuple(sampling), device_key, _precision_key())
-        sinc_array = self._sinc_cache.get(sinc_key)
-        if sinc_array is None:
-            sinc_array = self._sinc_cache.put(
-                sinc_key, _sinc_on_device(gpts, sampling, device, device_key)
-            )
+        spectrum *= _cached_band_limit(self._band_limits, gpts, spectrum)
+        spectrum /= float(sampling[0] * sampling[1])
 
-        return ifft2(array / sinc_array).real
+        return real_from_half_spectrum(spectrum, gpts)
 
 
 def _emulates_float64_on_metal(xp, gpts, device=None) -> bool:
@@ -779,6 +742,271 @@ def superpose_deltas(
     return array
 
 
+# Width in pixels, and shape as a multiple of the width, of the kernel that
+# `delta_spectrum` spreads each atom with, by the precision. Its error up to
+# `_KERNEL_ACCURATE_UP_TO` is below 1e-6 in single and 1e-12 in double precision.
+_SPREADING_KERNELS = {"float32": (10, 2.0), "float64": (18, 2.0625)}
+# fraction of the Nyquist frequency of each axis
+_KERNEL_ACCURATE_UP_TO = 2 / 3
+# Atoms spread at once, which bounds the memory of their weights
+_ATOMS_PER_SPREAD = 16384
+
+
+@lru_cache(maxsize=64)
+def _kernel_fourier_transform(n: int, count: int, width: int, beta: float):
+    """Fourier transform of the spreading kernel at the first `count` frequencies of
+    an axis of `n` points, on the host."""
+    nodes, weights = np.polynomial.legendre.leggauss(400)
+    kernel = np.exp(beta * (np.sqrt(1.0 - nodes**2) - 1.0))
+    j = np.arange(count)
+    k = np.minimum(j, n - j) / n
+    return (weights * kernel * (width / 2)) @ np.cos(np.pi * width * np.outer(nodes, k))
+
+
+def _kernel_weights(xp, positions: np.ndarray, n: int, width: int, beta: float):
+    """The `width` pixels that each of the positions (in pixels, on the host) is
+    spread over along an axis of `n` points, and the kernel there."""
+    fp_dtype = get_dtype(complex=False)
+    first = np.ceil(positions - width / 2)
+    # the distance to the first pixel is small, so it keeps its digits in single
+    # precision however large the grid
+    shift = xp.asarray(first - positions, dtype=fp_dtype)
+    first = xp.asarray((first % n).astype(np.int64))
+
+    offsets = xp.arange(width)
+    z = (shift[:, None] + xp.asarray(offsets, dtype=fp_dtype)[None]) * (2.0 / width)
+    values = 1.0 - z * z
+    values = xp.exp(beta * (xp.sqrt(xp.where(values > 0.0, values, 0.0)) - 1.0))
+
+    # exact at k = 0, which conserves the integral of the potential
+    integral = float(_kernel_fourier_transform(n, 1, width, beta)[0])
+    values *= integral / values.sum(axis=1)[:, None]
+    return (first[:, None] + offsets[None]) % n, values
+
+
+@jit(nopython=True, nogil=True)
+def _add_kernels(grid, rows, row_values, columns, column_values, weights):
+    for p in range(rows.shape[0]):
+        for a in range(rows.shape[1]):
+            row = rows[p, a]
+            value = row_values[p, a] * weights[p]
+            for b in range(columns.shape[1]):
+                grid[row, columns[p, b]] += value * column_values[p, b]
+
+
+def _spread_delta_spectrum(
+    positions: np.ndarray,
+    gpts: tuple[int, int],
+    weights: Optional[np.ndarray],
+    xp,
+) -> np.ndarray:
+    """`delta_spectrum` by spreading the atoms over a few pixels each with a smooth
+    kernel, transforming, and dividing by the transform of the kernel."""
+    n, m = gpts
+    fp_dtype = get_dtype(complex=False)
+    width, shape = _SPREADING_KERNELS[np.dtype(fp_dtype).name]
+    beta = shape * width
+
+    # A GPU adds the kernels in no fixed order, and floating-point numbers then round
+    # differently from run to run. Integers add exactly in any order, so there the grid
+    # is summed in fixed point, scaled for the largest sum a pixel could hold.
+    fixed_point = cp is not None and xp is cp
+    if fixed_point:
+        total = len(positions) if weights is None else float(xp.abs(weights).sum())
+        peak = float(
+            _kernel_fourier_transform(n, 1, width, beta)[0]
+            * _kernel_fourier_transform(m, 1, width, beta)[0]
+        )
+        scale = float(2.0 ** np.floor(np.log2(2.0**62 / max(total * peak, 1.0))))
+
+    if xp is np:
+        grid = np.zeros((n, m), dtype=fp_dtype)
+    else:
+        flat = xp.zeros(n * m, dtype=np.int64 if fixed_point else fp_dtype)
+
+    for start in range(0, len(positions), _ATOMS_PER_SPREAD):
+        block = slice(start, start + _ATOMS_PER_SPREAD)
+        rows, row_values = _kernel_weights(xp, positions[block, 0], n, width, beta)
+        columns, column_values = _kernel_weights(
+            xp, positions[block, 1], m, width, beta
+        )
+
+        if xp is np:
+            # in the precision they come in: the Gaussian weights are float64
+            block_weights = (
+                np.ones(len(rows), dtype=fp_dtype)
+                if weights is None
+                else np.asarray(weights[block])
+            )
+            _add_kernels(
+                grid, rows, row_values, columns, column_values, block_weights
+            )
+        else:
+            if weights is not None:
+                block_weights = xp.asarray(weights[block], dtype=fp_dtype)
+                row_values = row_values * block_weights[:, None]
+            index = rows[:, :, None] * m + columns[:, None, :]
+            values = row_values[:, :, None] * column_values[:, None, :]
+            if fixed_point:
+                values = xp.rint(values * scale).astype(np.int64)
+            xp.add.at(flat, index.reshape(-1), values.reshape(-1))
+
+    if fixed_point:
+        grid = (flat.astype(fp_dtype) / scale).reshape((n, m))
+    elif xp is not np:
+        grid = flat.reshape((n, m))
+
+    kx = _kernel_fourier_transform(n, n, width, beta)
+    ky = _kernel_fourier_transform(m, m // 2 + 1, width, beta)
+    spectrum = half_spectrum(grid)
+    spectrum /= xp.asarray(kx, dtype=fp_dtype)[:, None]
+    spectrum /= xp.asarray(ky, dtype=fp_dtype)[None]
+    return spectrum
+
+
+# Atoms per matrix product in `_summed_delta_spectrum`, which bounds the memory of the
+# phase factors to this many complex numbers per grid point along an axis.
+_ATOMS_PER_PRODUCT = 1024
+
+
+def _phase_factors(xp, positions: np.ndarray, n: int, count: int) -> np.ndarray:
+    """``exp(-2πi j x / n)`` for the positions `x` (in pixels, on the host) at the
+    first `count` frequency indices `j` of an axis of `n` points: shape
+    ``(count, len(positions))``."""
+    fp_dtype = get_dtype(complex=False)
+    whole = np.floor(positions)
+    fraction = xp.asarray(positions - whole, dtype=fp_dtype)
+    whole = xp.asarray((whole % n).astype(np.int64))
+
+    j = xp.arange(count)
+    j = xp.where(j < (n + 1) // 2, j, j - n)
+
+    # ``j * whole`` is reduced modulo n in integers, which leaves an angle of order
+    # one: ``j * x / n`` itself would lose digits in single precision on large grids.
+    turns = xp.asarray((j[:, None] * whole[None]) % n, dtype=fp_dtype)
+    turns += xp.asarray(j, dtype=fp_dtype)[:, None] * fraction[None]
+    # a Python float, which keeps the angle in the precision of `turns`
+    angle = turns * float(-2 * np.pi / n)
+    phases = xp.cos(angle) + 1j * xp.sin(angle)
+
+    if n % 2 == 0:
+        # -n/2 and n/2 are one frequency, of which a real field holds the mean
+        # from the angle: CuPy gets `phases[i] = phases[i].real` wrong
+        phases[n // 2] = xp.cos(angle[n // 2])
+
+    return phases
+
+
+def _summed_delta_spectrum(
+    positions: np.ndarray,
+    gpts: tuple[int, int],
+    weights: Optional[np.ndarray],
+    xp,
+) -> np.ndarray:
+    """`delta_spectrum` as the sum of the phase factors of the atoms, exact at every
+    frequency, at a cost that grows with the number of atoms times the number of
+    pixels."""
+    n, m = gpts
+    spectrum = xp.zeros((n, m // 2 + 1), dtype=get_dtype(complex=True))
+
+    for start in range(0, len(positions), _ATOMS_PER_PRODUCT):
+        block = slice(start, start + _ATOMS_PER_PRODUCT)
+        rows = _phase_factors(xp, positions[block, 0], n, n)
+
+        if weights is not None:
+            rows = rows * weights[block]
+
+        spectrum += rows @ _phase_factors(xp, positions[block, 1], m, m // 2 + 1).T
+
+    return spectrum
+
+
+def delta_spectrum(
+    positions: np.ndarray,
+    gpts: tuple[int, int],
+    weights: Optional[np.ndarray] = None,
+    xp=np,
+) -> np.ndarray:
+    """
+    Fourier transform of a superposition of periodic delta functions at exact
+    positions, as the half spectrum of a real field (the layout of
+    ``numpy.fft.rfft2``).
+
+    Each delta function contributes ``exp(-2πi k·r)``, so that the result does not
+    depend on where `r` lies within a pixel. This holds up to the antialiasing
+    cutoff (`antialias.cutoff`), to about the rounding of the precision: the atoms
+    are spread over a few pixels with a smooth kernel, whose transform is divided
+    out. Beyond the cutoff the values are approximate, and the projection integrals
+    window them to zero at the Nyquist frequency, where a sharp cut would ring in
+    real space around a point between pixels. With a cutoff above 2/3, where the
+    kernel is not accurate enough, the phase factors are summed directly instead.
+
+    Parameters
+    ----------
+    positions : numpy.ndarray
+        Array of 2D positions as an nx2 array, in units of pixels, on the host.
+    gpts : two int
+        Number of grid points of the real-space field.
+    weights : array, optional
+        If given each delta function is weighted by the given factor. An array of
+        the module `xp` matching the length of `positions`.
+    xp : module, optional
+        The array module to compute in (NumPy by default).
+
+    Returns
+    -------
+    spectrum : array
+        Complex array of shape ``(gpts[0], gpts[1] // 2 + 1)``.
+    """
+    positions = np.asarray(positions, dtype=np.float64)
+    # the default, 0.6666666, is just below 2/3
+    spread = float(config.get("antialias.cutoff")) <= _KERNEL_ACCURATE_UP_TO
+
+    # A sum rounds differently in a different order. Sorted, the same atoms give the
+    # same result bit for bit however they are listed, as in identical slices. The
+    # kernels on a CUDA GPU are summed in fixed point, which no order changes.
+    if xp is np or not spread:
+        order = np.lexsort((positions[:, 1], positions[:, 0]))
+        positions = positions[order]
+        if weights is not None:
+            weights = weights[xp.asarray(order)]
+
+    if spread:
+        return _spread_delta_spectrum(positions, gpts, weights, xp)
+
+    return _summed_delta_spectrum(positions, gpts, weights, xp)
+
+
+def _band_limit(gpts: tuple[int, int], cutoff: float, xp) -> np.ndarray:
+    """Window on the half spectrum of a projected potential: one up to `cutoff`,
+    falling as a raised cosine to zero at the Nyquist frequency (both as fractions
+    of the Nyquist frequency of each axis)."""
+    n, m = gpts
+    kx = xp.asarray(2 * np.fft.fftfreq(n), dtype=get_dtype(complex=False))
+    ky = xp.asarray(2 * np.arange(m // 2 + 1) / m, dtype=get_dtype(complex=False))
+    k = xp.sqrt(kx[:, None] ** 2 + ky[None] ** 2)
+    if cutoff >= 1.0:
+        return xp.ones(k.shape, dtype=k.dtype)
+    phase = (k - cutoff) / (1.0 - cutoff)
+    phase = xp.where(phase > 0.0, phase, 0.0)
+    phase = xp.where(phase < 1.0, phase, 1.0)
+    return 0.5 * (1.0 + xp.cos(np.pi * phase))
+
+
+def _cached_band_limit(cache, gpts, spectrum) -> np.ndarray:
+    """`_band_limit` on the device of `spectrum`, built once per grid. It leaves
+    every frequency inside the antialiasing aperture as it is."""
+    cutoff = float(config.get("antialias.cutoff"))
+    device_key = _device_cache_key(spectrum, like=spectrum)
+    key = (tuple(gpts), cutoff, device_key, _precision_key())
+    window = cache.get(key)
+    if window is None:
+        window = cache.put(
+            key, _band_limit(gpts, cutoff, get_array_module(spectrum))
+        )
+    return window
+
+
 class ScatteringFactorProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
     """
     A FieldIntegrator calculating infinite projections of radial potential
@@ -797,16 +1025,13 @@ class ScatteringFactorProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
     doi:10.1016/j.ultramic.2015.07.005.
     """
 
-    _cache_attributes = ("_scattering_factors", "_emulated_kernels", "_sinc_cache")
+    _cache_attributes = ("_scattering_factors", "_band_limits")
 
     def __init__(self, parametrization: str | Parametrization = "lobato"):
         self._parametrization = validate_parametrization(parametrization)
         # See _DeviceArrayCache for why this is not a functools.lru_cache.
         self._scattering_factors = _DeviceArrayCache()
-        self._emulated_kernels = _DeviceArrayCache()
-        # One array per grid, not per element: rebuilding it for every slice and
-        # element cost about as much as an FFT of the slice.
-        self._sinc_cache = _DeviceArrayCache()
+        self._band_limits = _DeviceArrayCache()
         super().__init__(periodic=True, finite=False)
 
     @property
@@ -896,65 +1121,51 @@ class ScatteringFactorProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         with cp.cuda.Device(device_key[1]):
             return self._calculate_scattering_factor(symbol, gpts, sampling, "gpu")
 
-    def _get_sinc(self, gpts, sampling, device, like):
-        """The `sinc` of the grid, built once on the device of `like` (the key names
-        the device as `get_scattering_factor`'s does)."""
-        device_key = _device_cache_key(device, like)
-        key = (tuple(gpts), tuple(sampling), device_key, _precision_key())
-        sinc_array = self._sinc_cache.get(key)
-        if sinc_array is None:
-            sinc_array = self._sinc_cache.put(
-                key, _sinc_on_device(gpts, sampling, device, device_key)
-            )
-        return sinc_array
-
     @property
     def scattering_factors(self) -> Mapping[tuple, np.ndarray]:
         """Cached projected scattering factors, keyed by element, grid and
         device."""
         return self._scattering_factors
 
-    def _emulated_kernel(self, symbol: str, gpts, sampling):
-        """The Fourier-space factor ``scattering_factor / sinc`` of an element,
-        in float64 on the host, as a double-float array on the device."""
-        from abtem.core import _double_float as double_float
+    def _integrate_spectrum(
+        self, atoms: Atoms, gpts, sampling, device, xp
+    ) -> np.ndarray:
+        """Half spectrum of the projected potential of all the atoms: the delta
+        functions of each element times its projected scattering factor."""
+        pixel_area = float(sampling[0] * sampling[1])
+        spectrum = None
+        for number in np.unique(atoms.numbers):
+            positions = atoms.positions[atoms.numbers == number]
+            deltas = delta_spectrum(positions[:, :2] / sampling, gpts, xp=xp)
 
-        key = (symbol, tuple(gpts), tuple(sampling))
-        kernel = self._emulated_kernels.get(key)
-        if kernel is None:
-            factor = self.get_scattering_factor(
-                symbol, gpts, sampling, "cpu", like=np.zeros(gpts)
+            # Anchor the cache's device key on an array the scattering factor
+            # will actually be combined with, rather than on the ambient CUDA
+            # context, which can name a different device under multi-GPU use.
+            scattering_factor = self.get_scattering_factor(
+                chemical_symbols[number], gpts, sampling, device, like=deltas
             )
-            kernel = self._emulated_kernels.put(
-                key,
-                double_float.from_numpy(
-                    np.asarray(factor, dtype=np.float64)
-                    / np.asarray(sinc(gpts, sampling, "cpu"), dtype=np.float64)
-                ),
-            )
-        return kernel
+            deltas *= scattering_factor[:, : deltas.shape[1]] / pixel_area
+
+            if spectrum is None:
+                spectrum = deltas
+            else:
+                spectrum += deltas
+
+        spectrum *= _cached_band_limit(self._band_limits, gpts, spectrum)
+
+        return spectrum
 
     def _integrate_on_grid_emulated(self, atoms: Atoms, gpts, sampling) -> np.ndarray:
         """The same projection as :meth:`integrate_on_grid` on the host, with the
-        two transforms of each element run in emulated double precision on the
-        Metal GPU. The atoms are placed on the host, where float64 is native."""
+        inverse transform run in emulated double precision on the Metal GPU. The
+        spectrum is summed on the host, where float64 is native."""
         from abtem.core import _double_float as double_float
 
-        array = np.zeros(gpts, dtype=np.float64)
-        for number in np.unique(atoms.numbers):
-            positions = atoms.positions[atoms.numbers == number]
-            positions = (positions[:, :2] / sampling).astype(np.float64)
-            deltas = superpose_deltas(positions, np.zeros(gpts, dtype=np.float64))
-
-            # The factor rides on the stores of the forward transform.
-            spectrum = double_float.fft2(
-                double_float.from_numpy(deltas),
-                post=self._emulated_kernel(chemical_symbols[number], gpts, sampling),
-            )
-            array += double_float.to_numpy(
-                double_float.fft2(spectrum, inverse=True)
-            ).real
-        return array
+        spectrum = self._integrate_spectrum(atoms, gpts, sampling, "cpu", np)
+        field = double_float.fft2(
+            double_float.from_numpy(full_spectrum(spectrum, gpts[1])), inverse=True
+        )
+        return double_float.to_numpy(field).real.copy()
 
     def integrate_on_grid(
         self,
@@ -972,57 +1183,9 @@ class ScatteringFactorProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         if _emulates_float64_on_metal(xp, gpts, device):
             return self._integrate_on_grid_emulated(atoms, gpts, sampling)
 
-        fp_dtype = get_dtype(complex=False)
-        # The real transforms sum the elements as half spectra and transform the sum
-        # once; the complex ones transform each element and add the real slices.
-        real = real_fft2_available(xp.zeros(1, dtype=fp_dtype))
-        array = None if real else xp.zeros(gpts, dtype=fp_dtype)
-        spectrum = None
-        for number in np.unique(atoms.numbers):
-            positions = atoms.positions[atoms.numbers == number]
+        spectrum = self._integrate_spectrum(atoms, gpts, sampling, device, xp)
 
-            positions = (positions[:, :2] / sampling).astype(fp_dtype)
-
-            temp_array = xp.zeros(gpts, dtype=fp_dtype)
-
-            temp_array = superpose_deltas(positions, temp_array)
-
-            # Anchor the cache's device key on an array the scattering factor
-            # will actually be combined with, rather than on the ambient CUDA
-            # context, which can name a different device under multi-GPU use.
-            scattering_factor = self.get_scattering_factor(
-                chemical_symbols[number], gpts, sampling, device, like=temp_array
-            )
-            sinc_array = self._get_sinc(gpts, sampling, device, like=temp_array)
-
-            if real:
-                # The deltas are real and the factor is real and even, so the
-                # spectrum is Hermitian and its half holds all of it: the same
-                # transform for half the work and memory.
-                temp_array = rfft2(temp_array)
-                half = temp_array.shape[-1]
-                temp_array *= scattering_factor[:, :half] / sinc_array[:, :half]
-                if spectrum is None:
-                    spectrum = temp_array
-                else:
-                    spectrum += temp_array
-                continue
-
-            temp_array = temp_array.astype(get_dtype(complex=True))
-
-            temp_array = fft2(temp_array, overwrite_x=True)
-
-            temp_array *= scattering_factor / sinc_array
-
-            # if not fourier_space:
-            temp_array = ifft2(temp_array, overwrite_x=True).real
-
-            array += temp_array
-
-        if real:
-            return irfft2(spectrum, s=tuple(gpts))
-
-        return array
+        return real_from_half_spectrum(spectrum, gpts)
 
 
 # Deliberately not numba parallel=True: the workqueue threading layer (the
@@ -1225,6 +1388,57 @@ class ProjectionIntegralTable:
         b = np.atleast_1d(np.asarray(b, dtype=self._limits.dtype))
         return self._interpolate(b) - self._interpolate(a)
 
+    def _brackets(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """The limit below each of `x` and the weight of the one above it."""
+        idx = np.searchsorted(self._limits, x, side="right") - 1
+        idx = np.clip(idx, 0, len(self._limits) - 2)
+        x0 = self._limits[idx]
+        return idx, (x - x0) / (self._limits[idx + 1] - x0)
+
+    def _integrate_compiled(
+        self, a: np.ndarray, b: np.ndarray, dtype: np.dtype
+    ) -> np.ndarray:
+        """`integrate` on the host in `dtype`, in one pass over the table."""
+        out = np.empty((len(a), self._values.shape[1]), dtype=dtype)
+        _integrate_rows(out, self._values, *self._brackets(a), *self._brackets(b))
+        return out
+
+    def _integrate_on_device(
+        self, a: np.ndarray, b: np.ndarray, values, dtype: np.dtype
+    ):
+        """`integrate` on the device of `values`, a copy of the table there."""
+        xp = get_array_module(values)
+
+        def interpolate(x):
+            idx, weights = self._brackets(x)
+            idx = xp.asarray(idx)
+            lower = values[idx]
+            upper = values[idx + 1]
+            upper -= lower
+            upper *= xp.asarray(weights)[:, None]
+            upper += lower
+            return upper
+
+        # in blocks, which bounds the device memory the double precision takes
+        out = xp.empty((len(a), values.shape[1]), dtype=dtype)
+        for start in range(0, len(a), _ROWS_PER_INTERPOLATION):
+            block = slice(start, start + _ROWS_PER_INTERPOLATION)
+            integrals = interpolate(b[block])
+            integrals -= interpolate(a[block])
+            out[block] = integrals
+        return out
+
+
+@jit(nopython=True, nogil=True)
+def _integrate_rows(out, values, lower, lower_weights, upper, upper_weights):
+    for p in range(out.shape[0]):
+        i, v = lower[p], lower_weights[p]
+        j, w = upper[p], upper_weights[p]
+        for r in range(out.shape[1]):
+            out[p, r] = (values[j, r] + w * (values[j + 1, r] - values[j, r])) - (
+                values[i, r] + v * (values[i + 1, r] - values[i, r])
+            )
+
 
 def optimize_cutoff(func: Callable, tolerance: float, a: float, b: float) -> float:
     """
@@ -1250,6 +1464,80 @@ def optimize_cutoff(func: Callable, tolerance: float, a: float, b: float) -> flo
     return f
 
 
+# Å: the distance from the atom within which the limits of the integral table are
+# refined, and the length that sets how close they come at the atom
+_REFINED = 1.0
+_LIMIT_SCALE = 0.02
+# relative step between the radii of the integral table
+_RADIAL_STEP = 0.02
+_ROWS_PER_INTERPOLATION = 4096
+
+
+def _integrals_along_z(
+    potential: Callable, rho: np.ndarray, limits: np.ndarray, order: int
+) -> np.ndarray:
+    """
+    Integrals of the potential along z from the first of the `limits` to each of
+    them, at the distances `rho` from the axis through the atom: shape
+    ``(len(rho), len(limits))``. The limits are symmetric about zero.
+    """
+    half = limits[: len(limits) // 2 + 1]
+    # with z = rho sinh(t) the integrand stays smooth however close to the atom
+    t = np.arcsinh(half[None] / rho[:, None])
+    nodes, weights = np.polynomial.legendre.leggauss(order)
+    middle = (t[:, 1:] + t[:, :-1])[..., None] / 2
+    width = (t[:, 1:] - t[:, :-1])[..., None] / 2
+    radius = rho[:, None, None] * np.cosh(middle + width * nodes)
+    pieces = (potential(radius) * radius) @ weights * width[..., 0]
+    below = np.concatenate(
+        (np.zeros((len(rho), 1)), np.cumsum(pieces, axis=1)), axis=1
+    )
+    # the potential is even in z
+    return np.concatenate((below, 2 * below[:, -1:] - below[:, -2::-1]), axis=1)
+
+
+def _band_limit_radial(
+    values: np.ndarray,
+    rho: np.ndarray,
+    rho_weights: np.ndarray,
+    radial_gpts: np.ndarray,
+    k_max: float,
+) -> np.ndarray:
+    """
+    Remove the frequencies above `k_max` from radial functions in the plane, tapering
+    from the antialiasing cutoff as `_band_limit` does, by a Hankel transform from the
+    quadrature radii `rho` and one back to `radial_gpts`.
+
+    `values` holds one function per column, at `rho`; the result at `radial_gpts`.
+    """
+    k_taper = min(float(config.get("antialias.cutoff")), 1.0) * k_max
+    cutoff = radial_gpts[-1]
+    # the integrands oscillate about 2 k_max cutoff times
+    count = max(200, int(7 * k_max * cutoff))
+
+    k, k_weights, window = [], [], []
+    for lower, upper in ((0.0, k_taper), (k_taper, k_max)):
+        if upper <= lower:
+            continue
+        x, w = np.polynomial.legendre.leggauss(
+            max(32, int(count * (upper - lower) / k_max))
+        )
+        nodes = (lower + upper) / 2 + (upper - lower) / 2 * x
+        k.append(nodes)
+        k_weights.append((upper - lower) / 2 * w)
+        if lower < k_taper:
+            window.append(np.ones_like(nodes))
+        else:
+            phase = (nodes - k_taper) / (k_max - k_taper)
+            window.append(0.5 * (1.0 + np.cos(np.pi * phase)))
+
+    k, k_weights, window = map(np.concatenate, (k, k_weights, window))
+    forward = 2 * np.pi * j0(2 * np.pi * np.outer(k, rho)) * (rho * rho_weights)
+    backward = 2 * np.pi * j0(2 * np.pi * np.outer(radial_gpts, k))
+    backward *= k * k_weights * window
+    return backward @ (forward @ values)
+
+
 def cutoff_taper(radial_gpts, cutoff, taper):
     taper_start = taper * cutoff
     taper_mask = radial_gpts > taper_start
@@ -1266,6 +1554,11 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
     Projection integration plan for calculating finite projection integrals based on
     Gaussian quadrature rule.
 
+    The integrals are tabulated radially for each element, holding no frequency in
+    the plane above the Nyquist frequency of the grid (tapered from the antialiasing
+    cutoff), and interpolated at the pixels around each atom. The result therefore
+    does not depend on where an atom sits inside a pixel.
+
     Parameters
     ----------
     parametrization : str or Parametrization, optional
@@ -1279,11 +1572,14 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         atomic potential starts tapering
         to zero. Default is 0.85.
     integration_step : float, optional
-        The step size between integration limits used for calculating the integral
-        table. Default is 0.02.
+        The step between the integration limits along z of the integral table [Å].
+        Within 1 Å of the atom the limits are closer, in proportion to the distance.
+        Default is 0.02.
     quad_order : int, optional
-        Order of quadrature integration passed to scipy.integrate.fixed_quad.
-        Default is 8.
+        Order of the Gauss-Legendre quadrature between two limits. Default is 8.
+    inner_cutoff_factor : float, optional
+        The smallest radius of the integral table is the finest sampling divided by
+        25 times this factor. Default is 2.
     """
 
     _cache_attributes = ("_tables", "_sorted_disks", "_device_arrays")
@@ -1359,7 +1655,8 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
 
     @staticmethod
     def _radial_gpts(inner_cutoff: float, cutoff: float) -> np.ndarray:
-        num_points = int(np.ceil(cutoff / inner_cutoff))
+        # geometric, as the interpolation kernels expect, in steps of 2 %
+        num_points = int(np.ceil(np.log(cutoff / inner_cutoff) / _RADIAL_STEP)) + 1
         return np.geomspace(inner_cutoff, cutoff, num_points)
 
     @staticmethod
@@ -1375,58 +1672,52 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         ) / 2
         return taper_values
 
-    def _integral_limits(self, cutoff: float):
-        limits = np.linspace(-cutoff, 0, int(np.ceil(cutoff / self._integration_step)))
-        return np.concatenate((limits, -limits[::-1][1:]))
+    def _integral_limits(self, cutoff: float) -> np.ndarray:
+        # `integration_step` apart far from the atom. Within _REFINED of it, where
+        # the integral turns sharply, closer in proportion to the distance, down to
+        # a floor set by _LIMIT_SCALE.
+        step = self._integration_step
+        refined = min(_REFINED, cutoff)
+        extent = np.arcsinh(refined / _LIMIT_SCALE)
+        count = int(np.ceil(extent * refined / step))
+        near = _LIMIT_SCALE * np.sinh(np.linspace(-extent, 0.0, count + 1))
+        near[0] = -refined
+        far = np.linspace(-cutoff, -refined, int(np.ceil((cutoff - refined) / step)) + 1)
+        half = np.concatenate((far[:-1], near))
+        return np.concatenate((half, -half[-2::-1]))
 
     def _calculate_integral_table(
         self, symbol: str, sampling: tuple[float, float]
     ) -> ProjectionIntegralTable:
+        """
+        The integrals of the potential along z, band-limited to the grid in the plane.
+
+        The interpolation samples the table at the pixels around each atom. Samples of
+        the potential itself would alias its sharp core, by an amount that depends on
+        where the atom sits inside a pixel. Samples of the potential holding no
+        frequency above the Nyquist frequency of the grid hold its Fourier
+        coefficients exactly, wherever the atom sits.
+        """
         potential = self.parametrization.potential(symbol)
         cutoff = self.cutoff(symbol)
+        # the coarser axis: a radial function has one band limit
+        k_max = 0.5 / max(sampling)
 
-        inner_limit = min(sampling) / self._inner_cutoff_factor
-        radial_gpts = self._radial_gpts(inner_limit, cutoff)
+        # radii for the Hankel transform, dense at the atom
+        x, w = np.polynomial.legendre.leggauss(max(400, int(8 * k_max * cutoff)))
+        x, w = (x + 1) / 2, w / 2
+        rho, rho_weights = cutoff * x**2, 2 * cutoff * x * w
+
         limits = self._integral_limits(cutoff)
+        values = _integrals_along_z(potential, rho, limits, self._quad_order)
+        values *= self._taper_values(rho, cutoff, self._taper)[:, None]
 
-        # def potential_blurred(r, func):
-        #     ri = np.linspace(-4, 4, 101)[(None,) * len(r.shape)]
-        #     r = r[..., None]
-        #     r = np.abs(r + ri)
-        #     f = (
-        #         func(r) * r[None, None] ** 2 * np.exp(-(ri**2) / 0.1)[None, None]
-        #     ).sum(-1)
-        #     return f
-        #
-        # potential_blurred_ = lambda r: potential_blurred(r, potential)
-        #
-        # projection = lambda z: potential_blurred_(
-        #     np.sqrt(radial_gpts[:, None] ** 2 + z[None] ** 2)
-        # )
+        radial_gpts = self._radial_gpts(
+            min(sampling) / (25 * self._inner_cutoff_factor), cutoff
+        )
+        table = _band_limit_radial(values, rho, rho_weights, radial_gpts, k_max)
 
-        # projection = lambda z: potential(
-        #    np.sqrt(radial_gpts[:, None] ** 2 + z[None] ** 2)
-        # )
-
-        def project_along_z(z):
-            return potential(np.sqrt(radial_gpts[:, None] ** 2 + z[None] ** 2))
-
-        # * np.exp(-(radial_gpts[:, None] ** 2) / 10000)
-
-        table = np.zeros((len(limits) - 1, len(radial_gpts)))
-        table[0, :] = integrate.fixed_quad(
-            project_along_z, -limits[0] * 2, limits[0], n=self._quad_order
-        )[0]
-
-        for j, (a, b) in enumerate(zip(limits[1:-1], limits[2:])):
-            table[j + 1] = (
-                table[j]
-                + integrate.fixed_quad(project_along_z, a, b, n=self._quad_order)[0]
-            )
-
-        table = table * self._taper_values(radial_gpts, cutoff, self._taper)[None]
-
-        return ProjectionIntegralTable(radial_gpts, limits[1:], table)
+        return ProjectionIntegralTable(radial_gpts, limits, table.T)
 
     def get_integral_table(self, symbol, sampling):
         """
@@ -1445,7 +1736,13 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         projection_integral_table :
             ProjectionIntegralTable
         """
-        key = (symbol, tuple(sampling), _precision_key())
+        # the band limit of the table starts at the antialiasing cutoff
+        key = (
+            symbol,
+            tuple(sampling),
+            _precision_key(),
+            float(config.get("antialias.cutoff")),
+        )
         table = self._tables.get(key)
         if table is None:
             table = self._tables.put(
@@ -1539,15 +1836,29 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
             # bounds how much of the sorted disk the kernels need at all.
             max_disk_count = int(disk_counts.max()) if len(disk_counts) else 0
 
-            # Transfer the integral table and radial grid to the compute dtype
-            # (float32 or float64 according to the precision config) so that all
-            # subsequent GPU operations stay in the configured precision.
-            # Without the explicit dtype, table.integrate() returns numpy float64
-            # and xp.asarray() would preserve that, creating a full float64 GPU
-            # allocation even when precision='float32'.
-            radial_potential = xp.asarray(
-                table.integrate(shifted_a, shifted_b), dtype=fp_dtype
-            )
+            # The integrals of each atom between the slice limits, in the compute
+            # dtype (float32 or float64 according to the precision config) so that
+            # all subsequent GPU operations stay in the configured precision. They
+            # are differences of the table's cumulative integrals, taken in double
+            # precision before the cast.
+            if xp is cp:
+                table_key = ("table",) + disk_key + (
+                    float(config.get("antialias.cutoff")),
+                    _device_cache_key(device, like=array),
+                )
+                table_device = self._device_arrays.get(table_key)
+                if table_device is None:
+                    with array.device:
+                        table_device = self._device_arrays.put(
+                            table_key, cp.asarray(table.values)
+                        )
+                radial_potential = table._integrate_on_device(
+                    shifted_a, shifted_b, table_device, fp_dtype
+                )
+            else:
+                radial_potential = xp.asarray(
+                    table._integrate_compiled(shifted_a, shifted_b, fp_dtype)
+                )
             radial_gpts_device = xp.asarray(table.radial_gpts, dtype=fp_dtype)
 
             positions = xp.asarray(positions, dtype=fp_dtype)
