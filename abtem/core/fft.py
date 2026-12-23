@@ -1026,6 +1026,17 @@ def full_spectrum(x, m: int):
     return full
 
 
+def half_spectrum(x):
+    """The half spectrum (the layout of `rfft2`) of the real 2D data `x`, by `rfft2`
+    where the FFT library has it and by the complex transform where it has not."""
+    if real_fft2_available(x):
+        return rfft2(x)
+    complex_dtype = get_dtype(complex=True)
+    full = fft2(x.astype(complex_dtype), overwrite_x=True)
+    # a copy, not a view that would keep the other half alive
+    return full[:, : x.shape[1] // 2 + 1].copy()
+
+
 def real_from_half_spectrum(x, s: tuple[int, int]):
     """The real data of shape `s` with the half spectrum `x`, by `irfft2` where the
     FFT library has it and by the complex inverse transform where it has not."""

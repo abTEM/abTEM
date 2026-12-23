@@ -399,7 +399,7 @@ def instrument(profiler):
         "_calculate_integral_table",
         "potential: integral table (cache miss)",
     )
-    wrap(integrals, "delta_spectrum", "potential: phase factors of the atoms")
+    wrap(integrals, "delta_spectrum", "potential: spectrum of the atoms")
     wrap(integrals, "real_from_half_spectrum", "potential: inverse FFT of the slice")
     wrap(
         integrals,

@@ -7,6 +7,7 @@ from hypothesis import given
 import abtem
 from abtem.core.backend import asnumpy, get_array_module
 from abtem.core.fft import real_fft2_available
+from abtem.core.utils import get_dtype
 from abtem.integrals import (
     _MAX_CACHE_ENTRIES,
     _MAX_SCATTERING_FACTOR_ENTRIES,
@@ -526,25 +527,40 @@ class TestAtomsArePlacedExactly:
             assert ratio.max() < 0.9
             assert np.abs(tapered)[k >= 1.0].max() < 1e-6 * np.abs(tapered).max()
 
-    @pytest.mark.parametrize("gpts", [(8, 10), (9, 7)], ids=["even", "odd"])
+    @pytest.mark.parametrize("precision", ["float32", "float64"])
+    @pytest.mark.parametrize("cutoff", [2 / 3, 1.0], ids=["kernel", "sum"])
+    @pytest.mark.parametrize(
+        "gpts", [(8, 10), (9, 7), (64, 81)], ids=["even", "odd", "large"]
+    )
     @devices
-    def test_delta_spectrum_is_the_sum_of_the_phases(self, device, gpts, monkeypatch):
+    def test_delta_spectrum_is_the_sum_of_the_phases(
+        self, device, gpts, cutoff, precision, monkeypatch
+    ):
         import abtem.integrals as integrals
 
-        # several matrix products for one set of atoms
+        # in several blocks
         monkeypatch.setattr(integrals, "_ATOMS_PER_PRODUCT", 3)
+        monkeypatch.setattr(integrals, "_ATOMS_PER_SPREAD", 3)
         xp = get_array_module(device)
+        if precision == "float64" and device == "mps":
+            pytest.skip("no double precision on Metal")
         rng = np.random.default_rng(2)
         # in pixels, and some of them outside the grid
         positions = rng.uniform(-1, 2, (8, 2)) * gpts
         weights = rng.uniform(0.5, 1.5, 8)
 
-        got = integrals.delta_spectrum(
-            positions,
-            gpts,
-            weights=xp.asarray(weights, dtype=np.float32),
-            xp=xp,
-        )
+        def spectrum(order):
+            with abtem.config.set(
+                {"precision": precision, "antialias.cutoff": cutoff}
+            ):
+                return integrals.delta_spectrum(
+                    positions[order],
+                    gpts,
+                    weights=xp.asarray(weights[order], dtype=get_dtype()),
+                    xp=xp,
+                )
+
+        got = spectrum(np.arange(8))
         assert_array_matches_device(got, device)
 
         def phases(x, n, j):
@@ -558,17 +574,25 @@ class TestAtomsArePlacedExactly:
         columns = phases(positions[:, 1], m, np.arange(m // 2 + 1))
         expected = (rows * weights) @ columns.T
 
-        np.testing.assert_allclose(asnumpy(got), expected, rtol=0, atol=2e-5)
+        if cutoff < 1.0:
+            # the kernel is accurate inside the antialiasing aperture
+            i = 2 * np.fft.fftfreq(n)[:, None]
+            j = 2 * np.arange(m // 2 + 1)[None] / m
+            inside = np.hypot(i, j) <= cutoff
+        else:
+            inside = np.ones(expected.shape, dtype=bool)
 
-        # the order of the atoms does not change a bit of it
-        order = rng.permutation(8)
-        shuffled = integrals.delta_spectrum(
-            positions[order],
-            gpts,
-            weights=xp.asarray(weights[order], dtype=np.float32),
-            xp=xp,
+        atol = 2e-5 if precision == "float32" else 2e-11
+        np.testing.assert_allclose(
+            asnumpy(got)[inside], expected[inside], rtol=0, atol=atol
         )
-        np.testing.assert_array_equal(asnumpy(shuffled), asnumpy(got))
+
+        # the order of the atoms does not change a bit of it, where the device adds
+        # in a fixed order
+        if device == "cpu" or cutoff == 1.0:
+            np.testing.assert_array_equal(
+                asnumpy(spectrum(rng.permutation(8))), asnumpy(got)
+            )
 
 
 class TestSlicesOfSeveralElements:
@@ -652,9 +676,10 @@ class TestInfiniteProjectionUsesRealFFTs:
             assert len(inverse_calls) == 3
 
         assert real.dtype == complex_.dtype == np.dtype(precision)
-        # rounding only: the transforms differ in how they round
+        # rounding only: the transforms differ in how they round, and dividing by the
+        # transform of the spreading kernel raises that near the Nyquist frequency
         epsilon = np.finfo(precision).eps
-        assert np.abs(real - complex_).max() <= 20 * epsilon * np.abs(complex_).max()
+        assert np.abs(real - complex_).max() <= 100 * epsilon * np.abs(complex_).max()
 
     @devices
     @pytest.mark.parametrize("shape", [(8, 8), (9, 8), (8, 9), (5, 1)])

@@ -6,6 +6,7 @@ from abc import ABCMeta, abstractmethod
 from collections import OrderedDict
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from typing import TYPE_CHECKING, Callable, Optional
 
 import numba  # type: ignore
@@ -25,7 +26,7 @@ from abtem.core.backend import (
     get_array_module,
     get_ndimage_module,
 )
-from abtem.core.fft import full_spectrum, real_from_half_spectrum
+from abtem.core.fft import full_spectrum, half_spectrum, real_from_half_spectrum
 from abtem.core.grid import (
     disk_meshgrid,
     polar_spatial_frequencies,
@@ -741,7 +742,113 @@ def superpose_deltas(
     return array
 
 
-# Atoms per matrix product in `delta_spectrum`, which bounds the memory of the
+# Width in pixels, and shape as a multiple of the width, of the kernel that
+# `delta_spectrum` spreads each atom with, by the precision. Its error up to
+# `_KERNEL_ACCURATE_UP_TO` is below 1e-6 in single and 1e-12 in double precision.
+_SPREADING_KERNELS = {"float32": (10, 2.0), "float64": (18, 2.0625)}
+# fraction of the Nyquist frequency of each axis
+_KERNEL_ACCURATE_UP_TO = 2 / 3
+# Atoms spread at once, which bounds the memory of their weights
+_ATOMS_PER_SPREAD = 16384
+
+
+@lru_cache(maxsize=64)
+def _kernel_fourier_transform(n: int, count: int, width: int, beta: float):
+    """Fourier transform of the spreading kernel at the first `count` frequencies of
+    an axis of `n` points, on the host."""
+    nodes, weights = np.polynomial.legendre.leggauss(400)
+    kernel = np.exp(beta * (np.sqrt(1.0 - nodes**2) - 1.0))
+    j = np.arange(count)
+    k = np.minimum(j, n - j) / n
+    return (weights * kernel * (width / 2)) @ np.cos(np.pi * width * np.outer(nodes, k))
+
+
+def _kernel_weights(xp, positions: np.ndarray, n: int, width: int, beta: float):
+    """The `width` pixels that each of the positions (in pixels, on the host) is
+    spread over along an axis of `n` points, and the kernel there."""
+    fp_dtype = get_dtype(complex=False)
+    first = np.ceil(positions - width / 2)
+    # the distance to the first pixel is small, so it keeps its digits in single
+    # precision however large the grid
+    shift = xp.asarray(first - positions, dtype=fp_dtype)
+    first = xp.asarray((first % n).astype(np.int64))
+
+    offsets = xp.arange(width)
+    z = (shift[:, None] + xp.asarray(offsets, dtype=fp_dtype)[None]) * (2.0 / width)
+    values = 1.0 - z * z
+    values = xp.exp(beta * (xp.sqrt(xp.where(values > 0.0, values, 0.0)) - 1.0))
+
+    # exact at k = 0, which conserves the integral of the potential
+    integral = float(_kernel_fourier_transform(n, 1, width, beta)[0])
+    values *= integral / values.sum(axis=1)[:, None]
+    return (first[:, None] + offsets[None]) % n, values
+
+
+@jit(nopython=True, nogil=True)
+def _add_kernels(grid, rows, row_values, columns, column_values, weights):
+    for p in range(rows.shape[0]):
+        for a in range(rows.shape[1]):
+            row = rows[p, a]
+            value = row_values[p, a] * weights[p]
+            for b in range(columns.shape[1]):
+                grid[row, columns[p, b]] += value * column_values[p, b]
+
+
+def _spread_delta_spectrum(
+    positions: np.ndarray,
+    gpts: tuple[int, int],
+    weights: Optional[np.ndarray],
+    xp,
+) -> np.ndarray:
+    """`delta_spectrum` by spreading the atoms over a few pixels each with a smooth
+    kernel, transforming, and dividing by the transform of the kernel."""
+    n, m = gpts
+    fp_dtype = get_dtype(complex=False)
+    width, shape = _SPREADING_KERNELS[np.dtype(fp_dtype).name]
+    beta = shape * width
+
+    if xp is np:
+        grid = np.zeros((n, m), dtype=fp_dtype)
+    else:
+        flat = xp.zeros(n * m, dtype=fp_dtype)
+
+    for start in range(0, len(positions), _ATOMS_PER_SPREAD):
+        block = slice(start, start + _ATOMS_PER_SPREAD)
+        rows, row_values = _kernel_weights(xp, positions[block, 0], n, width, beta)
+        columns, column_values = _kernel_weights(
+            xp, positions[block, 1], m, width, beta
+        )
+
+        if xp is np:
+            # in the precision they come in: the Gaussian weights are float64
+            block_weights = (
+                np.ones(len(rows), dtype=fp_dtype)
+                if weights is None
+                else np.asarray(weights[block])
+            )
+            _add_kernels(
+                grid, rows, row_values, columns, column_values, block_weights
+            )
+        else:
+            if weights is not None:
+                block_weights = xp.asarray(weights[block], dtype=fp_dtype)
+                row_values = row_values * block_weights[:, None]
+            index = rows[:, :, None] * m + columns[:, None, :]
+            values = row_values[:, :, None] * column_values[:, None, :]
+            xp.add.at(flat, index.reshape(-1), values.reshape(-1))
+
+    if xp is not np:
+        grid = flat.reshape((n, m))
+
+    kx = _kernel_fourier_transform(n, n, width, beta)
+    ky = _kernel_fourier_transform(m, m // 2 + 1, width, beta)
+    spectrum = half_spectrum(grid)
+    spectrum /= xp.asarray(kx, dtype=fp_dtype)[:, None]
+    spectrum /= xp.asarray(ky, dtype=fp_dtype)[None]
+    return spectrum
+
+
+# Atoms per matrix product in `_summed_delta_spectrum`, which bounds the memory of the
 # phase factors to this many complex numbers per grid point along an axis.
 _ATOMS_PER_PRODUCT = 1024
 
@@ -774,6 +881,30 @@ def _phase_factors(xp, positions: np.ndarray, n: int, count: int) -> np.ndarray:
     return phases
 
 
+def _summed_delta_spectrum(
+    positions: np.ndarray,
+    gpts: tuple[int, int],
+    weights: Optional[np.ndarray],
+    xp,
+) -> np.ndarray:
+    """`delta_spectrum` as the sum of the phase factors of the atoms, exact at every
+    frequency, at a cost that grows with the number of atoms times the number of
+    pixels."""
+    n, m = gpts
+    spectrum = xp.zeros((n, m // 2 + 1), dtype=get_dtype(complex=True))
+
+    for start in range(0, len(positions), _ATOMS_PER_PRODUCT):
+        block = slice(start, start + _ATOMS_PER_PRODUCT)
+        rows = _phase_factors(xp, positions[block, 0], n, n)
+
+        if weights is not None:
+            rows = rows * weights[block]
+
+        spectrum += rows @ _phase_factors(xp, positions[block, 1], m, m // 2 + 1).T
+
+    return spectrum
+
+
 def delta_spectrum(
     positions: np.ndarray,
     gpts: tuple[int, int],
@@ -785,11 +916,14 @@ def delta_spectrum(
     positions, as the half spectrum of a real field (the layout of
     ``numpy.fft.rfft2``).
 
-    Each delta function contributes ``exp(-2πi k·r)`` at every frequency of the
-    grid, so that the result does not depend on where `r` lies within a pixel. A
-    spectrum cut off sharply at the Nyquist frequency rings in real space around a
-    point between pixels; the projection integrals window theirs outside the
-    antialiasing aperture.
+    Each delta function contributes ``exp(-2πi k·r)``, so that the result does not
+    depend on where `r` lies within a pixel. This holds up to the antialiasing
+    cutoff (`antialias.cutoff`), to about the rounding of the precision: the atoms
+    are spread over a few pixels with a smooth kernel, whose transform is divided
+    out. Beyond the cutoff the values are approximate, and the projection integrals
+    window them to zero at the Nyquist frequency, where a sharp cut would ring in
+    real space around a point between pixels. With a cutoff above 2/3, where the
+    kernel is not accurate enough, the phase factors are summed directly instead.
 
     Parameters
     ----------
@@ -808,27 +942,23 @@ def delta_spectrum(
     spectrum : array
         Complex array of shape ``(gpts[0], gpts[1] // 2 + 1)``.
     """
-    n, m = gpts
     positions = np.asarray(positions, dtype=np.float64)
-    spectrum = xp.zeros((n, m // 2 + 1), dtype=get_dtype(complex=True))
+    # the default, 0.6666666, is just below 2/3
+    spread = float(config.get("antialias.cutoff")) <= _KERNEL_ACCURATE_UP_TO
 
     # A sum rounds differently in a different order. Sorted, the same atoms give the
-    # same result bit for bit however they are listed, as in identical slices.
-    order = np.lexsort((positions[:, 1], positions[:, 0]))
-    positions = positions[order]
-    if weights is not None:
-        weights = weights[xp.asarray(order)]
-
-    for start in range(0, len(positions), _ATOMS_PER_PRODUCT):
-        block = slice(start, start + _ATOMS_PER_PRODUCT)
-        rows = _phase_factors(xp, positions[block, 0], n, n)
-
+    # same result bit for bit however they are listed, as in identical slices. Not
+    # for kernels on another device than the CPU: a GPU adds them in no fixed order.
+    if xp is np or not spread:
+        order = np.lexsort((positions[:, 1], positions[:, 0]))
+        positions = positions[order]
         if weights is not None:
-            rows = rows * weights[block]
+            weights = weights[xp.asarray(order)]
 
-        spectrum += rows @ _phase_factors(xp, positions[block, 1], m, m // 2 + 1).T
+    if spread:
+        return _spread_delta_spectrum(positions, gpts, weights, xp)
 
-    return spectrum
+    return _summed_delta_spectrum(positions, gpts, weights, xp)
 
 
 def _band_limit(gpts: tuple[int, int], cutoff: float, xp) -> np.ndarray:
