@@ -1198,11 +1198,8 @@ def test_potential_of_a_cell_rotated_about_the_beam(plane, box):
         assert potential.box == pytest.approx(
             tuple(_lengths(plane)), rel=0, abs=1e-12
         ), (num_atoms, angle)
-        # The potential also translates its atoms along z by its `z_shift`.
-        transformed = potential.get_transformed_atoms()
-        transformed.positions[:, 2] -= potential.z_shift
         _assert_is_the_unrotated_atoms_in_plane(
-            transformed,
+            potential.get_transformed_atoms(),
             num_atoms,
             plane,
             f"{num_atoms} atoms, {angle} deg",

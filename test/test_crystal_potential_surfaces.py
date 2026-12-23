@@ -173,7 +173,7 @@ def test_nonuniform_default_slicing_matches_a_slab(zinc_oxide, device):
     np.testing.assert_allclose(crystal.slice_thickness, np.tile(unit_slices, 3))
     # the unit translates its atoms along z to give every plane a whole slice
     expected = _folded_slab(
-        unit.get_transformed_atoms() * (2, 1, 1),
+        unit.get_transformed_atoms(translate=True) * (2, 1, 1),
         3,
         1,
         crystal.slice_thickness,
@@ -288,7 +288,7 @@ def test_frozen_phonon_pool_without_displacements_matches_a_slab(silicon):
         crystal = CrystalPotential(unit, (2, 2, 2), seeds=1)
         array = crystal.build(lazy=False).array
     expected = _folded_slab(
-        unit.get_transformed_atoms() * (2, 2, 1),
+        unit.get_transformed_atoms(translate=True) * (2, 2, 1),
         2,
         1,
         crystal.slice_thickness,

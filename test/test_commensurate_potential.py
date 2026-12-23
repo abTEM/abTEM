@@ -1090,7 +1090,7 @@ def test_crystal_potential_tile_boundaries_do_not_bias_finite_haadf(device):
     # The unit translates its atoms off the cell face, and the reference stacks them
     # as they are, so that both hold the same crystal.
     reference = abtem.Potential(
-        unit.get_transformed_atoms() * (1, 1, 6),
+        unit.get_transformed_atoms(translate=True) * (1, 1, 6),
         gpts=gpts,
         slice_thickness=0.1,
         projection="finite",
@@ -1318,14 +1318,16 @@ def test_a_potential_places_its_atoms_translated_and_leaves_the_given_ones():
     assert atoms == given
     assert potential.frozen_phonons.atoms == given
     expected = (given.positions[:, 2] + shift) % given.cell[2, 2]
-    placed = potential.get_transformed_atoms()
+    placed = potential.get_transformed_atoms(translate=True)
     assert placed.positions[:, 2] == pytest.approx(expected)
     assert len(set(potential.slice_thickness)) == 1
     # A copy keeps the slices and the translation, and does not translate again.
     copied = potential.copy()
     assert copied.slice_thickness == potential.slice_thickness
     assert copied.z_shift == potential.z_shift
-    assert copied.get_transformed_atoms().positions == pytest.approx(placed.positions)
+    assert copied.get_transformed_atoms(translate=True).positions == pytest.approx(
+        placed.positions
+    )
 
 
 def test_a_given_z_shift_is_used_as_it_is():
@@ -1337,7 +1339,7 @@ def test_a_given_z_shift_is_used_as_it_is():
     assert none.z_shift == 0.0
     assert len(set(none.slice_thickness)) > 1
     assert some.z_shift == 0.3
-    assert some.get_transformed_atoms().positions[:, 2] == pytest.approx(
+    assert some.get_transformed_atoms(translate=True).positions[:, 2] == pytest.approx(
         (atoms.positions[:, 2] + 0.3) % atoms.cell[2, 2]
     )
 
@@ -1439,10 +1441,10 @@ def _slice_of_each_atom(sites):
 
 @pytest.mark.parametrize("plane", ["xy", "xz"])
 def test_explicit_scattering_sites_are_given_before_the_translation(plane):
-    """Explicit sites are in the frame of the given atoms placed in the box, which
-    is `get_transformed_atoms(translate=False)`, and go to the slices of the same
-    atoms in the potential's own sites. The translated atoms of
-    `get_transformed_atoms()` are not in that frame."""
+    """Explicit sites are in the frame of `get_transformed_atoms()`, the given atoms
+    placed in the box without the translation, as in abTEM 1.1, and go to the slices
+    of the same atoms in the potential's own sites. The atoms as sliced,
+    `get_transformed_atoms(translate=True)`, are the other frame."""
     from abtem.inelastic.core_loss import _extract_scattering_sites
 
     atoms = bulk("Si", cubic=True) * (1, 1, 2)
@@ -1451,18 +1453,16 @@ def test_explicit_scattering_sites_are_given_before_the_translation(plane):
     assert potential.z_shift > 0.5
 
     own = _slice_of_each_atom(_extract_scattering_sites(potential, None))
-    placed = potential.get_transformed_atoms(translate=False)
+    placed = potential.get_transformed_atoms()
     given = _slice_of_each_atom(_extract_scattering_sites(potential, placed))
-    translated = potential.get_transformed_atoms()
+    translated = potential.get_transformed_atoms(translate=True)
 
     assert len(own) == len(atoms)
     assert given == own
-    # The translated atoms are not in that frame, and would be translated again:
-    # an exact copy of them, or of a part of them, is refused.
-    with pytest.raises(ValueError, match="translate=False"):
-        _extract_scattering_sites(potential, translated)
-    with pytest.raises(ValueError, match="translate=False"):
-        _extract_scattering_sites(potential, translated[:4])
+    # the sites of the translated atoms are translated again: that is the other
+    # frame, and the slices differ
+    again = _slice_of_each_atom(_extract_scattering_sites(potential, translated))
+    assert again != own
     if plane == "xy":
         by_hand = _slice_of_each_atom(_extract_scattering_sites(potential, atoms))
         assert by_hand == own
@@ -1470,6 +1470,32 @@ def test_explicit_scattering_sites_are_given_before_the_translation(plane):
     z_translation = translated.positions[:, 2] - placed.positions[:, 2]
     expected = potential.z_shift % atoms.cell[2, 2]
     assert np.allclose(z_translation % placed.cell[2, 2], expected)
+
+
+def test_tiled_explicit_sites_of_a_crystal_potential_follow_its_unit():
+    """The tiled equilibrium atoms `unit.get_transformed_atoms() * repetitions`, as
+    abTEM 1.1 took them, are the sites of the crystal; they go to the slices of the
+    crystal's own sites."""
+    from abtem.inelastic.core_loss import _extract_scattering_sites
+
+    unit = abtem.Potential(bulk("Si", cubic=True), gpts=32, slice_thickness=2.0)
+    crystal = abtem.CrystalPotential(unit, (1, 1, 3))
+    tiled = unit.get_transformed_atoms() * (1, 1, 3)
+    assert unit.z_shift > 0.5
+
+    def slices_and_positions(sites):
+        # the tiled atoms carry no tags of their own: identify them by position
+        return sorted(
+            (index, *np.round(position % tiled.cell.lengths(), 5))
+            for index in range(len(sites))
+            for position in sites[index].positions
+        )
+
+    own = slices_and_positions(_extract_scattering_sites(crystal, None))
+    given = slices_and_positions(_extract_scattering_sites(crystal, tiled))
+
+    assert len(own) == len(tiled)
+    assert given == own
 
 
 def test_a_crystal_potential_has_the_translation_of_its_unit():
@@ -1657,12 +1683,32 @@ def test_a_monolayer_is_moved_to_the_middle_of_a_slice():
 
 
 def test_the_planes_are_at_most_as_far_from_the_faces_as_the_gap_across_them_allows():
-    """Planes closer than twice the clearance across a face (wurtzite GaN at 0.5 Å:
-    0.32 Å) are put midway in the gap, which is all there is."""
+    """Planes closer than twice the clearance across a face (not on a lattice) are put
+    midway in the gap, which is all there is: here a gap of 0.4 Å across the face."""
+    from abtem.slicing import _lattice_steps, _planes
+
+    atoms = Atoms("Si3", positions=[(0, 0, 0.2), (0, 0, 2.7), (0, 0, 5.8)])
+    atoms.set_cell([4.0, 4.0, 6.0])
+    atoms.pbc = True
+    assert _lattice_steps(_planes(atoms.positions[:, 2], 6.0, 0.2), 6.0, 1.0) is None
+
+    for target in (1.0, 0.5):
+        _, shift = commensurate_slicing(atoms, target_thickness=target)
+
+        placed = (atoms.positions[:, 2] + shift) % 6.0
+        assert placed.min() == pytest.approx(0.2)
+        assert 6.0 - placed.max() == pytest.approx(0.2)
+
+
+def test_wurtzite_at_fine_slicing_takes_the_lattice_rule_not_the_gap_rule():
+    """The planes of wurtzite GaN (0, 0.644, 2.595, 3.239 Å) lie within the tolerance
+    of a lattice of step 0.649 Å that is half empty, so the lattice rule applies, and
+    at 0.5 Å slices its clearance is d / 4 = 0.162 Å, although the gap across the face
+    (1.95 Å) would allow 0.5 Å. Documented as the fallback case of the rule."""
     atoms = bulk("GaN", "wurtzite", a=3.19, c=5.19, orthorhombic=True) * (1, 1, 4)
 
     _, shift = commensurate_slicing(atoms, target_thickness=0.5)
 
     placed = (atoms.positions[:, 2] + shift) % atoms.cell[2, 2]
-    distance = min(placed.min(), atoms.cell[2, 2] - placed.max())
-    assert distance == pytest.approx(0.162, abs=2e-3)
+    assert placed.min() == pytest.approx(0.162, abs=2e-3)
+    assert atoms.cell[2, 2] - placed.max() > 1.5

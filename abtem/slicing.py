@@ -146,8 +146,13 @@ def commensurate_slicing(
       plane at least half a slice and ``FACE_CLEARANCE`` from the entrance face, and
       the last plane as far from the exit face, so a slab that is not near a face
       stays where it is. The distance is at most half the gap across the face, which
-      is all there is when the planes are closer than that (a gap of 0.32 Å in
-      wurtzite GaN).
+      is all there is when the planes are closer than that.
+    - Planes within the tolerance of a lattice that is only partly occupied count as
+      on it, and follow the lattice rule: the planes of wurtzite GaN (0, 0.644, 2.595
+      and 3.239 Å) are on a lattice of step 0.649 Å, so at 0.5 Å slices they are
+      0.162 Å from the entrance face (``d / 4``), although the gap across the face
+      (1.95 Å) would allow 0.5 Å, and a displacement of 0.1 Å wraps 4.5 % of the
+      atoms of the face plane.
 
     A single plane (a monolayer) is a lattice of step ``d`` the height of the cell,
     and is moved to the middle of a slice: by at most ``s / 2`` when the clearance

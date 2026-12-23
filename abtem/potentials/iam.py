@@ -1463,15 +1463,15 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
         by the rule of `abtem.slicing.commensurate_slicing`. It is zero when the
         slicing is given, or the atoms are not periodic along z.
 
-        The potential's atoms, `get_transformed_atoms()`, are translated by it, and
-        go with `slice_thickness`. Explicit scattering sites of the core-loss
-        simulations are given in the frame of `get_transformed_atoms(translate=False)`,
-        which is the given atoms placed in the box (the given atoms for the default
-        plane, box and origin), and are translated by it as well.
+        The potential slices its atoms, `get_transformed_atoms(translate=True)` and
+        the configurations of `to_atoms_ensemble`, translated by it. The atoms of
+        `get_transformed_atoms()` are not: that is the frame in which explicit
+        scattering sites of the core-loss simulations are given, and they translate
+        the sites by `z_shift` themselves.
         """
         return self._z_shift
 
-    def get_transformed_atoms(self, translate: bool = True):
+    def get_transformed_atoms(self, translate: bool = False):
         """
         The atoms used in the multislice algorithm, transformed to the given plane,
         origin and box.
@@ -1479,10 +1479,11 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
         Parameters
         ----------
         translate : bool, optional
-            If True (default), the atoms are translated along z by `z_shift`, as the
-            potential slices them, so they go with `slice_thickness`. If False,
-            they are as the given atoms are placed in the box, which is the frame
-            in which explicit scattering sites are given (see `z_shift`).
+            If False (default), the atoms are placed in the box as in abTEM 1.1, in
+            the frame of the atoms given. This is the frame that explicit scattering
+            sites of the core-loss simulations are given in. If True, the atoms are
+            also translated along z by `z_shift`, as the potential slices them, so
+            that they go with `slice_thickness` and the slices.
 
         Returns
         -------
@@ -1702,8 +1703,10 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
         phonon configuration.
 
         Each configuration is the atoms in the potential's box: transformed to
-        its plane, origin and box, displaced by the frozen phonons, and wrapped
-        into the box when the potential is periodic. A potential built from a
+        its plane, origin and box, translated along z by `z_shift`, displaced by the
+        frozen phonons, and wrapped into the box when the potential is periodic, so
+        that they go with the slices (`get_transformed_atoms(translate=True)` is the
+        undisplaced atoms of the same frame). A potential built from a
         configuration alone, with this potential's `gpts` (as
         ``gpts=potential.gpts``; a `sampling` that derives the grid from the atoms,
         such as a numeric one, may give the displaced atoms another grid)
@@ -2112,7 +2115,8 @@ class Potential(_FieldBuilderFromAtoms, BasePotential):
         `abtem.slicing.commensurate_slicing`, so that no atomic plane is in a slice
         that a cell face cuts short: every ASE `bulk` crystal has a plane on the
         entrance face. The potential's atoms are the translated ones
-        (`get_transformed_atoms`); the atoms given are unchanged. A given
+        (`get_transformed_atoms(translate=True)`, `to_atoms_ensemble`); the atoms
+        given and `get_transformed_atoms()` are not translated. A given
         `slice_thickness` sequence, `num_slices` and `commensurate=False` leave it at
         zero, and `z_shift=0.0` gives the slicing of abTEM 1.1.
     """
@@ -2919,7 +2923,7 @@ def _warn_if_atoms_near_surfaces(unit, repetitions_z: int) -> None:
     if _surface_units(unit, True, repetitions_z) is None:
         return
 
-    atoms = unit.get_transformed_atoms()
+    atoms = unit.get_transformed_atoms(translate=True)
     height = float(np.array(atoms.cell)[2, 2])
     heights = np.mod(atoms.positions[:, 2], height)
     distances = np.minimum(heights, height - heights)
@@ -3514,7 +3518,7 @@ class CrystalPotential(_PotentialBuilder):
         if self._has_displaced_atoms:
             tiled_atoms = self._displaced_atoms()
         else:
-            unit_atoms = self._potential_unit.get_transformed_atoms()
+            unit_atoms = self._potential_unit.get_transformed_atoms(translate=True)
             tiled_atoms = unit_atoms * self._repetitions
 
         self._sliced_atoms = SliceIndexedAtoms(

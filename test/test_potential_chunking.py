@@ -1836,7 +1836,8 @@ class TestCrystalPotentialDisplacedSites:
         unit = Potential(atoms, gpts=(16, 16), slice_thickness=atoms.cell[2, 2] / 4)
         crystal = CrystalPotential(unit, (2, 3, 2), num_frozen_phonons=2)
         sites = crystal.get_sliced_atoms().atoms
-        expected = unit.get_transformed_atoms() * (2, 3, 2)
+        # the sliced atoms are translated by the unit's z_shift
+        expected = unit.get_transformed_atoms(translate=True) * (2, 3, 2)
         np.testing.assert_array_equal(sites.numbers, expected.numbers)
         distances, _ = _match_sites(sites, expected)
         assert np.max(distances) < 1e-9

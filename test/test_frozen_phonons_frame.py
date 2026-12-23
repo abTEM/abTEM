@@ -145,7 +145,7 @@ def test_anisotropic_sigmas_follow_the_axes_of_the_input_atoms(directions, perio
     potential = abtem.Potential(fp, sampling=0.1, plane="xz", periodic=periodic)
 
     configuration = potential.to_atoms_ensemble().trajectory[0]
-    undisplaced = potential.get_transformed_atoms()
+    undisplaced = potential.get_transformed_atoms(translate=True)
     displacement = configuration.positions[0] - undisplaced.positions[0]
 
     r = np.random.default_rng(fp.seed[0]).normal(size=(1, 3))[0]
@@ -662,7 +662,8 @@ def test_potential_without_frozen_phonons_has_one_configuration():
     potential = abtem.Potential(atoms, sampling=0.1, plane="xz")
     (configuration,) = potential.to_atoms_ensemble()
     np.testing.assert_array_equal(
-        configuration.positions, potential.get_transformed_atoms().positions
+        configuration.positions,
+        potential.get_transformed_atoms(translate=True).positions,
     )
 
 
@@ -699,7 +700,7 @@ def test_a_subclass_with_its_own_randomize_keeps_working(plane):
     atoms = ase.build.bulk("Si", cubic=True)
     own = _OwnRandomize(atoms, num_configs=2, sigmas=0.05, seed=1)
     potential = abtem.Potential(own, sampling=0.2, plane=plane)
-    transformed = potential.get_transformed_atoms()
+    transformed = potential.get_transformed_atoms(translate=True)
     expected = np.mod(transformed.positions + own.shift, np.diag(transformed.cell))
     for configuration in potential.to_atoms_ensemble():
         np.testing.assert_allclose(configuration.positions, expected, atol=1e-10)

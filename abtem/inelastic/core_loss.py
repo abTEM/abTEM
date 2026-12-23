@@ -1645,29 +1645,6 @@ class TransitionPotentialArray(ArrayObject, BaseTransitionPotential):
         return self.to_images().show(**kwargs)
 
 
-def _are_translated_atoms_of(sites: Atoms, potential) -> bool:
-    """Whether every site is an atom of the potential's atoms as it slices them,
-    translated along z by its `z_shift`, and not an atom of the untranslated atoms,
-    to 1e-5 Å: the sites are then a copy (or a part of one) of
-    `get_transformed_atoms()`, in the frame the translation gives, and not in the
-    frame that sites are given in. Positions that are only close to those (noise,
-    other configurations, tiles) are not recognised."""
-    from scipy.spatial import cKDTree
-
-    if not hasattr(potential, "get_transformed_atoms") or len(sites) == 0:
-        return False
-
-    def contains(reference: Atoms) -> bool:
-        distance, _ = cKDTree(reference.positions).query(
-            sites.positions, distance_upper_bound=1e-5
-        )
-        return bool(np.all(np.isfinite(distance)))
-
-    return contains(potential.get_transformed_atoms()) and not contains(
-        potential.get_transformed_atoms(translate=False)
-    )
-
-
 def _extract_scattering_sites(potential, sites):
     """Extract scattering sites from a potential, or validate provided sites.
 
@@ -1712,17 +1689,9 @@ def _extract_scattering_sites(potential, sites):
         if explicit:
             # The potential slices its atoms translated along z by its `z_shift`.
             # Explicit sites are given in the frame of the atoms before that
-            # translation, `get_transformed_atoms(translate=False)`, and move with
-            # them.
+            # translation, the frame of `get_transformed_atoms()` (and of the
+            # equilibrium atoms tiled for a `CrystalPotential`), and move with them.
             z_shift = getattr(potential, "z_shift", 0.0)
-            if z_shift != 0.0 and _are_translated_atoms_of(sites, potential):
-                raise ValueError(
-                    "The scattering sites are atoms of the potential translated along "
-                    f"z by its z_shift ({z_shift:.3g} Å), and would be translated "
-                    "again. Sites are given in the frame of the atoms before the "
-                    "translation: pass sites=potential.get_transformed_atoms("
-                    "translate=False), or leave sites=None."
-                )
             if z_shift != 0.0:
                 sites = sites.copy()
                 sites.positions[:, 2] += z_shift
@@ -2152,11 +2121,9 @@ def prism_transition_potential_scan(
         Scattering sites. Auto-extracted from the potential if not given,
         following the same logic as
         ``transition_potential_multislice_and_detect``. Atoms are given in the
-        frame of the atoms the potential was made from, placed in its box (the
-        potential's ``get_transformed_atoms(translate=False)``), not translated
-        along z by its ``z_shift``; they move with the potential's atoms. Sites that
-        are an exact copy of ``get_transformed_atoms()``, which is translated, raise a
-        ``ValueError``; translated positions that differ from it are not detected.
+        frame of the potential's ``get_transformed_atoms()``: the atoms it was made
+        from placed in its box, not translated along z by its ``z_shift``, which the
+        simulation applies to them (for a ``CrystalPotential`` its unit's atoms, tiled).
     inelastic_crop : float or tuple of float, optional
         Real-space side length [Å] of the window on which the transition
         potential ``H_n0`` and the scattered wave are evaluated, following
@@ -2976,11 +2943,10 @@ def prism_transition_potential_scan_beam_basis(
         Detectors. Defaults to ``FlexibleAnnularDetector()``.
     sites : Atoms or SliceIndexedAtoms, optional
         Scattering sites. Auto-extracted from the potential if not given. Atoms are
-        given in the frame of the atoms the potential was made from, placed in its
-        box (``get_transformed_atoms(translate=False)``), not translated along z by
-        its ``z_shift``; they move with the potential's atoms. An exact copy of
-        ``get_transformed_atoms()``, which is translated, raises a ``ValueError``;
-        translated positions that differ from it are not detected.
+        given in the frame of the potential's ``get_transformed_atoms()``: the atoms
+        it was made from placed in its box, not translated along z by its
+        ``z_shift``, which the simulation applies to them (for a ``CrystalPotential``
+        its unit's atoms, tiled).
     double_channel : bool, optional
         If ``True`` (default), propagate the scattered state to the exit via
         a reverse-multislice ``S2`` before reducing. If ``False``, detect
