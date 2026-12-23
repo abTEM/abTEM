@@ -807,10 +807,22 @@ def _spread_delta_spectrum(
     width, shape = _SPREADING_KERNELS[np.dtype(fp_dtype).name]
     beta = shape * width
 
+    # A GPU adds the kernels in no fixed order, and floating-point numbers then round
+    # differently from run to run. Integers add exactly in any order, so there the grid
+    # is summed in fixed point, scaled for the largest sum a pixel could hold.
+    fixed_point = cp is not None and xp is cp
+    if fixed_point:
+        total = len(positions) if weights is None else float(xp.abs(weights).sum())
+        peak = float(
+            _kernel_fourier_transform(n, 1, width, beta)[0]
+            * _kernel_fourier_transform(m, 1, width, beta)[0]
+        )
+        scale = float(2.0 ** np.floor(np.log2(2.0**62 / max(total * peak, 1.0))))
+
     if xp is np:
         grid = np.zeros((n, m), dtype=fp_dtype)
     else:
-        flat = xp.zeros(n * m, dtype=fp_dtype)
+        flat = xp.zeros(n * m, dtype=np.int64 if fixed_point else fp_dtype)
 
     for start in range(0, len(positions), _ATOMS_PER_SPREAD):
         block = slice(start, start + _ATOMS_PER_SPREAD)
@@ -835,9 +847,13 @@ def _spread_delta_spectrum(
                 row_values = row_values * block_weights[:, None]
             index = rows[:, :, None] * m + columns[:, None, :]
             values = row_values[:, :, None] * column_values[:, None, :]
+            if fixed_point:
+                values = xp.rint(values * scale).astype(np.int64)
             xp.add.at(flat, index.reshape(-1), values.reshape(-1))
 
-    if xp is not np:
+    if fixed_point:
+        grid = (flat.astype(fp_dtype) / scale).reshape((n, m))
+    elif xp is not np:
         grid = flat.reshape((n, m))
 
     kx = _kernel_fourier_transform(n, n, width, beta)
@@ -947,8 +963,8 @@ def delta_spectrum(
     spread = float(config.get("antialias.cutoff")) <= _KERNEL_ACCURATE_UP_TO
 
     # A sum rounds differently in a different order. Sorted, the same atoms give the
-    # same result bit for bit however they are listed, as in identical slices. Not
-    # for kernels on another device than the CPU: a GPU adds them in no fixed order.
+    # same result bit for bit however they are listed, as in identical slices. The
+    # kernels on a CUDA GPU are summed in fixed point, which no order changes.
     if xp is np or not spread:
         order = np.lexsort((positions[:, 1], positions[:, 0]))
         positions = positions[order]

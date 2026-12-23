@@ -587,9 +587,9 @@ class TestAtomsArePlacedExactly:
             asnumpy(got)[inside], expected[inside], rtol=0, atol=atol
         )
 
-        # the order of the atoms does not change a bit of it, where the device adds
-        # in a fixed order
-        if device == "cpu" or cutoff == 1.0:
+        # neither the order of the atoms nor the run changes a bit of it (Metal adds
+        # the kernels in no fixed order, and is not held to that)
+        if device != "mps" or cutoff == 1.0:
             np.testing.assert_array_equal(
                 asnumpy(spectrum(rng.permutation(8))), asnumpy(got)
             )
