@@ -653,6 +653,24 @@ class TestFiniteProjectionIsBandLimited:
             slices.sum(0), full[0], rtol=0, atol=2e-3 * np.abs(full).max()
         )
 
+    @devices
+    def test_the_fast_interpolations_of_the_table_are_integrate(self, device):
+        integrator = QuadratureProjectionIntegrals()
+        table = integrator.get_integral_table("Si", (0.2, 0.2))
+        rng = np.random.default_rng(0)
+        # also beyond the ends of the table, where it extrapolates
+        a = rng.uniform(-12, 12, 20)
+        b = a + rng.uniform(0, 2, 20)
+        expected = table.integrate(a, b)
+        atol = 1e-12 * np.abs(table.values).max()
+        np.testing.assert_allclose(
+            table._integrate_compiled(a, b, np.float64), expected, rtol=0, atol=atol
+        )
+        if device == "gpu":
+            xp = get_array_module(device)
+            got = table._integrate_on_device(a, b, xp.asarray(table.values))
+            np.testing.assert_allclose(asnumpy(got), expected, rtol=0, atol=atol)
+
     def test_the_tables_follow_the_antialiasing_cutoff(self):
         integrator = QuadratureProjectionIntegrals()
         first = integrator.get_integral_table("Si", (0.1, 0.1))

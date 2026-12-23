@@ -1388,6 +1388,50 @@ class ProjectionIntegralTable:
         b = np.atleast_1d(np.asarray(b, dtype=self._limits.dtype))
         return self._interpolate(b) - self._interpolate(a)
 
+    def _brackets(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """The limit below each of `x` and the weight of the one above it."""
+        idx = np.searchsorted(self._limits, x, side="right") - 1
+        idx = np.clip(idx, 0, len(self._limits) - 2)
+        x0 = self._limits[idx]
+        return idx, (x - x0) / (self._limits[idx + 1] - x0)
+
+    def _integrate_compiled(
+        self, a: np.ndarray, b: np.ndarray, dtype: np.dtype
+    ) -> np.ndarray:
+        """`integrate` on the host in `dtype`, in one pass over the table."""
+        out = np.empty((len(a), self._values.shape[1]), dtype=dtype)
+        _integrate_rows(out, self._values, *self._brackets(a), *self._brackets(b))
+        return out
+
+    def _integrate_on_device(self, a: np.ndarray, b: np.ndarray, values):
+        """`integrate` on the device of `values`, a copy of the table there."""
+        xp = get_array_module(values)
+
+        def interpolate(x):
+            idx, weights = self._brackets(x)
+            idx = xp.asarray(idx)
+            lower = values[idx]
+            upper = values[idx + 1]
+            upper -= lower
+            upper *= xp.asarray(weights)[:, None]
+            upper += lower
+            return upper
+
+        out = interpolate(b)
+        out -= interpolate(a)
+        return out
+
+
+@jit(nopython=True, nogil=True)
+def _integrate_rows(out, values, lower, lower_weights, upper, upper_weights):
+    for p in range(out.shape[0]):
+        i, v = lower[p], lower_weights[p]
+        j, w = upper[p], upper_weights[p]
+        for r in range(out.shape[1]):
+            out[p, r] = (values[j, r] + w * (values[j + 1, r] - values[j, r])) - (
+                values[i, r] + v * (values[i + 1, r] - values[i, r])
+            )
+
 
 def optimize_cutoff(func: Callable, tolerance: float, a: float, b: float) -> float:
     """
@@ -1784,15 +1828,29 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
             # bounds how much of the sorted disk the kernels need at all.
             max_disk_count = int(disk_counts.max()) if len(disk_counts) else 0
 
-            # Transfer the integral table and radial grid to the compute dtype
-            # (float32 or float64 according to the precision config) so that all
-            # subsequent GPU operations stay in the configured precision.
-            # Without the explicit dtype, table.integrate() returns numpy float64
-            # and xp.asarray() would preserve that, creating a full float64 GPU
-            # allocation even when precision='float32'.
-            radial_potential = xp.asarray(
-                table.integrate(shifted_a, shifted_b), dtype=fp_dtype
-            )
+            # The integrals of each atom between the slice limits, in the compute
+            # dtype (float32 or float64 according to the precision config) so that
+            # all subsequent GPU operations stay in the configured precision. They
+            # are differences of the table's cumulative integrals, taken in double
+            # precision before the cast.
+            if xp is cp:
+                table_key = ("table",) + disk_key + (
+                    float(config.get("antialias.cutoff")),
+                    _device_cache_key(device, like=array),
+                )
+                table_device = self._device_arrays.get(table_key)
+                if table_device is None:
+                    with array.device:
+                        table_device = self._device_arrays.put(
+                            table_key, cp.asarray(table.values)
+                        )
+                radial_potential = table._integrate_on_device(
+                    shifted_a, shifted_b, table_device
+                ).astype(fp_dtype)
+            else:
+                radial_potential = xp.asarray(
+                    table._integrate_compiled(shifted_a, shifted_b, fp_dtype)
+                )
             radial_gpts_device = xp.asarray(table.radial_gpts, dtype=fp_dtype)
 
             positions = xp.asarray(positions, dtype=fp_dtype)
