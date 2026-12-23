@@ -152,7 +152,14 @@ def assert_psae_matches_abtem(calc, grid_spacing=0.02):
     gpaw_potential = gpaw_potential.build().project().compute().array
     gpaw_potential -= gpaw_potential.min()
 
-    assert np.allclose(ps2ae_potential[1:], gpaw_potential[1:], rtol=1e-2, atol=1)
+    # Away from the nucleus at the origin. abTEM's potential holds no frequency
+    # above the Nyquist frequency of the grid, which changes its values within a
+    # few pixels of a nucleus; PS2AE samples the all-electron potential there.
+    x = np.arange(ps2ae_potential.shape[0])
+    x = np.minimum(x, ps2ae_potential.shape[0] - x)
+    away = np.hypot(x[:, None], x[None]) > 5  # pixels
+
+    assert np.allclose(ps2ae_potential[away], gpaw_potential[away], rtol=1e-2, atol=1)
 
 
 @pytest.mark.slow

@@ -108,7 +108,15 @@ Bugfixes:
   high-angle signals rise. Simulations of large models take up to about 1.15 times as long as before on a
   GPU and 1.4 times on six CPU cores; building a potential with `GaussianProjectionIntegrals` takes up to
   1.7 times as long. With `antialias.cutoff` set above 2/3 the phase factors of the atoms are summed directly
-  instead, at a cost that grows with the number of atoms. `projection="finite"` is unchanged
+  instead, at a cost that grows with the number of atoms
+- The finite projection, `projection="finite"`, no longer depends on where an atom sits inside a pixel either
+  ([#747](https://github.com/abTEM/abTEM/issues/747)). It interpolated the potential itself at the pixels,
+  which aliased its sharp core: in the same test a carbon atom on 0.1 Å pixels was 17 % low on a pixel, 5 %
+  between two and 11 % between four. Its radial tables now hold the potential band-limited to the grid.
+  **Results change**: high-angle signals rise, `GPAWPotential` and `ChargeDensityPotential` included, and
+  values of the potential within about five pixels of a nucleus differ, by a few per cent closest to it,
+  as for the infinite projection. It builds as fast as before on a CPU and up to 8 times as fast on a GPU,
+  where the integrals along z are now interpolated on the device
 - `grid.round-to-fast-fft` takes `1` and `0` as `true` and `false`, so `ABTEM_GRID__ROUND_TO_FAST_FFT=1` works; it
   raised a `ValueError` at every `Potential` ([PR #734](https://github.com/abTEM/abTEM/pull/734))
 - `potential.slice-chunk-size` set to a value that `int()` does not turn into a positive integer (`null`, `0`,
