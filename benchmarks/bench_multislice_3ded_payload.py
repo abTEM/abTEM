@@ -399,14 +399,8 @@ def instrument(profiler):
         "_calculate_integral_table",
         "potential: integral table (cache miss)",
     )
-    wrap(
-        integrals, "superpose_deltas", "potential: superpose deltas (upload + scatter)"
-    )
-    wrap(integrals, "sinc", "potential: sinc (recomputed per call)")
-    wrap(integrals, "fft2", "potential: fft2 of the atoms")
-    wrap(integrals, "ifft2", "potential: ifft2 of the slice")
-    wrap(integrals, "rfft2", "potential: rfft2 of the atoms (real)")
-    wrap(integrals, "irfft2", "potential: irfft2 of the slice (real)")
+    wrap(integrals, "delta_spectrum", "potential: phase factors of the atoms")
+    wrap(integrals, "real_from_half_spectrum", "potential: inverse FFT of the slice")
     wrap(
         integrals,
         "interpolate_radial_functions_cuda",

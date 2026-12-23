@@ -95,6 +95,19 @@ Planned for this release (not yet merged):
 
 Bugfixes:
 
+- The infinite projection, the default, places atoms at their exact positions
+  ([#747](https://github.com/abTEM/abTEM/issues/747)). Each atom was shared between four pixels, so the
+  high-angle signal depended on where it sat inside a pixel: a carbon atom between two or four 0.1 Å pixels
+  was 9 % or 19 % low in a 50–90 mrad annular signal, and with frozen phonons of 0.08 Å rms the mean was 12 %
+  low, however the gpts matched the equilibrium structure. The Fourier coefficients of the atoms are now
+  summed directly, so up to the antialiasing cutoff a potential on a coarse grid holds the same frequencies
+  as one on a fine grid. Beyond the cutoff, where the simulation discards it, the potential is tapered to
+  zero at the Nyquist frequency, which keeps what `build()` returns from ringing around an atom between
+  pixels. **Results change** for every infinite projection, also of `GaussianProjectionIntegrals`:
+  high-angle signals rise. The cost of building a potential now grows with the number of atoms in a slice:
+  as fast or faster up to about 100 atoms per slice, at 10,000 atoms per slice 4–5 times as long on a GPU
+  and 3–15 times on six CPU cores; SrTiO3 simulations with up to 13,000 atoms took as long as before.
+  `projection="finite"` is unchanged
 - `grid.round-to-fast-fft` takes `1` and `0` as `true` and `false`, so `ABTEM_GRID__ROUND_TO_FAST_FFT=1` works; it
   raised a `ValueError` at every `Potential` ([PR #734](https://github.com/abTEM/abTEM/pull/734))
 - `potential.slice-chunk-size` set to a value that `int()` does not turn into a positive integer (`null`, `0`,

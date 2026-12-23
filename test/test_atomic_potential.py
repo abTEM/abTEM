@@ -457,77 +457,118 @@ def _assert_no_key_component_may_be_dropped(make, call, variations):
         )
 
 
-class TestSincIsBuiltOncePerGrid:
-    """The scattering-factor integrator divided by a freshly built `sinc` at every
-    slice and element: about as much time as an FFT of the slice."""
+class TestAtomsArePlacedExactly:
+    """The infinite projection shared each atom between four pixels, so the high
+    frequencies of its potential depended on where it sat inside a pixel
+    (abTEM#747): an annular signal was 19 % low for an atom between four 0.1 Å
+    pixels."""
 
     @staticmethod
-    def _potential(device, integrator):
-        return abtem.Potential(
-            ase.Atoms(
-                "ZrO", positions=[(3.0, 3.0, 0.5), (9.0, 9.0, 2.5)], cell=(12.8, 12.8, 4.0)
-            ),
-            gpts=(64, 64),
-            slice_thickness=1.0,
-            integrator=integrator,
-            device=device,
-        )
+    def _atoms():
+        cell = (6.0, 7.0, 2.0)
+        positions = np.random.default_rng(1).uniform(0, 1, (6, 3)) * cell
+        return ase.Atoms("SrTiOOSrTi", positions=positions, cell=cell, pbc=True)
 
+    def _coefficients(self, integrator, gpts, device):
+        sampling = (6.0 / gpts[0], 7.0 / gpts[1])
+        array = integrator.integrate_on_grid(
+            self._atoms(), 0.0, 2.0, gpts, sampling, device=device
+        )
+        assert_array_matches_device(array, device)
+        return np.fft.fft2(asnumpy(array).astype(np.float64)) / (gpts[0] * gpts[1])
+
+    # The complex transforms of the FFTW default and the real ones of NumPy take
+    # different paths from the half spectrum of the atoms to the potential.
+    @pytest.mark.parametrize("fft", ["fftw", "numpy"])
+    @pytest.mark.parametrize("gpts", [(32, 36), (33, 37)], ids=["even", "odd"])
+    @pytest.mark.parametrize(
+        "integrator",
+        [ScatteringFactorProjectionIntegrals, GaussianProjectionIntegrals],
+    )
     @devices
-    def test_sinc_is_built_once_and_the_potential_is_unchanged(
-        self, device, monkeypatch
+    def test_a_coarse_grid_holds_the_frequencies_of_a_fine_one(
+        self, device, integrator, gpts, fft
     ):
+        with abtem.config.set({"fft": fft}):
+            coarse = self._coefficients(integrator(), gpts, device)
+            fine = self._coefficients(integrator(), (2 * gpts[0], 2 * gpts[1]), device)
+
+        i = np.fft.fftfreq(gpts[0], 1 / gpts[0]).astype(int)
+        j = np.fft.fftfreq(gpts[1], 1 / gpts[1]).astype(int)
+        difference = np.abs(coarse - fine[np.ix_(i, j)])
+        # Up to the antialiasing cutoff, 2/3 of the Nyquist frequency, beyond
+        # which the potential of each grid is tapered to zero
+        aperture = np.hypot(2 * i[:, None] / gpts[0], 2 * j[None] / gpts[1]) <= 2 / 3
+        assert aperture.sum() > 0.25 * aperture.size
+
+        assert difference[aperture].max() < 1e-6 * np.abs(coarse).max()
+
+    @pytest.mark.parametrize("cutoff", [2 / 3, 1.0])
+    @devices
+    def test_the_potential_is_tapered_outside_the_aperture_only(self, device, cutoff):
+        with abtem.config.set({"antialias.cutoff": cutoff}):
+            tapered = self._coefficients(
+                ScatteringFactorProjectionIntegrals(), (32, 36), device
+            )
+            fine = self._coefficients(
+                ScatteringFactorProjectionIntegrals(), (64, 72), device
+            )
+        i = np.fft.fftfreq(32, 1 / 32).astype(int)
+        j = np.fft.fftfreq(36, 1 / 36).astype(int)
+        # as fractions of the coarse grid's Nyquist frequency
+        k = np.hypot(2 * i[:, None] / 32, 2 * j[None] / 36)
+        outer = (k > 0.8) & (np.abs(i[:, None]) < 16) & (np.abs(j[None]) < 18)
+        ratio = np.abs(tapered)[outer] / np.abs(fine[np.ix_(i, j)])[outer]
+
+        if cutoff == 1.0:
+            np.testing.assert_allclose(ratio, 1.0, rtol=1e-4)
+        else:
+            assert ratio.max() < 0.9
+            assert np.abs(tapered)[k >= 1.0].max() < 1e-6 * np.abs(tapered).max()
+
+    @pytest.mark.parametrize("gpts", [(8, 10), (9, 7)], ids=["even", "odd"])
+    @devices
+    def test_delta_spectrum_is_the_sum_of_the_phases(self, device, gpts, monkeypatch):
         import abtem.integrals as integrals
 
-        built = []
-        sinc = integrals.sinc
+        # several matrix products for one set of atoms
+        monkeypatch.setattr(integrals, "_ATOMS_PER_PRODUCT", 3)
+        xp = get_array_module(device)
+        rng = np.random.default_rng(2)
+        # in pixels, and some of them outside the grid
+        positions = rng.uniform(-1, 2, (8, 2)) * gpts
+        weights = rng.uniform(0.5, 1.5, 8)
 
-        def counting_sinc(*args, **kwargs):
-            built.append(args)
-            return sinc(*args, **kwargs)
-
-        monkeypatch.setattr(integrals, "sinc", counting_sinc)
-        integrator = ScatteringFactorProjectionIntegrals()
-        got = self._potential(device, integrator).build(lazy=False)
-        # four slices, two elements, one grid
-        assert len(built) == 1
-        assert len(integrator._sinc_cache) == 1
-
-        # the oracle builds it for every call
-        monkeypatch.setattr(
-            ScatteringFactorProjectionIntegrals,
-            "_get_sinc",
-            lambda self, gpts, sampling, device, like: counting_sinc(
-                gpts, sampling, device
-            ),
+        got = integrals.delta_spectrum(
+            positions,
+            gpts,
+            weights=xp.asarray(weights, dtype=np.float32),
+            xp=xp,
         )
-        reference = self._potential(device, ScatteringFactorProjectionIntegrals()).build(
-            lazy=False
+        assert_array_matches_device(got, device)
+
+        def phases(x, n, j):
+            out = np.exp(-2j * np.pi * np.outer(j, x) / n)
+            if n % 2 == 0:
+                out[n // 2] = np.cos(np.pi * x)
+            return out
+
+        n, m = gpts
+        rows = phases(positions[:, 0], n, np.fft.fftfreq(n, 1 / n))
+        columns = phases(positions[:, 1], m, np.arange(m // 2 + 1))
+        expected = (rows * weights) @ columns.T
+
+        np.testing.assert_allclose(asnumpy(got), expected, rtol=0, atol=2e-5)
+
+        # the order of the atoms does not change a bit of it
+        order = rng.permutation(8)
+        shuffled = integrals.delta_spectrum(
+            positions[order],
+            gpts,
+            weights=xp.asarray(weights[order], dtype=np.float32),
+            xp=xp,
         )
-        assert len(built) > 2
-        assert np.array_equal(asnumpy(got.array), asnumpy(reference.array))
-
-    def test_sinc_is_not_served_across_grids_or_precisions(self):
-        integrator = ScatteringFactorProjectionIntegrals()
-        device = "cpu"
-        small = integrator._get_sinc((32, 32), (0.1, 0.1), device, like=np.zeros(1))
-        large = integrator._get_sinc((48, 48), (0.1, 0.1), device, like=np.zeros(1))
-        assert small.shape == (32, 32) and large.shape == (48, 48)
-
-        with abtem.config.set({"precision": "float64"}):
-            double = integrator._get_sinc((32, 32), (0.1, 0.1), device, like=np.zeros(1))
-        assert double.dtype == np.float64
-        assert integrator._get_sinc(
-            (32, 32), (0.1, 0.1), device, like=np.zeros(1)
-        ).dtype == np.float32
-
-    def test_the_cache_is_dropped_when_the_integrator_is_pickled(self):
-        import pickle
-
-        integrator = ScatteringFactorProjectionIntegrals()
-        self._potential("cpu", integrator).build(lazy=False)
-        assert len(integrator._sinc_cache) == 1
-        assert len(pickle.loads(pickle.dumps(integrator))._sinc_cache) == 0
+        np.testing.assert_array_equal(asnumpy(shuffled), asnumpy(got))
 
 
 class TestSlicesOfSeveralElements:
@@ -566,7 +607,7 @@ class TestSlicesOfSeveralElements:
 
 class TestInfiniteProjectionUsesRealFFTs:
     """The deltas are real and the factor real and even, so the spectrum is Hermitian
-    and the half spectrum of `rfft2` holds all of it."""
+    and its half, the layout of `rfft2`, holds all of it."""
 
     @staticmethod
     def _potential(device, gpts, integrator=None):
@@ -591,37 +632,41 @@ class TestInfiniteProjectionUsesRealFFTs:
     @pytest.mark.parametrize("precision", ["float32", "float64"])
     @pytest.mark.parametrize("gpts", [(64, 64), (64, 48), (63, 64), (64, 63), (45, 45)])
     def test_matches_the_complex_transforms(self, device, precision, gpts, monkeypatch):
-        import abtem.integrals as integrals
+        import abtem.core.fft as fft
 
         if precision == "float64" and device == gpu.values[0] == "mps":
             pytest.skip("on Metal, float64 is the emulation, with its own transforms")
-        real_calls, inverse_calls = [], []
-        rfft2, irfft2 = integrals.rfft2, integrals.irfft2
+        inverse_calls = []
+        irfft2 = fft.irfft2
         monkeypatch.setattr(
-            integrals, "rfft2", lambda *a, **k: real_calls.append(1) or rfft2(*a, **k)
-        )
-        monkeypatch.setattr(
-            integrals,
-            "irfft2",
-            lambda *a, **k: inverse_calls.append(1) or irfft2(*a, **k),
+            fft, "irfft2", lambda *a, **k: inverse_calls.append(1) or irfft2(*a, **k)
         )
         with abtem.config.set({"fft": "numpy", "precision": precision}):
             real = asnumpy(self._potential(device, gpts).build(lazy=False).array)
-            # torch keeps the complex transforms, so there is nothing to compare there
-            xp = get_array_module(device)
-            real_transforms = real_fft2_available(xp.zeros(1, dtype=precision))
-            # one per element in each slice that has atoms: Zr and O, Zr, O ...
-            assert len(real_calls) == (4 if real_transforms else 0)
-            # ... and one inverse transform per slice, whatever its elements
-            assert len(inverse_calls) == (3 if real_transforms else 0)
+            # one inverse transform per slice that has atoms, whatever its elements,
+            # and no forward transform of the atoms at all
+            assert len(inverse_calls) == 3
 
-            monkeypatch.setattr(integrals, "real_fft2_available", lambda x: False)
+            monkeypatch.setattr(fft, "real_fft2_available", lambda x: False)
             complex_ = asnumpy(self._potential(device, gpts).build(lazy=False).array)
+            assert len(inverse_calls) == 3
 
         assert real.dtype == complex_.dtype == np.dtype(precision)
         # rounding only: the transforms differ in how they round
         epsilon = np.finfo(precision).eps
         assert np.abs(real - complex_).max() <= 20 * epsilon * np.abs(complex_).max()
+
+    @devices
+    @pytest.mark.parametrize("shape", [(8, 8), (9, 8), (8, 9), (5, 1)])
+    def test_the_full_spectrum_of_real_data_from_its_half(self, device, shape):
+        from abtem.core.fft import full_spectrum
+
+        data = np.random.default_rng(0).random(shape)
+        expected = np.fft.fft2(data).astype(np.complex64)
+        half = get_array_module(device).asarray(expected[:, : shape[1] // 2 + 1])
+        got = full_spectrum(half, shape[1])
+        assert_array_matches_device(got, device)
+        np.testing.assert_allclose(asnumpy(got), expected, rtol=0, atol=1e-5)
 
     @devices
     @pytest.mark.parametrize("shape", [(32, 32), (31, 32), (32, 31), (3, 17, 18)])
@@ -915,13 +960,13 @@ class TestIntegratorCaches:
             assert np.array_equal(got.array, reference.array)
 
     def test_caches_restored_from_an_older_pickle_still_work(self):
-        """_sinc_cache post-dates PR #269, and a restored plain dict has no put."""
+        """A pickle may predate a cache, and a restored plain dict has no put."""
         import pickle
 
         missing = GaussianProjectionIntegrals()
-        missing.__dict__.pop("_sinc_cache", None)
+        missing.__dict__.pop("_corrections", None)
         restored = pickle.loads(pickle.dumps(missing))
-        assert isinstance(restored._sinc_cache, _DeviceArrayCache)
+        assert isinstance(restored._corrections, _DeviceArrayCache)
 
         # A state dict as an *older* abTEM would have written it: the cache is
         # a plain dict, with .get but no .put, so the miss path -- not the hit
