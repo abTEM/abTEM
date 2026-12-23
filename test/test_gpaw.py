@@ -138,35 +138,61 @@ def gpaw_calculator_bonding():
 
 
 def assert_psae_matches_abtem(calc, grid_spacing=0.02):
+    """GPAWPotential against PS2AE's all-electron potential, pixel by pixel.
+
+    PS2AE has the potential at points, with a Gaussian charge for each nucleus,
+    while abTEM's has point nuclei and the frequencies its grid can hold. So
+    PS2AE's nuclei are made points again, and both are cut to the same
+    frequencies.
+    """
+    # wide enough for the grid to resolve, which a point sample needs; it is
+    # taken out again below, so the width is not part of the result
+    rcgauss = 2 * grid_spacing
     with _ps2ae_compatible_density():
-        ps2ae_potential = PS2AE(calc, grid_spacing=grid_spacing)
-        ps2ae_potential = ps2ae_potential.get_electrostatic_potential(
-            rcgauss=0.01 * units.Bohr, ae=True
+        potential = PS2AE(calc, grid_spacing=grid_spacing).get_electrostatic_potential(
+            rcgauss=rcgauss, ae=True
         )
-    ps2ae_potential = (
-        -ps2ae_potential.sum(-1) * calc.atoms.cell[2, 2] / ps2ae_potential.shape[-1]
-    )
-    ps2ae_potential -= ps2ae_potential.min()
+    potential = -potential.sum(-1) * calc.atoms.cell[2, 2] / potential.shape[-1]
 
-    gpaw_potential = GPAWPotential(calc, gpts=ps2ae_potential.shape)
+    gpts = potential.shape
+    lengths = calc.atoms.cell.lengths()[:2]
+    kx, ky = (np.fft.fftfreq(n, length / n) for n, length in zip(gpts, lengths))
+    k = np.hypot(kx[:, None], ky[None])
+    coefficients = np.fft.fft2(potential) / np.prod(gpts)
+
+    # the Fourier coefficients of the projected potential of a unit point charge,
+    # less those of PS2AE's Gaussian one
+    coulomb = units.Hartree * units.Bohr  # e / (4 pi epsilon_0) in V A
+    point = coulomb / (np.pi * np.where(k > 0, k, np.inf) ** 2 * np.prod(lengths))
+    difference = point * -np.expm1(-((np.pi * k * rcgauss) ** 2))
+    for number, (x, y, _) in zip(calc.atoms.numbers, calc.atoms.positions):
+        coefficients += number * difference * np.exp(-2j * np.pi * (kx[:, None] * x + ky * y))
+
+    # the frequencies of abTEM's potential, tapered from the antialiasing cutoff
+    # to the Nyquist frequency
+    k_max = 0.5 / max(length / n for n, length in zip(gpts, lengths))
+    k_taper = abtem.config.get("antialias.cutoff") * k_max
+    t = np.clip((k - k_taper) / (k_max - k_taper), 0, 1)
+    coefficients *= 0.5 * (1 + np.cos(np.pi * t))
+    ps2ae_potential = np.fft.ifft2(coefficients).real * np.prod(gpts)
+
+    gpaw_potential = GPAWPotential(calc, gpts=gpts)
     gpaw_potential = gpaw_potential.build().project().compute().array
-    gpaw_potential -= gpaw_potential.min()
 
-    # Away from the nucleus at the origin. abTEM's potential holds no frequency
-    # above the Nyquist frequency of the grid, which changes its values within a
-    # few pixels of a nucleus; PS2AE samples the all-electron potential there.
-    x = np.arange(ps2ae_potential.shape[0])
-    x = np.minimum(x, ps2ae_potential.shape[0] - x)
-    away = np.hypot(x[:, None], x[None]) > 5  # pixels
-
-    assert np.allclose(ps2ae_potential[away], gpaw_potential[away], rtol=1e-2, atol=1)
+    # the zero of the potential is arbitrary
+    np.testing.assert_allclose(
+        gpaw_potential - gpaw_potential.mean(),
+        ps2ae_potential - ps2ae_potential.mean(),
+        rtol=0,
+        atol=1,
+    )
 
 
 @pytest.mark.slow
 def test_compare_ps2ae_to_abtem_no_bonding(gpaw_calculator_no_bonding):
     # 0.04 A: PS2AE's all-electron potential on the 5 A cell is 126^3 points
     # rather than 252^3 (3 s instead of 16 s). The largest difference from
-    # abTEM's potential, 0.26 of a ~480 peak, is still 4x inside the tolerance.
+    # abTEM's potential is 0.1 V A, on a peak of some 500.
     assert_psae_matches_abtem(gpaw_calculator_no_bonding, grid_spacing=0.04)
 
 
