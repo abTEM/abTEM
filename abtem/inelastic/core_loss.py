@@ -1686,6 +1686,16 @@ def _extract_scattering_sites(potential, sites):
             sites = sites.copy()
             _fold_far_outside_faces(sites)
 
+        if explicit:
+            # The potential slices its atoms translated along z by its `z_shift`.
+            # Explicit sites are given in the frame of the atoms before that
+            # translation, the frame of `get_transformed_atoms()` (and of the
+            # equilibrium atoms tiled for a `CrystalPotential`), and move with them.
+            z_shift = getattr(potential, "z_shift", 0.0)
+            if z_shift != 0.0:
+                sites = sites.copy()
+                sites.positions[:, 2] += z_shift
+
         sites = SliceIndexedAtoms(
             sites,
             slice_thickness=potential.slice_thickness,
@@ -2110,7 +2120,10 @@ def prism_transition_potential_scan(
     sites : Atoms or SliceIndexedAtoms, optional
         Scattering sites. Auto-extracted from the potential if not given,
         following the same logic as
-        ``transition_potential_multislice_and_detect``.
+        ``transition_potential_multislice_and_detect``. Atoms are given in the
+        frame of the potential's ``get_transformed_atoms()``: the atoms it was made
+        from placed in its box, not translated along z by its ``z_shift``, which the
+        simulation applies to them (for a ``CrystalPotential`` its unit's atoms, tiled).
     inelastic_crop : float or tuple of float, optional
         Real-space side length [Å] of the window on which the transition
         potential ``H_n0`` and the scattered wave are evaluated, following
@@ -2929,7 +2942,11 @@ def prism_transition_potential_scan_beam_basis(
     detectors : BaseDetector or list, optional
         Detectors. Defaults to ``FlexibleAnnularDetector()``.
     sites : Atoms or SliceIndexedAtoms, optional
-        Scattering sites. Auto-extracted from the potential if not given.
+        Scattering sites. Auto-extracted from the potential if not given. Atoms are
+        given in the frame of the potential's ``get_transformed_atoms()``: the atoms
+        it was made from placed in its box, not translated along z by its
+        ``z_shift``, which the simulation applies to them (for a ``CrystalPotential``
+        its unit's atoms, tiled).
     double_channel : bool, optional
         If ``True`` (default), propagate the scattered state to the exit via
         a reverse-multislice ``S2`` before reducing. If ``False``, detect

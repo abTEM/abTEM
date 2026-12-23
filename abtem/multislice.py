@@ -1403,6 +1403,12 @@ def transition_potential_multislice_and_detect(
     algorithm: FourierMultislice or RealSpaceMultislice, optional
         Algorithm used for multislice operator (default is FourierMultislice()). A
         RealSpaceMultislice must have ``expansion_scope="propagator"``.
+    sites : Atoms or SliceIndexedAtoms, optional
+        Scattering sites. Auto-extracted from the potential if not given. Atoms are
+        given in the frame of the potential's ``get_transformed_atoms()``: the atoms
+        it was made from placed in its box, not translated along z by its
+        ``z_shift``, which the simulation applies to them (for a
+        ``CrystalPotential`` its unit's atoms, tiled).
 
     Returns
     -------

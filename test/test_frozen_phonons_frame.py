@@ -91,12 +91,15 @@ def test_frame_is_the_map_the_transform_applies_to_positions(name):
     """
     atoms, kwargs = TRANSFORMS[name]
 
-    potential = abtem.Potential(atoms, sampling=0.1, **kwargs)
+    # The translation along z that the slicing chooses is not part of the frame.
+    potential = abtem.Potential(atoms, sampling=0.1, z_shift=0.0, **kwargs)
     reference, _, frame = potential._transform_atoms()
     v = np.array([0.03, 0.07, 0.05]) @ np.linalg.inv(frame)
     shifted_atoms = atoms.copy()
     shifted_atoms.positions += v
-    shifted_potential = abtem.Potential(shifted_atoms, sampling=0.1, **kwargs)
+    shifted_potential = abtem.Potential(
+        shifted_atoms, sampling=0.1, z_shift=0.0, **kwargs
+    )
     shifted = shifted_potential._transform_atoms()[0]
 
     lengths = np.diag(reference.cell)
@@ -142,7 +145,7 @@ def test_anisotropic_sigmas_follow_the_axes_of_the_input_atoms(directions, perio
     potential = abtem.Potential(fp, sampling=0.1, plane="xz", periodic=periodic)
 
     configuration = potential.to_atoms_ensemble().trajectory[0]
-    undisplaced = potential.get_transformed_atoms()
+    undisplaced = potential.get_transformed_atoms(translate=True)
     displacement = configuration.positions[0] - undisplaced.positions[0]
 
     r = np.random.default_rng(fp.seed[0]).normal(size=(1, 3))[0]
@@ -174,6 +177,7 @@ def test_rotated_potential_equals_displacing_the_input_atoms(plane):
         plane=plane,
         gpts=potential.gpts,
         slice_thickness=potential.slice_thickness,
+        z_shift=potential.z_shift,
     )
     expected = expected.build().compute()
 
@@ -212,6 +216,7 @@ def test_rotated_magnetic_field_equals_displacing_the_input_atoms(field):
         plane="xz",
         gpts=built.gpts,
         slice_thickness=built.slice_thickness,
+        z_shift=built.z_shift,
     )
     expected = expected.build(lazy=False).array
 
@@ -657,7 +662,8 @@ def test_potential_without_frozen_phonons_has_one_configuration():
     potential = abtem.Potential(atoms, sampling=0.1, plane="xz")
     (configuration,) = potential.to_atoms_ensemble()
     np.testing.assert_array_equal(
-        configuration.positions, potential.get_transformed_atoms().positions
+        configuration.positions,
+        potential.get_transformed_atoms(translate=True).positions,
     )
 
 
@@ -694,7 +700,7 @@ def test_a_subclass_with_its_own_randomize_keeps_working(plane):
     atoms = ase.build.bulk("Si", cubic=True)
     own = _OwnRandomize(atoms, num_configs=2, sigmas=0.05, seed=1)
     potential = abtem.Potential(own, sampling=0.2, plane=plane)
-    transformed = potential.get_transformed_atoms()
+    transformed = potential.get_transformed_atoms(translate=True)
     expected = np.mod(transformed.positions + own.shift, np.diag(transformed.cell))
     for configuration in potential.to_atoms_ensemble():
         np.testing.assert_allclose(configuration.positions, expected, atol=1e-10)

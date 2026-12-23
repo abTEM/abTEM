@@ -3377,7 +3377,11 @@ class Probe(WavesBuilder):
             implemented detectors.
         sites : SliceIndexedAtoms or Atoms, optional
             The sites at which inelastic scattering events are evaluated. If not given,
-            all atoms of the species matching the transition potential are used.
+            all atoms of the species matching the transition potential are used. Atoms
+            are given in the frame of the potential's ``get_transformed_atoms()``:
+            the atoms it was made from placed in its box, not translated along z by
+            its ``z_shift``, which the simulation applies to them (for a
+            ``CrystalPotential`` its unit's atoms, tiled).
         max_batch : int or str, optional
             The number of probe wave functions in each chunk of the Dask array. If
             'auto' (default), the batch size is chosen from the abtem configuration
