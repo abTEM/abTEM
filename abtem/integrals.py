@@ -1403,7 +1403,9 @@ class ProjectionIntegralTable:
         _integrate_rows(out, self._values, *self._brackets(a), *self._brackets(b))
         return out
 
-    def _integrate_on_device(self, a: np.ndarray, b: np.ndarray, values):
+    def _integrate_on_device(
+        self, a: np.ndarray, b: np.ndarray, values, dtype: np.dtype
+    ):
         """`integrate` on the device of `values`, a copy of the table there."""
         xp = get_array_module(values)
 
@@ -1417,8 +1419,13 @@ class ProjectionIntegralTable:
             upper += lower
             return upper
 
-        out = interpolate(b)
-        out -= interpolate(a)
+        # in blocks, which bounds the device memory the double precision takes
+        out = xp.empty((len(a), values.shape[1]), dtype=dtype)
+        for start in range(0, len(a), _ROWS_PER_INTERPOLATION):
+            block = slice(start, start + _ROWS_PER_INTERPOLATION)
+            integrals = interpolate(b[block])
+            integrals -= interpolate(a[block])
+            out[block] = integrals
         return out
 
 
@@ -1463,6 +1470,7 @@ _REFINED = 1.0
 _LIMIT_SCALE = 0.02
 # relative step between the radii of the integral table
 _RADIAL_STEP = 0.02
+_ROWS_PER_INTERPOLATION = 4096
 
 
 def _integrals_along_z(
@@ -1845,8 +1853,8 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
                             table_key, cp.asarray(table.values)
                         )
                 radial_potential = table._integrate_on_device(
-                    shifted_a, shifted_b, table_device
-                ).astype(fp_dtype)
+                    shifted_a, shifted_b, table_device, fp_dtype
+                )
             else:
                 radial_potential = xp.asarray(
                     table._integrate_compiled(shifted_a, shifted_b, fp_dtype)
