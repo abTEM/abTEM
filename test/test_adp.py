@@ -1266,7 +1266,12 @@ def test_frozen_phonon_covariance_is_the_transformed_tensor():
     atoms = set_adp(bulk("Si", cubic=True) * (12, 12, 12), tensor, cartesian=True)
     kwargs = dict(gpts=32, slice_thickness=2.0, plane="zx")
 
-    reference = abtem.Potential(atoms, **kwargs).get_transformed_atoms()
+    potential = abtem.Potential(atoms, **kwargs)
+    # The tensors are those of the transformed atoms; the positions are taken from the
+    # undisplaced configuration, in the frame the displaced one is in (the potential's
+    # atoms as it slices them).
+    reference = potential.get_transformed_atoms()
+    undisplaced = potential.to_atoms_ensemble().trajectory[0]
     displaced = (
         abtem.Potential(abtem.FrozenPhonons(atoms, 1, seed=5), **kwargs)
         .to_atoms_ensemble()
@@ -1274,7 +1279,7 @@ def test_frozen_phonon_covariance_is_the_transformed_tensor():
     )
 
     box = np.diag(reference.cell)
-    displacements = displaced.positions - reference.positions
+    displacements = displaced.positions - undisplaced.positions
     displacements -= np.round(displacements / box) * box
     covariance = displacements.T @ displacements / len(displacements)
 
