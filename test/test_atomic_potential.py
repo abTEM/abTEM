@@ -595,6 +595,73 @@ class TestAtomsArePlacedExactly:
             )
 
 
+class TestFiniteProjectionIsBandLimited:
+    """The radial tables hold the potential band-limited to the grid, so its pixel
+    samples have the same Fourier coefficients wherever an atom sits in a pixel.
+    Samples of the potential itself aliased its core: the coefficients differed by
+    some 20 % between positions on 0.1 A pixels."""
+
+    @staticmethod
+    def _coefficients(projection, gpts, offset, device, z=3.1):
+        """Each slice's Fourier coefficients, referred to the atom, inside the
+        antialiasing aperture."""
+        cell = (6.4, 6.4, 6.0)
+        sampling = np.array(cell[:2]) / gpts
+        position = (np.array(gpts) // 2 + offset) * sampling
+        with abtem.config.set({"precision": "float64"}):
+            array = asnumpy(
+                abtem.Potential(
+                    ase.Atoms("Au", positions=[(*position, z)], cell=cell, pbc=True),
+                    gpts=gpts,
+                    slice_thickness=1.0 if projection == "finite" else 6.0,
+                    projection=projection,
+                    device=device,
+                )
+                .build(lazy=False)
+                .array
+            )
+        # the frequencies of the cell, the same whatever the pixels
+        k = np.arange(-12, 13) / 6.4
+        spectrum = np.fft.fft2(array)[
+            :, np.arange(-12, 13)[:, None], np.arange(-12, 13)[None]
+        ]
+        spectrum *= np.prod(sampling)
+        spectrum *= np.exp(2j * np.pi * (k[:, None] * position[0] + k * position[1]))
+        # the aperture of the coarsest pixels tested, 0.1 A
+        return spectrum[:, np.hypot(k[:, None], k[None]) <= 10 / 3]
+
+    @pytest.mark.parametrize("gpts", [(64, 64), (64, 96)], ids=["square", "uneven"])
+    @devices
+    def test_it_does_not_depend_on_where_the_atom_sits_in_a_pixel(self, device, gpts):
+        if device == "mps":
+            pytest.skip("no double precision on Metal")
+        on_pixel = self._coefficients("finite", gpts, (0, 0), device)
+        for offset in ((0.5, 0.5), (0.27, 0.71)):
+            moved = self._coefficients("finite", gpts, offset, device)
+            np.testing.assert_allclose(
+                moved, on_pixel, rtol=0, atol=2e-4 * np.abs(on_pixel).max()
+            )
+
+    @devices
+    def test_the_slices_add_up_to_the_infinite_projection(self, device):
+        if device == "mps":
+            pytest.skip("no double precision on Metal")
+        slices = self._coefficients("finite", (64, 64), (0.27, 0.71), device)
+        full = self._coefficients("infinite", (64, 64), (0.27, 0.71), device)
+        # what is left is the potential cut off at `cutoff_tolerance`
+        np.testing.assert_allclose(
+            slices.sum(0), full[0], rtol=0, atol=2e-3 * np.abs(full).max()
+        )
+
+    def test_the_tables_follow_the_antialiasing_cutoff(self):
+        integrator = QuadratureProjectionIntegrals()
+        first = integrator.get_integral_table("Si", (0.1, 0.1))
+        with abtem.config.set({"antialias.cutoff": 0.5}):
+            second = integrator.get_integral_table("Si", (0.1, 0.1))
+        assert integrator.get_integral_table("Si", (0.1, 0.1)) is first
+        assert not np.array_equal(first.values, second.values)
+
+
 class TestSlicesOfSeveralElements:
     """`generate_slices` allocated a slice of zeros and added the integral to it
     whenever the atoms had more than one element."""

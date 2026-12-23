@@ -16,7 +16,7 @@ from ase.data import chemical_symbols
 from numba import jit  # type: ignore
 from scipy import integrate  # type: ignore
 from scipy.optimize import brentq  # type: ignore
-from scipy.special import erf  # type: ignore
+from scipy.special import erf, j0  # type: ignore
 
 from abtem.core import _numba_threads, backend, config
 from abtem.core.backend import (
@@ -1413,6 +1413,79 @@ def optimize_cutoff(func: Callable, tolerance: float, a: float, b: float) -> flo
     return f
 
 
+# Å: the distance from the atom within which the limits of the integral table are
+# refined, and the length that sets how close they come at the atom
+_REFINED = 1.0
+_LIMIT_SCALE = 0.02
+# relative step between the radii of the integral table
+_RADIAL_STEP = 0.02
+
+
+def _integrals_along_z(
+    potential: Callable, rho: np.ndarray, limits: np.ndarray, order: int
+) -> np.ndarray:
+    """
+    Integrals of the potential along z from the first of the `limits` to each of
+    them, at the distances `rho` from the axis through the atom: shape
+    ``(len(rho), len(limits))``. The limits are symmetric about zero.
+    """
+    half = limits[: len(limits) // 2 + 1]
+    # with z = rho sinh(t) the integrand stays smooth however close to the atom
+    t = np.arcsinh(half[None] / rho[:, None])
+    nodes, weights = np.polynomial.legendre.leggauss(order)
+    middle = (t[:, 1:] + t[:, :-1])[..., None] / 2
+    width = (t[:, 1:] - t[:, :-1])[..., None] / 2
+    radius = rho[:, None, None] * np.cosh(middle + width * nodes)
+    pieces = (potential(radius) * radius) @ weights * width[..., 0]
+    below = np.concatenate(
+        (np.zeros((len(rho), 1)), np.cumsum(pieces, axis=1)), axis=1
+    )
+    # the potential is even in z
+    return np.concatenate((below, 2 * below[:, -1:] - below[:, -2::-1]), axis=1)
+
+
+def _band_limit_radial(
+    values: np.ndarray,
+    rho: np.ndarray,
+    rho_weights: np.ndarray,
+    radial_gpts: np.ndarray,
+    k_max: float,
+) -> np.ndarray:
+    """
+    Remove the frequencies above `k_max` from radial functions in the plane, tapering
+    from the antialiasing cutoff as `_band_limit` does, by a Hankel transform from the
+    quadrature radii `rho` and one back to `radial_gpts`.
+
+    `values` holds one function per column, at `rho`; the result at `radial_gpts`.
+    """
+    k_taper = min(float(config.get("antialias.cutoff")), 1.0) * k_max
+    cutoff = radial_gpts[-1]
+    # the integrands oscillate about 2 k_max cutoff times
+    count = max(200, int(7 * k_max * cutoff))
+
+    k, k_weights, window = [], [], []
+    for lower, upper in ((0.0, k_taper), (k_taper, k_max)):
+        if upper <= lower:
+            continue
+        x, w = np.polynomial.legendre.leggauss(
+            max(32, int(count * (upper - lower) / k_max))
+        )
+        nodes = (lower + upper) / 2 + (upper - lower) / 2 * x
+        k.append(nodes)
+        k_weights.append((upper - lower) / 2 * w)
+        if lower < k_taper:
+            window.append(np.ones_like(nodes))
+        else:
+            phase = (nodes - k_taper) / (k_max - k_taper)
+            window.append(0.5 * (1.0 + np.cos(np.pi * phase)))
+
+    k, k_weights, window = map(np.concatenate, (k, k_weights, window))
+    forward = 2 * np.pi * j0(2 * np.pi * np.outer(k, rho)) * (rho * rho_weights)
+    backward = 2 * np.pi * j0(2 * np.pi * np.outer(radial_gpts, k))
+    backward *= k * k_weights * window
+    return backward @ (forward @ values)
+
+
 def cutoff_taper(radial_gpts, cutoff, taper):
     taper_start = taper * cutoff
     taper_mask = radial_gpts > taper_start
@@ -1429,6 +1502,11 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
     Projection integration plan for calculating finite projection integrals based on
     Gaussian quadrature rule.
 
+    The integrals are tabulated radially for each element, holding no frequency in
+    the plane above the Nyquist frequency of the grid (tapered from the antialiasing
+    cutoff), and interpolated at the pixels around each atom. The result therefore
+    does not depend on where an atom sits inside a pixel.
+
     Parameters
     ----------
     parametrization : str or Parametrization, optional
@@ -1442,11 +1520,14 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         atomic potential starts tapering
         to zero. Default is 0.85.
     integration_step : float, optional
-        The step size between integration limits used for calculating the integral
-        table. Default is 0.02.
+        The step between the integration limits along z of the integral table [Å].
+        Within 1 Å of the atom the limits are closer, in proportion to the distance.
+        Default is 0.02.
     quad_order : int, optional
-        Order of quadrature integration passed to scipy.integrate.fixed_quad.
-        Default is 8.
+        Order of the Gauss-Legendre quadrature between two limits. Default is 8.
+    inner_cutoff_factor : float, optional
+        The smallest radius of the integral table is the finest sampling divided by
+        25 times this factor. Default is 2.
     """
 
     _cache_attributes = ("_tables", "_sorted_disks", "_device_arrays")
@@ -1522,7 +1603,8 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
 
     @staticmethod
     def _radial_gpts(inner_cutoff: float, cutoff: float) -> np.ndarray:
-        num_points = int(np.ceil(cutoff / inner_cutoff))
+        # geometric, as the interpolation kernels expect, in steps of 2 %
+        num_points = int(np.ceil(np.log(cutoff / inner_cutoff) / _RADIAL_STEP)) + 1
         return np.geomspace(inner_cutoff, cutoff, num_points)
 
     @staticmethod
@@ -1538,58 +1620,52 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         ) / 2
         return taper_values
 
-    def _integral_limits(self, cutoff: float):
-        limits = np.linspace(-cutoff, 0, int(np.ceil(cutoff / self._integration_step)))
-        return np.concatenate((limits, -limits[::-1][1:]))
+    def _integral_limits(self, cutoff: float) -> np.ndarray:
+        # `integration_step` apart far from the atom. Within _REFINED of it, where
+        # the integral turns sharply, closer in proportion to the distance, down to
+        # a floor set by _LIMIT_SCALE.
+        step = self._integration_step
+        refined = min(_REFINED, cutoff)
+        extent = np.arcsinh(refined / _LIMIT_SCALE)
+        count = int(np.ceil(extent * refined / step))
+        near = _LIMIT_SCALE * np.sinh(np.linspace(-extent, 0.0, count + 1))
+        near[0] = -refined
+        far = np.linspace(-cutoff, -refined, int(np.ceil((cutoff - refined) / step)) + 1)
+        half = np.concatenate((far[:-1], near))
+        return np.concatenate((half, -half[-2::-1]))
 
     def _calculate_integral_table(
         self, symbol: str, sampling: tuple[float, float]
     ) -> ProjectionIntegralTable:
+        """
+        The integrals of the potential along z, band-limited to the grid in the plane.
+
+        The interpolation samples the table at the pixels around each atom. Samples of
+        the potential itself would alias its sharp core, by an amount that depends on
+        where the atom sits inside a pixel. Samples of the potential holding no
+        frequency above the Nyquist frequency of the grid hold its Fourier
+        coefficients exactly, wherever the atom sits.
+        """
         potential = self.parametrization.potential(symbol)
         cutoff = self.cutoff(symbol)
+        # the coarser axis: a radial function has one band limit
+        k_max = 0.5 / max(sampling)
 
-        inner_limit = min(sampling) / self._inner_cutoff_factor
-        radial_gpts = self._radial_gpts(inner_limit, cutoff)
+        # radii for the Hankel transform, dense at the atom
+        x, w = np.polynomial.legendre.leggauss(max(400, int(8 * k_max * cutoff)))
+        x, w = (x + 1) / 2, w / 2
+        rho, rho_weights = cutoff * x**2, 2 * cutoff * x * w
+
         limits = self._integral_limits(cutoff)
+        values = _integrals_along_z(potential, rho, limits, self._quad_order)
+        values *= self._taper_values(rho, cutoff, self._taper)[:, None]
 
-        # def potential_blurred(r, func):
-        #     ri = np.linspace(-4, 4, 101)[(None,) * len(r.shape)]
-        #     r = r[..., None]
-        #     r = np.abs(r + ri)
-        #     f = (
-        #         func(r) * r[None, None] ** 2 * np.exp(-(ri**2) / 0.1)[None, None]
-        #     ).sum(-1)
-        #     return f
-        #
-        # potential_blurred_ = lambda r: potential_blurred(r, potential)
-        #
-        # projection = lambda z: potential_blurred_(
-        #     np.sqrt(radial_gpts[:, None] ** 2 + z[None] ** 2)
-        # )
+        radial_gpts = self._radial_gpts(
+            min(sampling) / (25 * self._inner_cutoff_factor), cutoff
+        )
+        table = _band_limit_radial(values, rho, rho_weights, radial_gpts, k_max)
 
-        # projection = lambda z: potential(
-        #    np.sqrt(radial_gpts[:, None] ** 2 + z[None] ** 2)
-        # )
-
-        def project_along_z(z):
-            return potential(np.sqrt(radial_gpts[:, None] ** 2 + z[None] ** 2))
-
-        # * np.exp(-(radial_gpts[:, None] ** 2) / 10000)
-
-        table = np.zeros((len(limits) - 1, len(radial_gpts)))
-        table[0, :] = integrate.fixed_quad(
-            project_along_z, -limits[0] * 2, limits[0], n=self._quad_order
-        )[0]
-
-        for j, (a, b) in enumerate(zip(limits[1:-1], limits[2:])):
-            table[j + 1] = (
-                table[j]
-                + integrate.fixed_quad(project_along_z, a, b, n=self._quad_order)[0]
-            )
-
-        table = table * self._taper_values(radial_gpts, cutoff, self._taper)[None]
-
-        return ProjectionIntegralTable(radial_gpts, limits[1:], table)
+        return ProjectionIntegralTable(radial_gpts, limits, table.T)
 
     def get_integral_table(self, symbol, sampling):
         """
@@ -1608,7 +1684,13 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         projection_integral_table :
             ProjectionIntegralTable
         """
-        key = (symbol, tuple(sampling), _precision_key())
+        # the band limit of the table starts at the antialiasing cutoff
+        key = (
+            symbol,
+            tuple(sampling),
+            _precision_key(),
+            float(config.get("antialias.cutoff")),
+        )
         table = self._tables.get(key)
         if table is None:
             table = self._tables.put(
