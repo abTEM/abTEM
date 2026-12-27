@@ -595,6 +595,69 @@ class TestAtomsArePlacedExactly:
             )
 
 
+def _aperture_coefficients(array, sampling, cutoff=0.66):
+    """Fourier coefficients inside `cutoff` of the Nyquist frequency, and their
+    frequencies."""
+    k = np.fft.fftfreq(array.shape[-1], sampling)
+    k = np.hypot(k[:, None], k[None])
+    inside = k <= cutoff * 0.5 / sampling
+    return np.fft.fft2(array)[..., inside] * sampling**2, k[inside]
+
+
+class TestSmoothingWidths:
+    """The `sigmas` of a parametrization smooth by a Gaussian exactly, in every
+    projection. The finite one filtered with a Gaussian sampled at the pixels, 17 % of
+    a coefficient off for a width of a third of a pixel, and the Gaussian one ignored
+    the widths."""
+
+    @pytest.mark.parametrize(
+        "integrator, atol",
+        [
+            (ScatteringFactorProjectionIntegrals, 1e-10),
+            (QuadratureProjectionIntegrals, 1e-3),
+            (GaussianProjectionIntegrals, 1e-10),
+        ],
+    )
+    @pytest.mark.parametrize("sigma", [0.03, 0.08])
+    @devices
+    def test_only_the_elements_given_a_width_are_smoothed(
+        self, device, sigma, integrator, atol
+    ):
+        if device == "mps":
+            pytest.skip("no double precision on Metal")
+
+        def coefficients(symbols, sigmas):
+            atoms = ase.Atoms("MgO", [(5.03, 5.0, 2.6), (6.0, 6.37, 2.6)])
+            atoms = atoms[[atom.symbol in symbols for atom in atoms]]
+            parametrization = LobatoParametrization(sigmas=sigmas)
+            array = integrator(parametrization=parametrization).integrate_on_grid(
+                atoms, 0.0, 5.2, gpts=(120, 120), sampling=(0.1, 0.1), device=device
+            )
+            return _aperture_coefficients(asnumpy(array), 0.1)
+
+        with abtem.config.set({"precision": "float64"}):
+            smoothed, k = coefficients(("Mg", "O"), {"Mg": sigma})
+            magnesium, _ = coefficients(("Mg",), {})
+            oxygen, _ = coefficients(("O",), {})
+
+        magnesium *= np.exp(-2 * np.pi**2 * sigma**2 * k**2)
+        scattering_factor = LobatoParametrization().projected_scattering_factor("Mg")
+        np.testing.assert_allclose(
+            (smoothed - magnesium - oxygen) / scattering_factor(k**2),
+            0,
+            atol=atol,
+        )
+
+    def test_widths_of_the_gaussian_parametrization_alone_are_refused(self):
+        gaussians = PengParametrization(sigmas=0.05)
+        with pytest.raises(ValueError, match="sigmas"):
+            GaussianProjectionIntegrals(gaussian_parametrization=gaussians)
+        GaussianProjectionIntegrals(
+            parametrization=LobatoParametrization(sigmas=0.05),
+            gaussian_parametrization=gaussians,
+        )
+
+
 class TestFiniteProjectionIsBandLimited:
     """The radial tables hold the potential band-limited to the grid, so its pixel
     samples have the same Fourier coefficients wherever an atom sits in a pixel.
@@ -1217,6 +1280,31 @@ class TestGaussianProjectionIntegralsUsable:
         # direction. The cast's effect is bytes moved -- see the commit message.
         scale = np.abs(reference).max()
         assert np.abs(got - reference).max() < 2e-6 * scale
+
+    @pytest.mark.parametrize("z", [0.0, 10.0, -1e-12, 7.0, 7.0 - 1e-12])
+    @devices
+    def test_an_atom_on_a_slice_boundary_is_corrected_once(self, device, z):
+        """The last limit of these slices is 4e-12 Å above the cell, so the image of an
+        atom at z = 0 fell in the last slice, and the core of the atom counted twice.
+        """
+        if device == "mps":
+            pytest.skip("no double precision on Metal")
+
+        with abtem.config.set({"precision": "float64"}):
+            potential = abtem.Potential(
+                ase.Atoms("C", [(3.0, 3.0, z)], cell=(6.0, 6.0, 10.0), pbc=True),
+                gpts=120,
+                slice_thickness=0.7,
+                integrator=GaussianProjectionIntegrals(),
+                device=device,
+            )
+            assert potential.slice_limits[-1][1] > 10.0
+            array = asnumpy(potential.build(lazy=False).array).sum(0)
+            expected = LobatoParametrization().projected_scattering_factor("C")
+
+        got, k = _aperture_coefficients(array, 0.05)
+        # the Gaussians are cut off along z at `cutoff_tolerance`
+        np.testing.assert_allclose(np.abs(got) / expected(k**2), 1, atol=1e-3)
 
     def test_the_correction_parametrization_is_used(self):
         """It was stored and ignored; the module default was used instead."""

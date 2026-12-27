@@ -24,7 +24,6 @@ from abtem.core.backend import (
     cp,
     device_name_from_array_module,
     get_array_module,
-    get_ndimage_module,
 )
 from abtem.core.fft import full_spectrum, half_spectrum, real_from_half_spectrum
 from abtem.core.grid import (
@@ -299,6 +298,12 @@ class FieldIntegrator(EqualityMixin, CopyMixin, metaclass=ABCMeta):
         """Radial cutoff of the potential for the given chemical symbol."""
 
 
+def _displacement_window(k2, sigma: float, xp=np):
+    """Fourier transform, at the squared frequencies `k2`, of a normalized Gaussian of
+    standard deviation `sigma`: what smoothing by it multiplies a spectrum with."""
+    return xp.exp(k2 * float(-2 * np.pi**2 * sigma**2))
+
+
 def correction_projected_scattering_factors(
     symbol, gpts, sampling, short_range="lobato", long_range="peng"
 ):
@@ -387,6 +392,10 @@ def _check_gaussian_form(parametrization, symbol: str, gpts, sampling):
         )
 
 
+# Å: how far below a slice boundary an atom counts as in the slice above it
+_BOUNDARY_TOLERANCE = 1e-6
+
+
 class GaussianProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
     """
     Parameters
@@ -394,13 +403,15 @@ class GaussianProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
     parametrization : str or Parametrization, optional
         The correction radial potential parametrization to integrate. Used for
         correcting the dependence of the potential close to the nuclear core.
+        Its `sigmas` smooth the whole potential, in the plane of the slices.
         Default is the Lobato parametrization.
     gaussian_parametrization : str or Parametrization, optional
         The Gaussian radial potential parametrization to integrate. Must be a
         :class:`~abtem.parametrizations.PengParametrization` (or a subclass of it)
         whose projected scattering factor is a superposition of Gaussians, as
         built from its ``scaled_parameters``; other parametrizations raise a
-        ValueError. Default is the Peng parametrization.
+        ValueError, and so do `sigmas` other than those of `parametrization`.
+        Default is the Peng parametrization.
     cutoff_tolerance : float, optional
         The error tolerance used for deciding the radial cutoff distance of the
         potential [eV / e]. Default is 1e-3.
@@ -467,6 +478,15 @@ class GaussianProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
 
         self._correction_parametrization = validate_parametrization(parametrization)
 
+        # The two make up one potential, which has one smoothing width.
+        sigmas = self._gaussian_parametrization.sigmas
+        if sigmas and sigmas != self._correction_parametrization.sigmas:
+            raise ValueError(
+                "gaussian_parametrization has other sigmas than parametrization; "
+                "give the sigmas to parametrization, which smooths the whole "
+                "potential"
+            )
+
         self._cutoff_tolerance = cutoff_tolerance
 
         super().__init__(periodic=True, finite=True)
@@ -511,6 +531,14 @@ class GaussianProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
             b=1e3,
         )  # noqa
 
+    def _smooth(self, array, symbol, gpts, sampling):
+        """The scattering factors in `array` for atoms smoothed by their sigma."""
+        sigma = self._correction_parametrization.sigmas.get(symbol)
+        if sigma is None:
+            return array
+        k, _ = polar_spatial_frequencies(gpts, sampling)
+        return array * _displacement_window(k**2, sigma)
+
     def get_gaussians(self, symbol, gpts, sampling):
         # Host-side: the helper takes no device, so the key needs none -- but
         # it does need the precision, which reaches the value through
@@ -522,11 +550,11 @@ class GaussianProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
 
         _check_gaussian_form(self._gaussian_parametrization, symbol, gpts, sampling)
 
+        gaussians = gaussian_projected_scattering_factors(
+            symbol, gpts, sampling, parametrization=self._gaussian_parametrization
+        )
         return self._gaussians.put(
-            key,
-            gaussian_projected_scattering_factors(
-                symbol, gpts, sampling, parametrization=self._gaussian_parametrization
-            ),
+            key, self._smooth(gaussians, symbol, gpts, sampling)
         )
 
     def get_corrections(self, symbol, gpts, sampling):
@@ -537,15 +565,15 @@ class GaussianProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
 
         _check_gaussian_form(self._gaussian_parametrization, symbol, gpts, sampling)
 
+        corrections = correction_projected_scattering_factors(
+            symbol,
+            gpts,
+            sampling,
+            short_range=self._correction_parametrization,
+            long_range=self._gaussian_parametrization,
+        )
         return self._corrections.put(
-            key,
-            correction_projected_scattering_factors(
-                symbol,
-                gpts,
-                sampling,
-                short_range=self._correction_parametrization,
-                long_range=self._gaussian_parametrization,
-            ),
+            key, self._smooth(corrections, symbol, gpts, sampling)
         )
 
     def _integrate_gaussians(self, positions, symbol, a, b, gpts, sampling, device):
@@ -595,7 +623,12 @@ class GaussianProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
             # float64 -- and left cpu and gpu disagreeing on dtype.
             corrections = xp.asarray(corrections, dtype=fp_dtype)
 
-        positions = positions[(positions[:, 2] >= a) * (positions[:, 2] < b)]
+        # Each atom belongs to one slice. The last limit is a sum of thicknesses that
+        # may round to just above the height of the cell, and the periodic image of
+        # an atom at z = 0 would then be in the last slice, besides the atom in the
+        # first. Limits a little lower keep the rounding away from the atomic planes.
+        z = positions[:, 2] + _BOUNDARY_TOLERANCE
+        positions = positions[(z >= a) & (z < b)]
         deltas = delta_spectrum(positions[:, :2] / sampling, gpts, xp=xp)
 
         return deltas * corrections[:, : deltas.shape[1]]
@@ -1057,10 +1090,8 @@ class ScatteringFactorProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
 
         if symbol in self.parametrization.sigmas.keys():
             sigma = self.parametrization.sigmas[symbol]
-            f = f * xp.exp(
-                -xp.asarray(k2, dtype=get_dtype(complex=False))
-                * (xp.pi * sigma / xp.sqrt(1 / 2)) ** 2
-            )
+            k2 = xp.asarray(k2, dtype=get_dtype(complex=False))
+            f = f * _displacement_window(k2, sigma, xp)
 
         return f
 
@@ -1502,11 +1533,13 @@ def _band_limit_radial(
     rho_weights: np.ndarray,
     radial_gpts: np.ndarray,
     k_max: float,
+    sigma: float = 0.0,
 ) -> np.ndarray:
     """
     Remove the frequencies above `k_max` from radial functions in the plane, tapering
     from the antialiasing cutoff as `_band_limit` does, by a Hankel transform from the
-    quadrature radii `rho` and one back to `radial_gpts`.
+    quadrature radii `rho` and one back to `radial_gpts`. The functions are smoothed in
+    the plane by a Gaussian of standard deviation `sigma` on the way.
 
     `values` holds one function per column, at `rho`; the result at `radial_gpts`.
     """
@@ -1532,6 +1565,7 @@ def _band_limit_radial(
             window.append(0.5 * (1.0 + np.cos(np.pi * phase)))
 
     k, k_weights, window = map(np.concatenate, (k, k_weights, window))
+    window = window * _displacement_window(k**2, sigma)
     forward = 2 * np.pi * j0(2 * np.pi * np.outer(k, rho)) * (rho * rho_weights)
     backward = 2 * np.pi * j0(2 * np.pi * np.outer(radial_gpts, k))
     backward *= k * k_weights * window
@@ -1563,6 +1597,7 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
     ----------
     parametrization : str or Parametrization, optional
         The potential parametrization describing the radial dependence of the potential.
+        Its `sigmas` smooth the potential in the plane of the slices, not along z.
         Default is 'lobato'.
     cutoff_tolerance : float, optional
         The error tolerance used for deciding the radial cutoff distance of the
@@ -1715,7 +1750,15 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         radial_gpts = self._radial_gpts(
             min(sampling) / (25 * self._inner_cutoff_factor), cutoff
         )
-        table = _band_limit_radial(values, rho, rho_weights, radial_gpts, k_max)
+        table = _band_limit_radial(
+            values,
+            rho,
+            rho_weights,
+            radial_gpts,
+            k_max,
+            # exact however narrow it is against a pixel, unlike a filter on the grid
+            sigma=self.parametrization.sigmas.get(symbol, 0.0),
+        )
 
         return ProjectionIntegralTable(radial_gpts, limits, table.T)
 
@@ -1872,16 +1915,6 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
                 xp.diff(radial_potential, axis=1) / xp.diff(radial_gpts_device)[None]
             )
 
-            # An element with a smoothing width is accumulated into its own
-            # buffer, smoothed, and then added; every other element goes
-            # straight into the slice.
-            symbol = chemical_symbols[number]
-            smoothed = symbol in self._parametrization.sigmas
-            if smoothed:
-                temp = xp.zeros(gpts, dtype=fp_dtype)
-            else:
-                temp = array
-
             if xp is cp:
                 # radial_gpts_device already has the correct dtype (computed
                 # above); reuse it directly instead of re-converting.
@@ -1909,7 +1942,7 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
                                 cache_key, cp.asarray(disk)
                             )
                     interpolate_radial_functions_cuda(
-                        array=temp,
+                        array=array,
                         positions=positions,
                         disk_indices=disk_device[:max_disk_count],
                         disk_counts=disk_counts_device,
@@ -1928,7 +1961,7 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
                     for start in range(0, max_disk_count, chunk_size):
                         disk_chunk = cp.asarray(disk[start : start + chunk_size])
                         interpolate_radial_functions_cuda(
-                            array=temp,
+                            array=array,
                             positions=positions,
                             disk_indices=disk_chunk,
                             disk_counts=disk_counts_device,
@@ -1945,9 +1978,9 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
                 # host and the result is added back. Finite projections are
                 # thereby available on Metal rather than unsupported; the
                 # multislice they feed still runs on the device.
-                host_temp = np.zeros(temp.shape, dtype=fp_dtype)
+                host_array = np.zeros(array.shape, dtype=fp_dtype)
                 _threaded_interpolate_radial_functions(
-                    array=host_temp,
+                    array=host_array,
                     positions=asnumpy(positions),
                     disk_indices=disk,
                     disk_counts=disk_counts,
@@ -1956,10 +1989,10 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
                     radial_functions=asnumpy(radial_potential),
                     radial_derivative=asnumpy(radial_potential_derivative),
                 )
-                temp += xp.asarray(host_temp)
+                array += xp.asarray(host_array)
             else:
                 _threaded_interpolate_radial_functions(
-                    array=temp,
+                    array=array,
                     positions=positions,
                     disk_indices=disk,
                     disk_counts=disk_counts,
@@ -1968,12 +2001,5 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
                     radial_functions=radial_potential,
                     radial_derivative=radial_potential_derivative,
                 )
-
-            if smoothed:
-                sigma = self._parametrization.sigmas[symbol] / np.array(sampling)
-                temp = get_ndimage_module(temp).gaussian_filter(
-                    temp, sigma=sigma, mode="wrap"
-                )
-                array += temp
 
         return array

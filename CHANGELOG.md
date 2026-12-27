@@ -117,6 +117,14 @@ Bugfixes:
   values of the potential within about five pixels of a nucleus differ, by a few per cent closest to it,
   as for the infinite projection. It builds about as fast as before on a CPU and up to 8 times as fast on a GPU,
   where the integrals along z are now interpolated on the device
+- The `sigmas` of a parametrization, which smooth the potential of an element by a Gaussian, are applied exactly by
+  the finite projection. It filtered the slices with a Gaussian sampled at the pixels, which is wrong for a width
+  below about a pixel: with 0.05 Å on 0.1 Å pixels up to 10 % of a Fourier coefficient, with 0.03 Å 17 %.
+  `GaussianProjectionIntegrals` ignored the `sigmas` of its `parametrization` and now applies them; `sigmas`
+  given to its `gaussian_parametrization` alone raise a `ValueError`. The infinite projection was right
+- `GaussianProjectionIntegrals` adds the core correction of an atom at z = 0 once. Where the slice thicknesses
+  summed to just above the height of the cell, by rounding, the atom's periodic image added it to the last slice
+  too, which changed the potential of a carbon atom by up to about 10 % at 5 1/Å
 - `grid.round-to-fast-fft` takes `1` and `0` as `true` and `false`, so `ABTEM_GRID__ROUND_TO_FAST_FFT=1` works; it
   raised a `ValueError` at every `Potential` ([PR #734](https://github.com/abTEM/abTEM/pull/734))
 - `potential.slice-chunk-size` set to a value that `int()` does not turn into a positive integer (`null`, `0`,
