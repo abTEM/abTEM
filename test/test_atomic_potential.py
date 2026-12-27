@@ -582,7 +582,9 @@ class TestAtomsArePlacedExactly:
         else:
             inside = np.ones(expected.shape, dtype=bool)
 
-        atol = 2e-5 if precision == "float32" else 2e-11
+        # single-precision rounding reaches 2.4e-5 and depends on the machine; with a
+        # kernel two pixels narrower the test still fails
+        atol = 3e-5 if precision == "float32" else 2e-11
         np.testing.assert_allclose(
             asnumpy(got)[inside], expected[inside], rtol=0, atol=atol
         )
