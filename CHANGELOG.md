@@ -44,9 +44,14 @@ Features:
   calculation or a file such as phonondb's `phonopy_params.yaml.xz`) or estimated with the Debye model
   (`abtem.adp.debye_adp`); these are thermal displacements only. `cartesian_adp` and `crystallographic_adp`
   convert between U^ij (or `B`, `beta`) and Cartesian tensors, checked against cctbx. The same tensors are
-  used by every simulation mode: the Bloch-wave Debye-Waller factor `exp(-2 pi^2 g^T U g)`, the averaged
+  used by the simulation modes: the Bloch-wave Debye-Waller factor `exp(-2 pi^2 g^T U g)`, the averaged
   multislice potential of all three projection integrators (the in-plane block of U, applied in Fourier
-  space), and `FrozenPhonons(atoms)` without `sigmas`, which draws the displacements from U. The tensors
+  space), the averaged `MagneticField` and `VectorPotential`, and `FrozenPhonons(atoms)` without `sigmas`,
+  which draws the displacements from U, also for `CrystalPotential` with either `mixing`. `GPAWPotential`
+  and `ChargeDensityPotential` take the tensors through `FrozenPhonons` only, and raise an error otherwise,
+  since smearing the nuclei would leave the electrons unsmeared. Displaced snapshots of one structure that
+  also carry its tensors give a warning, as they include the thermal motion twice. An EMsoft master pattern
+  file records `8 pi^2 U_eq` of each site by default instead of 0.5 Å². The tensors
   turn and strain with the atoms when abTEM rotates them to a `plane`, orthogonalizes their cell, or
   applies `rotate_atoms`, `flip_atoms` or an EBSD slab, as anisotropic frozen-phonon displacements do; a
   cell rotated with its atoms elsewhere, such as by `ase.Atoms.rotate(..., rotate_cell=True)`, also by a

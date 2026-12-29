@@ -13,7 +13,6 @@ from ase import Atoms
 from ase.cell import Cell
 from scipy.ndimage import map_coordinates
 
-from abtem.adp import ADP_ARRAY, _cartesian_adp
 from abtem.atoms import _box_strain_warning_silenced, _grid_to_plane
 from abtem.core.backend import copy_to_device
 from abtem.core.constants import eps0
@@ -27,7 +26,12 @@ from abtem.inelastic.phonons import (
     FrozenPhonons,
 )
 from abtem.parametrizations import EwaldParametrization
-from abtem.potentials.iam import Potential, PotentialArray, _PotentialBuilder
+from abtem.potentials.iam import (
+    Potential,
+    PotentialArray,
+    _PotentialBuilder,
+    _refuse_static_adp,
+)
 
 
 def _spatial_frequencies_orthorhombic(shape, cell: Cell):
@@ -421,25 +425,12 @@ class ChargeDensityPotential(_PotentialBuilder):
         else:
             raise RuntimeError()
 
-        # Smearing the nuclei by ADP tensors but not the DFT electron density
-        # would smear part of the potential. Frozen phonons drawn from the
-        # tensors displace the nuclei and drop the tensors, as with sigmas.
-        draws_from_tensors = (
-            isinstance(self._frozen_phonons, FrozenPhonons)
-            and self._frozen_phonons.sigmas is None
+        _refuse_static_adp(
+            self._frozen_phonons,
+            "ChargeDensityPotential",
+            "the electron density",
+            "abtem.adp.set_adp(atoms, None)",
         )
-        first = self._frozen_phonons.atoms
-        if (
-            not draws_from_tensors
-            and isinstance(first, Atoms)
-            and _cartesian_adp(first) is not None
-        ):
-            raise ValueError(
-                "ChargeDensityPotential cannot smear its atoms by ADP tensors (the "
-                f"'{ADP_ARRAY}' array): the electron density would stay unsmeared. "
-                "Use FrozenPhonons(atoms, num_configs) to displace the atoms by "
-                "the tensors, or remove them with abtem.adp.set_adp(atoms, None)."
-            )
 
         self._charge_density = charge_density.astype(get_dtype(complex=False))
         self._repetitions = repetitions

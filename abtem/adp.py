@@ -16,6 +16,25 @@ phonons draw the displacements from the same Gaussian. An isotropic standard
 deviation sigma [Å] along each direction is ``U_cart = sigma^2 I``, and
 ``U_eq = tr(U_cart) / 3``.
 
+Without frozen phonons, atoms with tensors are smeared in:
+
+- `StructureFactor` and Bloch waves, by the full tensor;
+- `Potential`, `MagneticField` and `VectorPotential`, by its in-plane block. For a
+  finite projection the smearing along the beam is not included.
+
+Frozen phonons are needed for:
+
+- diffuse scattering;
+- `GPAWPotential` and `ChargeDensityPotential`, which raise an error for tensors
+  without them, since smearing the nuclei would leave the electrons unsmeared. Frozen
+  phonons displace the nuclei only. The magnetic fields from GPAW are those of its
+  rigid atoms;
+- the atoms that a core-loss or EBSD calculation ionizes or takes as emitters, which
+  otherwise stay at their mean positions while the elastic potential is smeared.
+
+Snapshots that are already displaced, such as those of molecular dynamics, should not
+carry tensors: they would include the thermal motion twice.
+
 `set_adp` and `get_adp` speak ``U^ij`` relative to the cell of the atoms by default,
 so that values from a CIF file or a paper mean what they say; ``cartesian=True``
 gives and returns ``U_cart``. `read_cif_adp` reads them from a CIF file.

@@ -3378,6 +3378,9 @@ class Probe(WavesBuilder):
         sites : SliceIndexedAtoms or Atoms, optional
             The sites at which inelastic scattering events are evaluated. If not given,
             all atoms of the species matching the transition potential are used.
+            Atoms with ADP tensors (see :mod:`abtem.adp`) are ionized at their mean
+            positions while the elastic potential is smeared; use frozen phonons to
+            displace both.
         max_batch : int or str, optional
             The number of probe wave functions in each chunk of the Dask array. If
             'auto' (default), the batch size is chosen from the abtem configuration

@@ -23,7 +23,9 @@ from abtem.atoms import cut_ball, cut_disk, euler_to_rotation, rotate_atoms
 from abtem.bloch.dynamical import calculate_structure_factors
 from abtem.core.backend import asnumpy
 from abtem.core.fft import fft_interpolate
+from abtem.inelastic.phonons import EnergyResolvedAtomsEnsemble
 from abtem.integrals import GaussianProjectionIntegrals
+from abtem.magnetism.iam import MagneticField, VectorPotential
 from abtem.parametrizations import LobatoParametrization
 
 # Rutile with illustrative ADPs. By the site symmetry of P4_2/mnm, U12 is free on
@@ -1580,6 +1582,207 @@ def test_ebsd_with_tensors_equals_per_axis_sigmas():
     scale = np.abs(by_sigmas).max()
     np.testing.assert_allclose(by_tensors, by_sigmas, rtol=0, atol=1e-5 * scale)
     assert np.abs(swapped - by_sigmas).max() > 1e-2 * scale
+
+
+@pytest.mark.parametrize("device", ["cpu", gpu])
+@pytest.mark.parametrize("cls", [MagneticField, VectorPotential])
+def test_magnetic_fields_are_averaged_over_the_displacements(cls, device):
+    # Oracle: the average of the fields of displaced atoms over the Gaussian, by
+    # Gauss-Hermite quadrature. The displacements are in the plane, so the slices
+    # are those of the atoms at rest. Measured 2e-3 of the maximum, from the
+    # interpolation of the tables; 0.10 with U_xy flipped, 0.14 without smearing.
+    in_plane = np.array([[0.020, 0.012], [0.012, 0.012]])
+    tensors = np.zeros((2, 3, 3))
+    tensors[0, :2, :2] = in_plane
+    tensors[1] = 0.03 * np.eye(3)
+    atoms = Atoms(
+        "FeO", positions=[(1.5, 1.6, 0.7), (3.0, 2.5, 3.0)], cell=[4, 3.5, 5], pbc=True
+    )
+    # the oxygen has no moment, and no field to smear
+    atoms.set_array("magnetic_moments", np.array([[0.3, -0.4, 2.0], [0.0, 0.0, 0.0]]))
+
+    # one integrator, which keeps the tables that take most of a build
+    integrator = cls(atoms, gpts=8).integrator
+
+    def field(atoms, device="cpu"):
+        built = cls(
+            atoms,
+            gpts=(40, 36),
+            slice_thickness=2.5,
+            device=device,
+            integrator=integrator,
+        )
+        return asnumpy(built.build(lazy=False).array)
+
+    nodes, weights = np.polynomial.hermite_e.hermegauss(5)
+    weights = weights / weights.sum()
+    root = np.linalg.cholesky(in_plane)
+    average = 0.0
+    for x, wx in zip(nodes, weights):
+        for y, wy in zip(nodes, weights):
+            displaced = atoms.copy()
+            displaced.positions[0, :2] += root @ (x, y)
+            average = average + wx * wy * field(displaced)
+
+    scale = np.abs(average).max()
+    smeared = field(set_adp(atoms, tensors, cartesian=True), device)
+    np.testing.assert_allclose(smeared, average, rtol=0, atol=5e-3 * scale)
+
+    tensors[0, [0, 1], [1, 0]] *= -1
+    flipped = field(set_adp(atoms, tensors, cartesian=True), device)
+    assert np.abs(flipped - average).max() > 5e-2 * scale
+
+
+def _displaced_copies(atoms, n=3):
+    rng = np.random.default_rng(0)
+    copies = [atoms.copy() for _ in range(n)]
+    for copy in copies:
+        copy.positions += rng.normal(scale=0.1, size=copy.positions.shape)
+    return copies
+
+
+@pytest.mark.parametrize(
+    "ensemble",
+    [
+        list,
+        abtem.AtomsEnsemble,
+        lambda copies: EnergyResolvedAtomsEnsemble([copies], np.array([0.05])),
+    ],
+    ids=["list", "AtomsEnsemble", "EnergyResolvedAtomsEnsemble"],
+)
+def test_displaced_snapshots_with_tensors_warn(ensemble):
+    # Only the construction is checked, which does not depend on the device.
+    silicon = bulk("Si", cubic=True)
+    tensors = set_adp(silicon, 0.01 * np.eye(3), cartesian=True)
+
+    with pytest.warns(UserWarning, match="thermal motion is included twice") as record:
+        potential = abtem.Potential(ensemble(_displaced_copies(tensors)), gpts=16)
+        potential.build(lazy=True).compute()
+    assert len(record) == 1
+    assert record[0].filename == __file__
+
+    # nothing is included twice in these; warnings are errors
+    abtem.Potential(ensemble(_displaced_copies(silicon)), gpts=16)
+    shifted = tensors.copy()
+    shifted.positions += 0.3
+    abtem.Potential(ensemble([tensors, shifted]), gpts=16)
+    other_tensors = set_adp(
+        _displaced_copies(silicon)[0], random_tensors(len(silicon)), cartesian=True
+    )
+    abtem.Potential(ensemble([tensors, other_tensors]), gpts=16)
+
+
+@pytest.mark.parametrize("explicit", [None, 0.007])
+def test_emsoft_file_has_the_debye_waller_factors_of_the_tensors(tmp_path, explicit):
+    # A15 tungsten has one element on two sites, so the file tells whether each site
+    # gets the tensors of its own atoms, from a supercell in any order.
+    h5py = pytest.importorskip("h5py")
+    pytest.importorskip("spglib")
+    from ase.spacegroup import crystal
+
+    from abtem.ebsd.measurements import SphericalPattern
+    from abtem.ebsd.projections import SquareLambertProjection
+
+    atoms = crystal(
+        ["W", "W"],
+        [(0, 0, 0), (0.25, 0, 0.5)],
+        spacegroup=223,
+        cellpar=[5.05] * 3 + [90] * 3,
+    )
+    corner = np.all(np.isclose(2 * atoms.get_scaled_positions() % 1, 0), axis=1)
+    assert corner.sum() == 2
+    # the trace alone counts; it is the same for the atoms of a site
+    tensors = np.where(
+        corner[:, None, None],
+        np.diag([0.003, 0.006, 0.009]),
+        np.diag([0.01, 0.03, 0.02]),
+    )
+    atoms = set_adp(atoms, tensors, cartesian=True).repeat((2, 1, 1))
+    atoms = atoms[np.random.default_rng(0).permutation(len(atoms))]
+
+    directions = SquareLambertProjection().grid(11)
+    pattern = SphericalPattern(
+        np.ones(len(directions)),
+        directions,
+        metadata={"energy": 30e3, "centrosymmetric": True},
+    )
+
+    def written(atoms):
+        path = str(tmp_path / "master.h5")
+        pattern.to_emsoft(path, atoms, debye_waller=explicit, overwrite=True)
+        with h5py.File(path) as f:
+            data = np.asarray(f["CrystalData/AtomData"])
+        data = data if data.shape[0] == 5 else data.T
+        is_corner = np.all(np.isclose(2 * data[:3] % 1, 0, atol=1e-5), axis=0)
+        assert sorted(is_corner) == [False, True]
+        return data[4, is_corner].item(), data[4, ~is_corner].item()
+
+    if explicit is None:
+        # B = 8 pi^2 U_eq, in nm^2
+        expected = 8 * np.pi**2 * 0.006 / 100, 8 * np.pi**2 * 0.02 / 100
+        assert written(atoms) == pytest.approx(expected, rel=1e-6)
+        assert written(set_adp(atoms, None)) == pytest.approx((0.005, 0.005))
+    else:
+        assert written(atoms) == pytest.approx((explicit, explicit))
+
+
+@pytest.mark.parametrize("device", ["cpu", gpu])
+@pytest.mark.filterwarnings("ignore:.*atom.* of the potential unit are within")
+def test_phase_scrambling_draws_from_the_tensors(device):
+    # Averaged over the random phases, the diffraction of one mixed slice is the mean
+    # over the configurations divided by their number. The configurations are those
+    # of FrozenPhonons, drawn from the full in-plane tensors: 6 % with these 100 sets
+    # of phases, falling as 1/sqrt(sets), and 49 % for tensors with U_xy flipped.
+    energy, num_configs = 200e3, 6
+    silicon = bulk("Si", cubic=True)
+    silicon.positions += silicon.cell[0, 0] / 8
+    tensor = np.array(
+        [[0.020, 0.012, 0.004], [0.012, 0.012, 0.003], [0.004, 0.003, 0.009]]
+    )
+
+    def unit(tensor):
+        return abtem.Potential(
+            abtem.FrozenPhonons(
+                set_adp(silicon, tensor, cartesian=True),
+                num_configs,
+                directions="xy",
+                seed=1,
+            ),
+            gpts=48,
+            slice_thickness=silicon.cell[2, 2],
+            device=device,
+        ).build(lazy=False)
+
+    def diffraction(transmission):
+        intensity = np.abs(np.fft.fft2(asnumpy(transmission.array)[0])) ** 2
+        intensity[0, 0] = 0.0
+        return intensity
+
+    def frozen_phonon_mean(potential):
+        members = [
+            potential[i].transmission_function(energy) for i in range(num_configs)
+        ]
+        return np.mean([diffraction(member) for member in members], axis=0)
+
+    potential = unit(tensor)
+    average = 0.0
+    for seed in range(100):
+        crystal = abtem.CrystalPotential(
+            potential,
+            (1, 1, 1),
+            num_frozen_phonons=1,
+            seeds=(seed,),
+            mixing="phase_scramble",
+        )
+        (mixed,) = crystal.generate_slices(energy=energy)
+        average = average + diffraction(mixed) * num_configs / 100
+
+    def r_factor(reference):
+        return np.abs(average - reference).sum() / reference.sum()
+
+    assert r_factor(frozen_phonon_mean(potential)) < 0.1
+    flipped = tensor * np.array([[1, -1, 1], [-1, 1, 1], [1, 1, 1]])
+    assert r_factor(frozen_phonon_mean(unit(flipped))) > 0.3
 
 
 @pytest.mark.slow

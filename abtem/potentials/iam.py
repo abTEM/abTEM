@@ -1343,6 +1343,8 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
         # a lazy build too. A builder rebuilt from this one (a lazy block) does
         # not repeat it. The members of a lazily read trajectory are not known
         # here; each block checks its own as it is made (_from_partitioned_args).
+        if not _box_strain_warning_suppressed.get():
+            _warn_if_displaced_snapshots_carry_adp(self._frozen_phonons)
         if not _box_strain_warning_suppressed.get() and self._reports_given_atoms():
             _warn_if_given_atoms_far_outside_along_z(
                 _given_configurations(self._frozen_phonons), self.plane
@@ -1898,13 +1900,80 @@ def _check_adp_and_parametrization_sigmas(frozen_phonons, integrator) -> None:
     if parametrization is None:
         parametrization = getattr(integrator, "correction_parametrization", None)
 
-    if parametrization is not None and parametrization.sigmas:
+    # a magnetic parametrization has no sigmas
+    if getattr(parametrization, "sigmas", None):
         raise ValueError(
             f"The atoms carry ADP tensors (the '{ADP_ARRAY}' array) and the "
             "parametrization has `sigmas`. Give one of them: remove the tensors "
             "with abtem.adp.set_adp(atoms, None), or the sigmas from the "
             "parametrization."
         )
+
+
+def _refuse_static_adp(
+    frozen_phonons, potential: str, unsmeared: str, remove: str
+) -> None:
+    """Refuse atoms whose ADP tensors would smear only part of a potential from a
+    DFT calculation: the nuclei, but not `unsmeared`. Frozen phonons drawn from the
+    tensors displace the nuclei and drop the tensors, as with sigmas."""
+    if isinstance(frozen_phonons, FrozenPhonons) and frozen_phonons.sigmas is None:
+        return
+
+    atoms = frozen_phonons.atoms
+    if isinstance(atoms, Atoms) and _cartesian_adp(atoms) is not None:
+        raise ValueError(
+            f"{potential} cannot smear its atoms by ADP tensors (the "
+            f"'{ADP_ARRAY}' array): {unsmeared} would stay unsmeared. Use "
+            "FrozenPhonons(atoms, num_configs) to displace the atoms by the "
+            f"tensors, or remove them with {remove}."
+        )
+
+
+def _warn_if_displaced_snapshots_carry_adp(frozen_phonons) -> None:
+    """Warn if the snapshots of an ensemble are displaced copies of one structure
+    that also carry its ADP tensors, which would smear every displaced atom again.
+
+    Snapshots of different structures (other elements, cells or tensors, such as
+    the members of a rotation series) may carry tensors, and so may rigidly shifted
+    ones. A trajectory that is read lazily is not inspected."""
+    if isinstance(frozen_phonons, AtomsEnsemble):
+        snapshots = frozen_phonons.trajectory
+    elif isinstance(frozen_phonons, EnergyResolvedAtomsEnsemble):
+        snapshots = frozen_phonons.snapshots
+    else:
+        return
+    if not isinstance(snapshots, np.ndarray) or snapshots.size < 2:
+        return
+
+    first, *others = (
+        atoms.item() if isinstance(atoms, np.ndarray) else atoms
+        for atoms in snapshots.ravel()
+    )
+    if not isinstance(first, Atoms) or not first.has(ADP_ARRAY):
+        return
+
+    for atoms in others:
+        if (
+            not isinstance(atoms, Atoms)
+            or not np.array_equal(atoms.numbers, first.numbers)
+            or not np.allclose(atoms.cell, first.cell)
+            or not atoms.has(ADP_ARRAY)
+            or not np.allclose(
+                atoms.get_array(ADP_ARRAY), first.get_array(ADP_ARRAY), atol=1e-12
+            )
+        ):
+            continue
+        displacements = atoms.positions - first.positions
+        if np.ptp(displacements, axis=0).max(initial=0.0) > 1e-6:
+            warnings.warn(
+                "The snapshots are displaced copies of one structure and also carry "
+                f"its ADP tensors (the '{ADP_ARRAY}' array), so the thermal motion "
+                "is included twice: in the displacements, and in the smearing of "
+                "every displaced atom. Remove the tensors from the snapshots with "
+                "abtem.adp.set_adp(atoms, None).",
+                stacklevel=4,
+            )
+            return
 
 
 def _validate_frozen_phonons(atoms):

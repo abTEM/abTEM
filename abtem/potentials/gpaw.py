@@ -22,6 +22,7 @@ from ase.data import atomic_numbers, chemical_symbols
 from dask.delayed import Delayed
 from scipy.interpolate import interp1d
 
+from abtem.adp import ADP_ARRAY
 from abtem.atoms import (
     _box_strain_warning_silenced,
     _grid_to_plane,
@@ -46,7 +47,12 @@ from abtem.inelastic.phonons import (
 )
 from abtem.parametrizations import LobatoParametrization
 from abtem.potentials.charge_density import _interpolate_slice
-from abtem.potentials.iam import Potential, PotentialArray, _PotentialBuilder
+from abtem.potentials.iam import (
+    Potential,
+    PotentialArray,
+    _PotentialBuilder,
+    _refuse_static_adp,
+)
 from abtem.slicing import _integrate_planes
 
 # The import error is kept and chained into the error raised when GPAW is used.
@@ -532,7 +538,10 @@ class GPAWPotential(_PotentialBuilder):
         cut out of a larger repeated potential, which may not preserve periodicity.
     frozen_phonons : abtem.AbstractFrozenPhonons, optional
         Approximates frozen phonons for a single GPAW calculator by displacing only the
-        nuclear core potentials. Supercedes the atoms from the calculator. The atoms are
+        nuclear core potentials. Supercedes the atoms from the calculator. Atoms that
+        carry ADP tensors (see `abtem.adp`) need `FrozenPhonons` drawn from them:
+        smearing them would leave the valence potential unsmeared, so tensors
+        without frozen phonons raise an error. The atoms are
         displaced along their own axes before the slices transform them to `plane`
         (with the default box and origin; `box` and `origin` do not move the atoms),
         so every displacement gets the linear map of that transform: anisotropic ones
@@ -612,6 +621,23 @@ class GPAWPotential(_PotentialBuilder):
                     "elements in the same order and the same cell, with positions "
                     "that may differ. Repeat the cell with `repetitions`."
                 )
+
+        # Every calculator of a list has atoms of its own; those of a path are read
+        # with the calculator, and a .gpw file holds no tensors.
+        static = [frozen_phonons]
+        if isinstance(calculators, list):
+            static += [
+                DummyFrozenPhonons(calculator.atoms)
+                for calculator in calculators
+                if isinstance(calculator, _DummyGPAW)
+            ]
+        for member in static:
+            _refuse_static_adp(
+                member,
+                "GPAWPotential",
+                "the DFT valence potential",
+                f"`del calculator.atoms.arrays['{ADP_ARRAY}']`",
+            )
 
         self._calculators = calculators
         self._frozen_phonons = frozen_phonons

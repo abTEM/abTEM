@@ -750,6 +750,9 @@ class AtomsEnsemble(BaseFrozenPhonons):
     ----------
     trajectory : list of ASE.Atoms, dask.core.Array, list of dask.Delayed
         Sequence of atoms representing a distribution of atomic configurations.
+        Displaced snapshots should not carry ADP tensors (see :mod:`abtem.adp`), as
+        copies of atoms that carry them do: a potential would smear every displaced
+        atom as well.
     ensemble_mean : True, optional
         If True, the mean of the ensemble of results from a multislice simulation is
         calculated, otherwise, the result of every frozen phonon is returned.

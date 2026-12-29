@@ -720,7 +720,7 @@ class SphericalPattern(CopyMixin, EqualityMixin):
         energy: Optional[float] = None,
         space_group: Optional[int] = None,
         sample_tilt: float = 70.0,
-        debye_waller: float | Sequence[float] = 0.005,
+        debye_waller: Optional[float | Sequence[float]] = None,
         name: str = "abTEM reciprocity multislice",
         overwrite: bool = False,
     ) -> None:
@@ -753,8 +753,11 @@ class SphericalPattern(CopyMixin, EqualityMixin):
         sample_tilt : float, optional
             Sample tilt [degrees] recorded in the file (default 70.0).
         debye_waller : float or sequence of float, optional
-            Debye-Waller factor per atom [nm²] (default 0.005, i.e. 0.5 Å²),
-            recorded in the file. It does not change the pattern.
+            Debye-Waller factor B of the written sites [nm²], recorded in the file.
+            It does not change the pattern. By default ``8 pi^2 U_eq`` of the
+            ADP tensors `atoms` carry (see :mod:`abtem.adp`), the mean over the
+            equivalent atoms of each site, or 0.005 (0.5 Å²) if they carry none.
+            EMsoft holds an isotropic factor only.
         name : str, optional
             Phase name recorded in the file.
         overwrite : bool, optional

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from abc import abstractmethod
+from itertools import groupby
 from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import dask.array as da
@@ -15,10 +16,18 @@ from scipy.optimize import brentq  # type: ignore
 from abtem.core.axes import AxisMetadata, OrdinalAxis, RealSpaceAxis, ThicknessAxis
 from abtem.core.backend import copy_to_device
 from abtem.core.energy import energy2sigma
+from abtem.core.fft import fft2, ifft2
 from abtem.core.grid import coordinate_grid
 from abtem.core.utils import get_dtype
 from abtem.inelastic.phonons import BaseFrozenPhonons
-from abtem.integrals import FieldIntegrator, cutoff_taper
+from abtem.integrals import (
+    FieldIntegrator,
+    _adp_groups,
+    _CacheStateMixin,
+    _DebyeWallerFilterMixin,
+    _DeviceArrayCache,
+    cutoff_taper,
+)
 from abtem.magnetism.parametrizations import LyonParametrization
 from abtem.potentials.iam import (
     BaseField,
@@ -372,13 +381,16 @@ def interpolate_quasi_dipole_vector_field_projections(
     return magnetic_field
 
 
-class QuasiDipoleProjections(FieldIntegrator):
+class QuasiDipoleProjections(
+    _CacheStateMixin, _DebyeWallerFilterMixin, FieldIntegrator
+):
     # _tables is a cache populated lazily by get_integral_table, one entry
     # per (element, precision) on first use -- incidental state, never identity, same
     # reasoning as _DeviceArrayCache.__eq__ (integrals.py) and Potential's
     # _sliced_atoms exclusion. Without this, a used integrator stops
     # comparing equal to an identical fresh one once anything is cached.
     _eq_exclude = ("_tables",)
+    _cache_attributes = ("_debye_waller_filters",)
 
     def __init__(
         self,
@@ -398,6 +410,7 @@ class QuasiDipoleProjections(FieldIntegrator):
         self._sampling = sampling
         self._interpolation_func = interpolation_func
         self._tables: dict[tuple[str, str], np.ndarray] = {}
+        self._debye_waller_filters = _DeviceArrayCache()
 
     @property
     def slice_thickness(self):
@@ -457,41 +470,66 @@ class QuasiDipoleProjections(FieldIntegrator):
         if len(atoms) == 0:
             return copy_to_device(np.zeros((3,) + gpts, dtype=get_dtype()), device)
 
-        positions = atoms.positions
-        magnetic_moments = atoms.get_array("magnetic_moments")
-        slice_limits = np.array([a, b])
-        integral_sampling = (self._sampling,) * 2
-
         array = np.zeros((3,) + gpts, dtype=get_dtype())
-        for number in np.unique(atoms.numbers):
-            mask = atoms.numbers == number
-
-            positions = atoms.positions[mask]
-            magnetic_moments = atoms.get_array("magnetic_moments")[mask]
-            symbol = chemical_symbols[number]
-
-            if symbol not in self._parametrization.parameters:
-                if not np.allclose(magnetic_moments, 0):
-                    raise ValueError(f"Symbol {symbol} is not in the parametrization.")
+        # The field of atoms with ADP tensors is smeared like their potential: the
+        # moments move with the atoms, so the averaged field is the static one
+        # convolved with the Gaussian of the displacements. The atoms of one
+        # in-plane ADP are accumulated and transformed together.
+        groups = sorted(
+            _adp_groups(atoms, {}),
+            key=lambda group: (group[1] is not None, group[1] or ()),
+        )
+        spectrum = None
+        for sigma2d, members in groupby(groups, key=lambda group: group[1]):
+            field = array if sigma2d is None else np.zeros_like(array)
+            magnetic = [
+                self._add_fields(field, atoms[mask], a, b, sampling)
+                for _, _, mask in members
+            ]
+            if sigma2d is None or not any(magnetic):
                 continue
+            smeared = fft2(field.astype(get_dtype(complex=True)), overwrite_x=True)
+            smeared *= self.get_debye_waller_filter(sigma2d, gpts, sampling)
+            spectrum = smeared if spectrum is None else spectrum + smeared
 
-            integral_limits = self._slice_limits(symbol)
-            tables = self.get_integral_table(symbol)
-            scratch = np.zeros((3, tables.shape[2], tables.shape[3]), dtype=tables.dtype)
-
-            self._interpolation_func(
-                array,
-                sampling,
-                positions,
-                magnetic_moments,
-                slice_limits,
-                integral_limits,
-                integral_sampling,
-                tables,
-                scratch,
-            )
+        if spectrum is not None:
+            array += ifft2(spectrum, overwrite_x=True).real
 
         return copy_to_device(array, device)
+
+    def _add_fields(
+        self,
+        array: np.ndarray,
+        atoms: Atoms,
+        a: float,
+        b: float,
+        sampling: tuple[float, float],
+    ) -> bool:
+        """Add the projected fields of atoms of one element to `array`. Returns
+        whether the element has any."""
+        magnetic_moments = atoms.get_array("magnetic_moments")
+        symbol = chemical_symbols[atoms.numbers[0]]
+
+        if symbol not in self._parametrization.parameters:
+            if not np.allclose(magnetic_moments, 0):
+                raise ValueError(f"Symbol {symbol} is not in the parametrization.")
+            return False
+
+        tables = self.get_integral_table(symbol)
+        scratch = np.zeros((3, tables.shape[2], tables.shape[3]), dtype=tables.dtype)
+
+        self._interpolation_func(
+            array,
+            sampling,
+            atoms.positions,
+            magnetic_moments,
+            np.array([a, b]),
+            self._slice_limits(symbol),
+            (self._sampling,) * 2,
+            tables,
+            scratch,
+        )
+        return True
 
 
 class QuasiDipoleMagneticFieldProjections(QuasiDipoleProjections):
@@ -748,6 +786,10 @@ class MagneticField(_FieldBuilderFromAtoms, BaseMagneticField):
     `gpts`, `sampling`, `slice_thickness`, `num_slices` and `commensurate` choose
     the grid and the slices as for `abtem.Potential`, so a `Potential` given the
     same atoms and the same arguments has the same grid and slices.
+
+    Atoms that carry anisotropic displacement parameters (see `abtem.adp`) give the
+    thermally averaged field, smeared in the plane of the slices as a `Potential` of
+    the same atoms is; with `FrozenPhonons` the moments move with the atoms.
     """
 
     _exclude_from_copy = ("parametrization",)
@@ -800,6 +842,10 @@ class VectorPotential(_FieldBuilderFromAtoms, BaseVectorPotential):
     `gpts`, `sampling`, `slice_thickness`, `num_slices` and `commensurate` choose
     the grid and the slices as for `abtem.Potential`, so a `Potential` given the
     same atoms and the same arguments has the same grid and slices.
+
+    Atoms that carry anisotropic displacement parameters (see `abtem.adp`) give the
+    thermally averaged field, smeared in the plane of the slices as a `Potential` of
+    the same atoms is; with `FrozenPhonons` the moments move with the atoms.
     """
 
     _exclude_from_copy = ("parametrization",)
