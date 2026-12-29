@@ -95,6 +95,17 @@ Planned for this release (not yet merged):
 
 Bugfixes:
 
+- The colour bar and axis label of a `PotentialArray` (what `Potential.build()` and the Bloch-wave
+  `get_projected_potential` return) read "projected potential [V·Å]" where they said "potential [eV / e]". The
+  slices hold the potential integrated along z, so their unit has the length; the values are unchanged. The radial
+  line profiles of a parametrization are not projected: their unit is written V rather than eV / e, and so is the
+  potential in the documentation of the `cutoff_tolerance` of the integrals
+- `depth_profile` and `show_depth_profile` of a potential, a magnetic field or a vector potential integrate along
+  the projected axis, where they summed the pixels without their size: the values doubled whenever the sampling
+  halved, and the label (V·Å) did not fit them. The profile is now the sum times the sampling along the axis, so it
+  no longer depends on the sampling, and its unit has one more Å (V·Å² for a potential, Å²T for a magnetic field,
+  Å³T for a vector potential). The values change by that sampling [Å]; rescale a `vmin` or `vmax` passed to
+  `show_depth_profile`
 - `grid.round-to-fast-fft` takes `1` and `0` as `true` and `false`, so `ABTEM_GRID__ROUND_TO_FAST_FFT=1` works; it
   raised a `ValueError` at every `Potential` ([PR #734](https://github.com/abTEM/abTEM/pull/734))
 - `potential.slice-chunk-size` set to a value that `int()` does not turn into a positive integer (`null`, `0`,
