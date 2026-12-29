@@ -164,8 +164,8 @@ Bugfixes:
   of the trajectory. Its blocks were built along the first axis only: `generate_blocks` raised an `AssertionError`,
   and `ensemble_blocks` gave every block of a row the whole row
   ([PR #692](https://github.com/abTEM/abTEM/pull/692))
-- Lazy arrays with ensemble chunks of unknown size, e.g. after indexing with a lazy mask: `bandlimit`, `crop`,
-  `interpolate`, `Waves.downsample` and the diffraction patterns of waves work when the base axes are split into
+- Lazy arrays with ensemble chunks of unknown size, e.g. after indexing with a lazy mask: `bandlimit`,
+  `interpolate`, `DiffractionPatterns.crop`, `Waves.downsample` and the diffraction patterns of waves work when the base axes are split into
   chunks, and the filters of images work, where dask raised an error. Operations that need the sizes
   (`poisson_noise`, `scan_noise`, the source-size filters, transfer functions, multislice) raise a `ValueError` that
   says to call `compute_chunk_sizes` ([PR #692](https://github.com/abTEM/abTEM/pull/692))
