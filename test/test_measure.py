@@ -4487,9 +4487,10 @@ def test_radial_integrals_and_averages_declare_the_dtype_they_compute(
         run = _RADIAL_OPERATIONS[operation]
         eager = run(_count_patterns(dtype, lazy=False, device=device))
         lazy = run(_count_patterns(dtype, lazy=True, device=device))
+        declared = lazy.array.dtype  # before `compute`, which works in place
         computed = lazy.compute().array
 
-    assert lazy.array.dtype == computed.dtype == eager.array.dtype
+    assert declared == computed.dtype == eager.array.dtype
     if not np.issubdtype(dtype, np.inexact):
         if operation == "integrate_radial":
             assert computed.dtype == np.int64  # integer counts sum exactly
