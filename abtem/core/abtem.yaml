@@ -132,8 +132,9 @@ potential:
 #   exact     the angle is the scattering angle, arcsin(wavelength * k) (the default)
 #   paraxial  the angle is wavelength * k, as in the small-angle relation, and as abTEM
 #             took every angle before v1.2; set it to reproduce earlier results
-# The two differ by less than 0.2 % up to 100 mrad. The axes of diffraction patterns are
-# always uniform in wavelength * k; with 'exact' they are labelled so.
+# The two differ by less than 0.2 % up to 100 mrad. Diffraction patterns stay on their grid,
+# uniform in wavelength * k; with 'exact', show() in angular units draws them on their
+# scattering angles.
 angles: exact
 bloch:
   # How Bloch waves compute the beam amplitudes from the structure matrix.
