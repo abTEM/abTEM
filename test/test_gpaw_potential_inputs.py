@@ -167,6 +167,16 @@ def test_a_single_path_builds_eagerly(fake_gpaw):
     )
 
 
+def test_a_gpaw_potential_is_labelled_as_a_projected_potential(fake_gpaw):
+    # The slices hold the potential integrated along z, like the IAM potential's.
+    potential = GPAWPotential("a.gpw", gpts=GPTS)
+    built = potential.build().compute(scheduler="synchronous")
+
+    assert built.metadata["label"] == "projected potential"
+    assert built.metadata["units"] == "V·Å"
+    assert potential.project().metadata["units"] == "V·Å"
+
+
 def test_an_attribute_error_from_reading_a_single_path_is_raised(
     fake_gpaw, monkeypatch
 ):
