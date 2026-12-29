@@ -18,8 +18,21 @@ Features:
   and needs no `exit_planes=1`, but a block of waves keeps the wave backscattered at every slice. The automatic
   `max_batch` of `Probe.multislice`, `Probe.scan` and `PlaneWave.multislice` counts it; a lazy `Waves` array keeps its
   chunks, and an eager run keeps it for all its waves at once. It needs a multislice algorithm that reflects
-  (`LanczosMultislice`, with #629), and is refused elsewhere (PRISM, the core-loss multislice)
+  (`LanczosMultislice`, or the deprecated `RealSpaceMultislice(expansion_scope="full")`), and is refused elsewhere
+  (PRISM, the core-loss multislice)
   ([PR #686](https://github.com/abTEM/abTEM/pull/686)).
+- `LanczosMultislice`, a multislice algorithm with the exact one-way root of the full operator,
+  `sqrt(k^2 + laplacian + 2 k sigma V) - k`, by a Lanczos iteration on the Fourier coefficients of the wave (an exact
+  Laplacian), with the backscatter correction of every slice. The Taylor series of that operator diverges where
+  `2 sigma V / k` reaches 1, at low energies for the whole band and at the nuclei of heavy atoms: on graphene at 1 keV
+  `LanczosMultislice` is within 1.4 % of an exact two-way solution, where the series of order 1 is 7 % and the split
+  step 8 % off, and against a two-way solution with the same beams (graphene, MoS2, SrTiO3) the beams at large angles
+  are within 4.4 % from 1 to 5 keV, where the split step is 29 to 39 % too weak. It keeps the beams below
+  `propagating_cutoff / wavelength` (0.95 / wavelength), leaving out the grazing and evanescent ones. It needs a
+  potential with `projection="finite"` and warns otherwise. It costs about three times as much as `FourierMultislice`
+  on a CPU, and its Krylov basis of up to `max_iterations + 1` waves per wave is counted by the automatic `max_batch`.
+  It reflects, so detectors with `reflected=True` measure its reflected wave. It is not supported by the core-loss
+  multislice ([PR #629](https://github.com/abTEM/abTEM/pull/629))
 - Phonon-loss (thermal diffuse scattering) energy-loss workflow: `EnergyResolvedAtomsEnsemble`,
   `phonon_loss_diffraction_patterns`, `momentum_resolved_spectrum` and `MomentumResolvedSpectrum`,
   the `SpectralAnnularDetector` and `SpectralSlitDetector`, and detailed-balance thermal weighting that
@@ -63,6 +76,10 @@ Bugfixes:
   every thickness instead of the Airy reflection, up to 2.5e-5 for 10 V at 1 keV. It now matches the Airy reflection
   to 1.5 %, also for a tilted wave, whose round trip is that of `k cos(theta)`. The transmitted wave is unchanged
   ([PR #685](https://github.com/abTEM/abTEM/pull/685)).
+- `RealSpaceMultislice(expansion_scope="full")`, like `LanczosMultislice`, now warns about a potential with the default
+  infinite projection (also the unit of a `CrystalPotential`), which puts the whole projected potential of an atom in
+  one slice, so that the potential per unit thickness it needs grows as 1 / thickness and the result does not
+  converge: use `projection="finite"` ([PR #629](https://github.com/abTEM/abTEM/pull/629))
 - EBSD: the errors of a missing spglib or h5py carry the import error, and an EBSD reference pattern or an EMsoft
   master pattern made without an importable spglib warns or raises that spglib "could not be imported", with the
   cause, where it said spglib was not installed. An error of the symmetry search of an EBSD reference pattern other
@@ -106,6 +123,9 @@ Performance:
   `(num_components, n_x, n_y)` array. For a 512 x 512 frame with 1000 components, peak allocation per axis
   drops from ~4 GB to ~26 MB; values agree to float64 rounding
   ([PR #731](https://github.com/abTEM/abTEM/pull/731))
+- The Laplacian stencil of `RealSpaceMultislice` on a GPU indexes the array periodically in one kernel, where it
+  padded the array (several copy kernels), ran on the interior and returned a crop: 0.28 ms to 0.03 ms per
+  application in a profile on an RTX 4090 ([PR #629](https://github.com/abTEM/abTEM/pull/629))
 
 Documentation:
 

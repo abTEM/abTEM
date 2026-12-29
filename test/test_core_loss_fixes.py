@@ -2426,17 +2426,20 @@ def _core_loss_scan(lazy, double_channel=False, **kwargs):
     "ignore:RealSpaceMultislice\\(expansion_scope='full'\\):FutureWarning"
 )
 @pytest.mark.parametrize(
-    "option, match",
+    "option, refused_name, match",
     [
-        ("detectors_elastic", "detectors_elastic"),
-        ("algorithm", "expansion_scope='full'"),
+        ("detectors_elastic", "elastic", "detectors_elastic"),
+        ("algorithm", "series", "expansion_scope='full'"),
+        ("algorithm", "lanczos", "LanczosMultislice"),
     ],
 )
-def test_unsupported_core_loss_options_are_refused_up_front(option, match, monkeypatch):
+def test_unsupported_core_loss_options_are_refused_up_front(
+    option, refused_name, match, monkeypatch
+):
     """``detectors_elastic`` was declared and never read, so elastic detectors
     were accepted in silence and only the inelastic measurement came back;
-    ``RealSpaceMultislice(expansion_scope="full")`` is not supported by the
-    core-loss multislice.
+    ``LanczosMultislice`` and ``RealSpaceMultislice(expansion_scope="full")``, the
+    full operator, are not supported by the core-loss multislice.
 
     Both are refused when the call is made, before the probe is built at every
     scan position, eager or lazy: abTEM is lazy by default, and a check in the
@@ -2445,14 +2448,16 @@ def test_unsupported_core_loss_options_are_refused_up_front(option, match, monke
     use of ``double_channel``, so one channel stands for both.
     """
     from abtem.multislice import (
+        LanczosMultislice,
         RealSpaceMultislice,
         transition_potential_multislice_and_detect,
     )
 
     refused = {
-        "detectors_elastic": [abtem.AnnularDetector(inner=50, outer=150)],
-        "algorithm": RealSpaceMultislice(expansion_scope="full"),
-    }[option]
+        "elastic": lambda: [abtem.AnnularDetector(inner=50, outer=150)],
+        "series": lambda: RealSpaceMultislice(expansion_scope="full"),
+        "lanczos": LanczosMultislice,
+    }[refused_name]()
 
     atoms, potential, probe = _expansion_scope_setup()
     with pytest.raises(NotImplementedError, match=match):
@@ -2497,7 +2502,7 @@ def test_no_elastic_detectors_are_not_refused():
 
 
 @pytest.mark.parametrize("double_channel", [False, True])
-def test_propagator_expansion_scope_runs_in_the_core_loss_multislice(double_channel):
+def test_the_real_space_split_step_runs_in_the_core_loss_multislice(double_channel):
     """``RealSpaceMultislice()``, the split step, is the supported real-space
     choice."""
     from abtem.multislice import RealSpaceMultislice
