@@ -81,7 +81,7 @@ from abtem.core.utils import (
 
 from abtem.noise import NoiseTransform, ScanNoiseTransform
 from abtem.visualize.artists import LinesArtist
-from abtem.visualize.visualizations import Visualization
+from abtem.visualize.visualizations import Visualization, _validate_axes_types
 
 interpolate_bilinear_cuda: Optional[Callable] = None
 sum_run_length_encoded: Optional[Callable] = None
@@ -131,6 +131,11 @@ def _reduced_scanned_images_or_line_profiles(
         for i, m in enumerate(old_measurement.ensemble_axes_metadata)
         if i not in source
     ]
+
+    # a reduced scan is in increasing order, whatever order the positions were in
+    index = _increasing_scan_index(old_measurement)
+    if index is not None:
+        new_array = new_array[index]
 
     if source != destination:
         new_array = array_namespace(new_array).moveaxis(new_array, source, destination)
@@ -187,8 +192,30 @@ def _scan_axes(measurement):
 
 
 def _scan_sampling(measurements: BaseMeasurements | BaseWaves) -> tuple[float, ...]:
+    """The distance between neighbouring scan positions along each scan axis; a
+    reversed scan axis has a negative sampling and the same distance."""
     return tuple(
-        measurements.axes_metadata[i].sampling for i in _scan_axes(measurements)
+        abs(measurements.axes_metadata[i].sampling) for i in _scan_axes(measurements)
+    )
+
+
+def _increasing_scan_index(
+    array_object: BaseMeasurements | BaseWaves,
+) -> tuple[slice, ...] | None:
+    """The index that puts every reversed scan axis (negative sampling) of
+    `array_object` back in increasing order, or None if none is reversed. Scan axes
+    are ensemble axes, which come first, so their positions index the array object
+    directly."""
+    reversed_axes = {
+        i
+        for i in _scan_axes(array_object)
+        if array_object.axes_metadata[i].sampling < 0
+    }
+    if not reversed_axes:
+        return None
+    return tuple(
+        slice(None, None, -1) if i in reversed_axes else slice(None)
+        for i in range(max(reversed_axes) + 1)
     )
 
 
@@ -210,12 +237,19 @@ def _on_device_of(array, like):
     CuPy, where an array on another GPU is not converted by `asarray` and cannot be
     mixed with `like`: it is copied onto the GPU of `like`, read off `like` itself
     rather than the current-device context, which can differ under multi-GPU use.
+    When `like` is not a CuPy array but `array` is, `array` is copied to the host
+    (`array.get()`), since NumPy refuses the implicit conversion.
     """
     xp = get_array_module(like)
     if cp is not None and xp is cp:
         if get_array_module(array) is not cp or array.device != like.device:
             with like.device:
                 return cp.array(array)
+    elif cp is not None and get_array_module(array) is cp:
+        # CuPy refuses the implicit conversion of np.asarray. A measurement detected
+        # on a GPU can be on the host (`to_cpu`) and still be labelled with the device
+        # it was computed on, which the arrays built for it are placed on.
+        return array.get()
     return xp.asarray(array)
 
 
@@ -653,9 +687,9 @@ def _integrated_dtype(dtype, weighted: bool) -> np.dtype:
 
 
 def _averaged_dtype(dtype) -> np.dtype:
-    """The dtype of an average of an array of `dtype`: its own if floating point or
-    complex, otherwise the configured precision (averaging integer counts must not
-    truncate them, nor ignore the configured precision)."""
+    """The dtype of an average, or of binned sums, of an array of `dtype`: its own if
+    floating point or complex, otherwise the configured precision (integer counts
+    must not be truncated or wrap around, nor ignore the configured precision)."""
     dtype = np.dtype(dtype)
     return dtype if _is_inexact(dtype) else get_dtype(complex=False)
 
@@ -1069,20 +1103,12 @@ class BaseMeasurements(ArrayObject, EqualityMixin, CopyMixin, metaclass=ABCMeta)
             "Provide one of 'dose_per_area' or 'total_dose'."
         )
 
-        if (dose_per_area is not None) and (total_dose is not None):
+        # exactly one of the two: with neither, the dose would be NaN
+        if (dose_per_area is None) == (total_dose is None):
             raise wrong_dose_error
 
-        if dose_per_area is not None and total_dose is None:
+        if dose_per_area is not None:
             total_dose = self._area_per_pixel * dose_per_area
-        elif total_dose is None:
-            pass
-
-        elif total_dose is not None:
-            if dose_per_area is not None:
-                raise wrong_dose_error
-
-        else:
-            raise wrong_dose_error
 
         total_dose = np.array(total_dose, dtype=dtype)
 
@@ -1352,6 +1378,20 @@ class MeasurementsEnsemble(BaseMeasurements):
 
         artist_type = LinesArtist
 
+        # A measurement without base axes is plotted along one of its ensemble axes,
+        # which is overlaid: by default the last one that is not exploded.
+        overlaid, exploded = _validate_axes_types(
+            overlay, explode, len(self.ensemble_shape)
+        )
+        if not overlaid:
+            free = [i for i in range(len(self.ensemble_shape)) if i not in exploded]
+            if not free:
+                raise ValueError(
+                    "every ensemble axis is exploded, so none is left to plot along; "
+                    "leave one out of `explode`"
+                )
+            overlay = (free[-1],)
+
         visualization = Visualization(
             measurement=self,
             ax=ax,
@@ -1444,8 +1484,10 @@ class _BaseMeasurement2D(BaseMeasurements):
         gpts : int
             Number of grid points along the line.
         width : float, optional
-            The interpolation will be averaged across a perpendicular distance equal to
-            this width.
+            The interpolation is averaged across a perpendicular distance equal to
+            this width, centred on the line: a midpoint rule with cells no wider
+            than ``min(sampling) / 2``, one sample at the centre of each. A width
+            of zero takes the line itself.
         margin : float or tuple of float, optional
             Add margin [Å] to the start and end interpolated line.
         order : int, optional
@@ -1502,6 +1544,9 @@ class _BaseMeasurement2D(BaseMeasurements):
             / self.sampling
         )
 
+        if width < 0:
+            raise ValueError(f"width must be >= 0, got {width}.")
+
         if width:
             direction = xp.array(scan.end) - xp.array(scan.start)
             length = xp.linalg.norm(direction)
@@ -1511,17 +1556,20 @@ class _BaseMeasurement2D(BaseMeasurements):
                 )
             direction = direction / length
             perpendicular_direction = xp.array([-direction[1], direction[0]])
-            n = int(xp.floor(width / min(self.sampling) / 2) * 2 + 1)
-            # The offsets are spaced by min(sampling) along the perpendicular
-            # direction in physical units (Å) and only then converted to
-            # pixels (`positions` is in pixels): applying the physical unit
-            # vector directly in pixel space tilts and stretches the offsets
-            # whenever the sampling is anisotropic.
-            # A single sample is on the line itself.
-            offsets = xp.linspace(-n / 2, n / 2, n) if n > 1 else xp.zeros(1)
+            # Midpoint rule over the width: m cells of width / m, no more than
+            # min(sampling) / 2 wide, with a sample at the centre of each, so
+            # the samples span the width exactly and are symmetric about the
+            # line. With two samples per pixel, no single linearly
+            # interpolated pixel row weighs more than 1.042 rows (1.125 with
+            # one sample per pixel). A single sample is on the line itself.
+            # The offsets are physical (Å) along the perpendicular direction
+            # and only then converted to pixels (`positions` is in pixels):
+            # applying the physical unit vector directly in pixel space tilts
+            # and stretches the offsets whenever the sampling is anisotropic.
+            m = max(1, int(np.ceil(2 * width / min(self.sampling))))
+            offsets = ((xp.arange(m) + 0.5) / m - 0.5) * width
             perpendicular_positions = (
                 offsets[:, None]
-                * min(self.sampling)
                 * perpendicular_direction[None]
                 / xp.asarray(self.sampling)
             )
@@ -1919,8 +1967,8 @@ class _BaseMeasurement2D(BaseMeasurements):
         sampling : float
             Sampling of grid points along the line [Å].
         width : float, optional
-            The interpolation will be averaged across a perpendicular distance equal to
-            this width.
+            The interpolation is averaged across a perpendicular distance equal to
+            this width, centred on the line (see :meth:`interpolate_line`).
         order : int, optional
             The spline interpolation order.
         endpoint : bool
@@ -4050,7 +4098,9 @@ class DiffractionPatterns(_BaseMeasurement2D):
             Orientation matrices used for indexing the diffraction spots. The shape of
             the orientation matrices, without the last two axes, must broadcast to the
             ensemble shape of the diffraction patterns: each axis has length 1 or the
-            length of that ensemble axis. Each pattern is indexed with its own matrix.
+            length of that ensemble axis. Extra leading axes of length 1 beyond the
+            ensemble axes are dropped; longer ones raise an error. Each pattern is
+            indexed with its own matrix.
         sg_max : float, optional
             Maximum excitation error [1/Å] of the indexed diffraction spots.
             The default is estimated from the energy and `g_max`.
@@ -4079,18 +4129,31 @@ class DiffractionPatterns(_BaseMeasurement2D):
         )
         from abtem.bloch.utils import filter_reciprocal_space_vectors, make_hkl_grid
 
-        # each pattern is indexed with one matrix: an axis of the matrices is
+        # each pattern is indexed with one matrix: leading axes of length 1 beyond
+        # the ensemble are dropped, and an axis of the remaining ensemble shape is
         # either 1 or as long as the matching ensemble axis
-        if orientation_matrices is not None and any(
-            m not in (1, n)
-            for n, m in zip(
-                self.ensemble_shape[::-1], orientation_matrices.shape[:-2][::-1]
-            )
-        ):
-            raise ValueError(
-                "Every axis of the orientation matrices' ensemble shape must have"
-                " length 1 or the length of the matching ensemble axis."
-            )
+        if orientation_matrices is not None:
+            n_extra = orientation_matrices.ndim - 2 - len(self.ensemble_shape)
+            if n_extra > 0:
+                if any(n != 1 for n in orientation_matrices.shape[:n_extra]):
+                    raise ValueError(
+                        "The orientation matrices have more ensemble axes than the "
+                        "diffraction patterns, and the extra leading axes are not of "
+                        "length 1: the ensemble shape of the matrices is "
+                        f"{orientation_matrices.shape[:-2]}, that of the patterns is "
+                        f"{self.ensemble_shape}."
+                    )
+                orientation_matrices = orientation_matrices[(0,) * n_extra]
+            if any(
+                m not in (1, n)
+                for n, m in zip(
+                    self.ensemble_shape[::-1], orientation_matrices.shape[-3::-1]
+                )
+            ):
+                raise ValueError(
+                    "Every axis of the orientation matrices' ensemble shape must have"
+                    " length 1 or the length of the matching ensemble axis."
+                )
 
         ensemble_ndim = len(self.array.shape[:-2])
 
@@ -4613,6 +4676,7 @@ class DiffractionPatterns(_BaseMeasurement2D):
         sensitivity=None,
     ):
         xp = get_array_module(array)
+        dtype = _averaged_dtype(array.dtype)
 
         if sensitivity is not None:
             weights = _radial_weight_map(
@@ -4651,14 +4715,18 @@ class DiffractionPatterns(_BaseMeasurement2D):
         )[..., flat_indices]
 
         # The sums keep the precision of the patterns, as _AbstractRadialDetector's
-        # declared output dtype does (the real counterpart of the waves' precision).
-        fp_dtype = array.dtype
+        # declared output dtype does (the real counterpart of the waves' precision),
+        # whatever the precision of a sensitivity. Integer counts are summed in the
+        # configured precision: their own type wraps around (uint8, uint16), and the
+        # GPU kernel reads floating point.
+        if array.dtype != dtype:
+            array = array.astype(dtype)
         result = xp.zeros(
             (
                 array.shape[0],
                 n_bins,
             ),
-            dtype=fp_dtype,
+            dtype=dtype,
         )
 
         if xp is cp:
@@ -4748,6 +4816,7 @@ class DiffractionPatterns(_BaseMeasurement2D):
             self,
             self._radial_binning,
             base_shape_out=(nbins_radial, nbins_azimuthal),
+            dtype=_averaged_dtype(self.array.dtype),
             nbins_radial=nbins_radial,
             nbins_azimuthal=nbins_azimuthal,
             sampling=self.angular_sampling,
@@ -6237,7 +6306,11 @@ class PolarMeasurements(BaseMeasurements):
 
         # np.moveaxis dispatches to da.moveaxis or cupy.moveaxis; cupy.moveaxis
         # rejects a dask array
-        array = np.moveaxis(self.array, image_axes, (-2, -1))[..., 0, :, :]
+        array = self.array
+        index = _increasing_scan_index(self)
+        if index is not None:
+            array = array[index]
+        array = np.moveaxis(array, image_axes, (-2, -1))[..., 0, :, :]
 
         ensemble_axes_metadata = [
             axis.copy()
@@ -6503,8 +6576,9 @@ class IndexedDiffractionPatterns(BaseMeasurements):
     ) -> BaseMeasurements:
         raise NotImplementedError
 
+    @property
     def _area_per_pixel(self):
-        raise NotImplementedError
+        raise RuntimeError("Cannot infer pixel area for indexed diffraction patterns.")
 
     @property
     def base_axes_metadata(self) -> list[AxisMetadata]:
@@ -6788,14 +6862,8 @@ class IndexedDiffractionPatterns(BaseMeasurements):
         else:
             c = intensities_dict[spot]
 
-        intensities = self.intensities / c
-        return self.__class__(
-            intensities,
-            self.miller_indices.copy(),
-            self.positions.copy(),
-            ensemble_axes_metadata=self.ensemble_axes_metadata,
-            metadata=self._metadata,
-        )
+        kwargs = self._copy_kwargs(exclude=("array",))
+        return self.__class__(array=self.intensities / c, **kwargs)
 
     def to_data_array(self):
         """
@@ -8278,19 +8346,16 @@ def momentum_resolved_spectrum(
         # interpolate_line with width>0 returns the AVERAGE across the
         # perpendicular direction.  Convert to a SUM over pixels to be
         # consistent with the annular detector path (which sums all pixels
-        # inside the mask): each sample stands for the area between its
-        # neighbours along and across the slit, divided by the pixel area.
-        # interpolate_line places its n_perp perpendicular samples at
-        # linspace(-n_perp / 2, n_perp / 2, n_perp) * sampling_inv, i.e.
-        # n_perp / (n_perp - 1) * sampling_inv apart, and the N line samples
-        # (endpoint included) (q_max_inv - q_min_inv) / (N - 1) apart.
-        n_perp = int(np.floor(width_inv / sampling_inv / 2) * 2 + 1)
-        perpendicular_step = sampling_inv * (
-            n_perp / (n_perp - 1) if n_perp > 1 else 1.0
-        )
+        # inside the mask): each sample stands for the area of the strip cell
+        # around it, line_step (along the N line samples, endpoint included)
+        # times width_inv (across, the whole slit), divided by the pixel area,
+        # whatever number of samples the average takes across.  A slit of width
+        # 0 is a line cut, weighted as a strip min(sampling) wide (one pixel
+        # row for square pixels): a special case, not the limit of small widths.
         line_step = (q_max_inv - q_min_inv) / (N - 1)
         pixel_area = dp.sampling[0] * dp.sampling[1]
-        samples_to_sum = n_perp * line_step * perpendicular_step / pixel_area
+        strip_width_inv = width_inv if width_inv > 0 else sampling_inv
+        samples_to_sum = line_step * strip_width_inv / pixel_area
 
         # energy dim is at energy_axis_idx; move it last → (...other, n_q, n_E)
         xp = get_array_module(line_profiles.array)

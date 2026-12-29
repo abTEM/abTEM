@@ -29,9 +29,10 @@ import textwrap
 import numpy as np
 import pytest
 from ase.build import bulk
-from utils import requires_mps
+from utils import requires_metal_kernels, requires_mps
 
 import abtem
+from abtem.core import backend
 from abtem.core.backend import (
     asnumpy,
     copy_to_device,
@@ -86,6 +87,25 @@ def test_scalar_keeps_zero_dimensions():
     assert xp.asarray([20.0]).shape == (1,)
 
 
+@pytest.mark.parametrize("size", [0, 1, 2])
+def test_the_truth_value_of_an_array_is_numpys(size):
+    # torch raises RuntimeError for an array of more than one element and for an
+    # empty one; code written for NumPy arrays, such as `==` on two lists of
+    # them, expects NumPy's ValueError.
+    array = np.arange(size, dtype=np.float32) + 1
+    on_device = copy_to_device(array, "mps")
+
+    try:
+        expected = bool(array)
+    except (ValueError, DeprecationWarning) as error:
+        # An empty array raises ValueError from NumPy 2.2; before, it gives False
+        # with a DeprecationWarning, which the test configuration makes an error.
+        with pytest.raises(type(error), match="truth value of an"):
+            bool(on_device)
+    else:
+        assert bool(on_device) == expected
+
+
 @pytest.mark.parametrize("reps", [(2, 3), (2, 1, 3), 2])
 def test_tile_of_a_complex_array(reps):
     # Metal cannot repeat a complex tensor, which the tilt transform needs.
@@ -125,29 +145,31 @@ def test_inferred_double_precision_is_narrowed():
         xp.asarray(np.zeros(4), dtype=np.float64)
 
 
-def test_double_precision_configuration_is_rejected():
-    with abtem.config.set({"precision": "float64"}):
-        with pytest.raises(RuntimeError, match="single-precision"):
-            get_array_module("mps")
+@requires_metal_kernels
+def test_double_precision_on_mps_is_the_emulation_on_the_host():
+    # Metal holds no float64, so the 'mps' device with precision float64 is the
+    # emulation (abtem.core._double_float): NumPy arrays on the host, the loops on
+    # the GPU, and the single-precision backend only where precision is float32.
+    with abtem.config.set({"device": "mps", "precision": "float64"}):
+        assert get_array_module("mps") is np
+        assert backend.emulates_float64()
+
+        potential = abtem.Potential(
+            bulk("Si", cubic=True) * (1, 1, 2), gpts=64, device="mps"
+        )
+        waves = abtem.PlaneWave(energy=100e3, device="mps").multislice(potential)
+        assert isinstance(waves.array, np.ndarray)
+        assert waves.array.dtype == np.complex128
+
+    assert not backend.emulates_float64()
+    assert get_array_module("mps") is not np
 
 
-def test_metal_device_rejects_double_precision_when_configured():
-    # The combination is refused where it is set, not later inside a
-    # computation, and a refused set leaves the configuration untouched.
-    before = (abtem.config.get("device"), abtem.config.get("precision"))
-
-    with pytest.raises(ValueError, match="single-precision"):
-        abtem.config.set({"device": "mps", "precision": "float64"})
-
-    assert (abtem.config.get("device"), abtem.config.get("precision")) == before
-
-    with abtem.config.set({"device": "mps"}):
-        with pytest.raises(ValueError, match="single-precision"):
-            abtem.config.set({"precision": "float64"})
-
-        assert abtem.config.get("precision") == "float32"
-
-    assert (abtem.config.get("device"), abtem.config.get("precision")) == before
+def test_double_precision_is_refused_on_single_precision_arrays():
+    # An explicit float64 on the single-precision backend's arrays is refused.
+    xp = get_array_module("mps")
+    with pytest.raises(RuntimeError, match="single-precision"):
+        xp.asarray(np.zeros(4), dtype=np.float64)
 
 
 def test_unsupported_operation_names_itself():
@@ -347,6 +369,41 @@ def test_diag_and_fill_diagonal_match_numpy():
     np.fill_diagonal(expected, 0.0)
     np.fill_diagonal(on_device, 0.0)
     assert np.array_equal(asnumpy(on_device), expected)
+
+
+@pytest.mark.parametrize(
+    "indices, axis",
+    [
+        ([0, 2], 0),
+        ([3, -1, 0], 1),
+        ([[0, 1], [4, -5]], -1),
+        (np.array([1, 0, 0], dtype=np.uint8), 2),
+        (2, 1),
+        ([7, -12, 3], None),
+    ],
+)
+def test_take_matches_numpy(indices, axis):
+    """The axes differ in length, so an index resolved against the wrong one differs."""
+    xp = get_array_module("mps")
+    array = np.arange(60, dtype=np.float32).reshape(3, 4, 5)
+    on_device = copy_to_device(array, "mps")
+
+    result = np.take(on_device, indices, axis=axis)
+
+    assert get_array_module(result) is xp
+    assert np.array_equal(asnumpy(result), np.take(array, indices, axis=axis))
+
+
+def test_moveaxis_matches_numpy():
+    xp = get_array_module("mps")
+    array = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+    on_device = copy_to_device(array, "mps")
+
+    for source, destination in [(0, -1), ((0, 1), (-2, -1)), (-1, 0)]:
+        result = np.moveaxis(on_device, source, destination)
+
+        assert get_array_module(result) is xp
+        assert np.array_equal(asnumpy(result), np.moveaxis(array, source, destination))
 
 
 def test_flip_and_broadcasting_match_numpy():

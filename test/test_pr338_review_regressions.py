@@ -149,14 +149,14 @@ def test_review_focal_kernel_is_built_once_per_slice(monkeypatch):
 
     sm, tp, scan, atoms = setup_case(interpolation=2)
     kernels = []
-    original = multislice._fresnel_propagator_array
+    original = multislice._free_space_propagator_array
 
     def record(thickness, gpts, *args, **kwargs):
         if thickness > 0 and tuple(gpts) != tuple(sm.gpts):
             kernels.append((float(thickness), tuple(gpts)))
         return original(thickness, gpts, *args, **kwargs)
 
-    monkeypatch.setattr(multislice, "_fresnel_propagator_array", record)
+    monkeypatch.setattr(multislice, "_free_space_propagator_array", record)
     run(
         sm,
         tp,
