@@ -70,3 +70,10 @@ def test_build_matches_double_precision_reference(transitions):
 
     scale = np.abs(reference).max()
     assert np.abs(single.astype(np.complex128) - reference).max() / scale < 1e-6
+
+
+def test_excited_configuration_keeps_two_digit_occupancies():
+    transitions = SubshellTransitions(Z=79, n=3, l=2)
+    assert transitions.excited_configuration == (
+        "1s2 2s2 2p6 3s2 3p6 3d9 4s2 4p6 4d10 5s2 5p6 4f14 5d10 6s1"
+    )
