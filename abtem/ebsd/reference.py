@@ -14,7 +14,7 @@ import dask.array as da
 import numpy as np
 from ase import Atoms
 
-from abtem.array import validate_lazy
+from abtem.array import _mark_device_work, validate_lazy
 from abtem.core.diagnostics import TqdmWrapper
 from abtem.core.utils import CopyMixin, EqualityMixin, get_dtype
 from abtem.ebsd.detectors import BackscatterDetector
@@ -22,6 +22,7 @@ from abtem.ebsd.measurements import SphericalPattern
 from abtem.ebsd.orientations import (
     _crystal_and_displacements,
     _displaced,
+    _SymmetryNotFoundError,
     bulk_block,
     central_origin,
     estimate_repetitions,
@@ -133,6 +134,9 @@ def _patch_intensities(
                 _displaced(slab, rotation, builder._frozen_phonons),
                 gpts=gpts,
                 slice_thickness=builder._slice_thickness,
+                # Uniform slices: the slab is displaced per configuration, and
+                # slices that followed its atoms would differ between them.
+                commensurate=False,
                 projection="finite",
                 device=builder._device,
             ),
@@ -357,13 +361,14 @@ class EBSDReferencePattern(CopyMixin, EqualityMixin):
         """:attr:`centrosymmetric`, or None with a warning if it cannot be found.
 
         It only fills the pattern's metadata, so a crystal whose symmetry spglib
-        cannot find, or a missing spglib, does not stop the build.
+        cannot find, or an spglib that cannot be imported, does not stop the build.
         """
         try:
             return self.centrosymmetric
-        except ImportError:
-            reason, remedy = "spglib is not installed", "install spglib or give"
-        except ValueError:
+        except ImportError as error:
+            reason = f"spglib could not be imported ({error.__cause__ or error})"
+            remedy = "install spglib or give"
+        except _SymmetryNotFoundError:
             reason, remedy = "spglib could not determine the symmetry", "give"
         warnings.warn(
             f"{reason}, so the pattern does not record whether the crystal has an "
@@ -535,6 +540,7 @@ class EBSDReferencePattern(CopyMixin, EqualityMixin):
                         shape=ensemble_shape + (len(local),),
                         dtype=get_dtype(complex=False),
                     )
+                    _mark_device_work(array, self._device)
                 else:
                     array = _patch_intensities(self, blocks[south], **arguments)
 

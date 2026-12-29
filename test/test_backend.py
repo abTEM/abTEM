@@ -4,11 +4,13 @@ import platform
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 import abtem
 from abtem.core import backend
+from utils import requires_mps
 
 
 # Functions in the Metal backend that touch torch without taking _TORCH_LOCK,
@@ -131,6 +133,47 @@ def test_collecting_the_tests_does_not_import_torch(request):
     assert not request.config._abtem_torch_imported_by_collection
 
 
+@pytest.mark.parametrize("version", ["2.4.0", "2.10.0", "2.13.1", "1.13.1+cpu"])
+def test_torch_older_than_the_mps_floor_is_refused(version):
+    with pytest.raises(RuntimeError, match=r"requires PyTorch 2\.14 or newer"):
+        backend._check_torch_version_for_mps(version)
+
+
+@pytest.mark.parametrize(
+    "version",
+    ["2.14.0", "2.14.1", "2.15.0.dev20261101", "2.14.0+cpu", "3.0.0", "weird"],
+)
+def test_torch_at_or_above_the_mps_floor_is_accepted(version):
+    backend._check_torch_version_for_mps(version)
+
+
+def test_an_old_torch_is_refused_on_the_mps_device_only(monkeypatch):
+    class FakeTorchBackend:
+        DEVICE = "mps"
+        TorchNDArray = object
+        torch_numpy = object()
+        torch = SimpleNamespace(__version__="2.13.0")
+
+        @classmethod
+        def _check_available(cls):
+            pass
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(backend, "tp", None)
+    monkeypatch.setattr(backend, "TorchNDArray", None)
+    monkeypatch.setattr(abtem.core, "_torch", FakeTorchBackend, raising=False)
+    monkeypatch.setitem(sys.modules, "abtem.core._torch", FakeTorchBackend)
+
+    with abtem.config.set({"torch.device": "mps"}):
+        with pytest.raises(RuntimeError, match=r"requires PyTorch 2\.14 or newer"):
+            backend.check_mps_is_available()
+        assert backend.tp is None
+
+    # The 'cpu' torch device does not use MPSGraph, so an old torch is fine there.
+    with abtem.config.set({"torch.device": "cpu", "precision": "float32"}):
+        assert backend.check_mps_is_available() is FakeTorchBackend.torch_numpy
+
+
 @pytest.mark.parametrize("machine", ["arm64", "x86_64"])
 def test_a_mac_is_left_to_torch_to_answer(monkeypatch, machine):
     """Apple silicon and Intel Macs with an AMD GPU both have PyTorch's MPS
@@ -159,3 +202,36 @@ def test_a_mac_is_left_to_torch_to_answer(monkeypatch, machine):
             backend.check_mps_is_available()
 
     assert FakeTorchBackend.asked
+
+
+@pytest.mark.parametrize(
+    "name, expected",
+    [
+        ("mps", "mps"),
+        ("metal", "mps"),
+        ("torch", "mps"),
+        ("MPS", "mps"),
+        ("Metal", "mps"),
+        ("cpu", "cpu"),
+        ("gpu", "gpu"),
+    ],
+)
+def test_the_device_names_of_the_metal_backend_are_aliases_of_mps(name, expected):
+    # abtem.yaml documents 'mps', 'metal' or 'torch', and get_array_module accepts
+    # them, but the chunk sizes and schedulers compare with 'mps' alone.
+    assert backend.validate_device(name) == expected
+    with abtem.config.set({"device": name}):
+        assert backend.validate_device(None) == expected
+
+
+@pytest.mark.parametrize(
+    "device",
+    [pytest.param(name, marks=requires_mps) for name in ("metal", "torch", "MPS")],
+)
+def test_a_scan_runs_on_every_name_of_the_metal_backend(device):
+    probe = abtem.Probe(
+        energy=100e3, semiangle_cutoff=20, gpts=64, extent=10, device=device
+    )
+    scan = abtem.GridScan(start=(0, 0), end=(2, 2), gpts=4)
+    patterns = probe.build(scan=scan, lazy=True).diffraction_patterns().compute()
+    assert patterns.shape[:2] == (4, 4)

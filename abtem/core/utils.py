@@ -12,6 +12,7 @@ from typing import Any, Optional, Self, Sequence, TypeGuard, TypeVar, overload
 import dask.array as da
 import numpy as np
 from dask.base import is_dask_collection
+from dask.delayed import Delayed
 
 from abtem.core.backend import get_array_module
 from abtem.core.config import config
@@ -112,77 +113,188 @@ class CopyMixin:
         return copy.deepcopy(self)
 
 
+def _is_same_dask_collection(a, b) -> bool:
+    """Whether two dask collections are the same object, the same dask array by
+    name or the same delayed value by key (a copy keeps both)."""
+    if isinstance(a, Delayed) and isinstance(b, Delayed):
+        return a.key == b.key
+    return a is b or (
+        isinstance(a, da.Array) and isinstance(b, da.Array) and a.name == b.name
+    )
+
+
+class _TooManyIndicesError(RuntimeError):
+    """More indices than the indexable axes of an `ArrayObject`, as NumPy gives
+    when it converts a list of them."""
+
+
+class LazyComparisonError(TypeError):
+    """`==` met lazy (dask) content that only computing it could decide."""
+
+
+def _is_integral(value) -> bool:
+    """Whether `value` is an integer, or a tuple, list or array of integers."""
+    if isinstance(value, (int, np.integer)):
+        return True
+    if isinstance(value, (tuple, list)):
+        return all(_is_integral(item) for item in value)
+    # A NumPy dtype only: the `dtype` of a `dask.delayed` value is delayed too,
+    # and comparing it raises.
+    dtype = getattr(value, "dtype", None)
+    return isinstance(dtype, np.dtype) and dtype.kind in ("b", "i", "u")
+
+
+def _shape(value) -> tuple[int, ...]:
+    """The `.shape` of `value`, else `np.shape`, which raises on Metal torch arrays."""
+    shape = getattr(value, "shape", None)
+    return np.shape(value) if shape is None else tuple(shape)
+
+
 def safe_equality(a, b, exclude: tuple[str, ...] = ()) -> bool:
+    """Whether two objects have the same attributes, except those in `exclude`.
+
+    Numbers, and tuples, lists and arrays of numbers, are equal when their
+    shapes and their values are: integers exactly, any other number to the
+    default tolerance of `np.allclose`. A list equals a tuple of the same values.
+    A list, tuple or dict that `==` does not find equal and that NumPy cannot
+    compare whole, such as one holding arrays, delayed values or abTEM objects
+    (`EqualityMixin`), is compared item by item by these rules: it equals a list
+    or tuple of the same length, or a dict with the same keys, whose items equal
+    its own.
+
+    A lazy (dask) attribute decides nothing: comparing its values would run its
+    graph, discard the result and let an error from inside the graph escape
+    `==`. It is equal when both sides hold the same dask object or the same dask
+    array by name, and different when the shapes differ. Any attribute that
+    differs makes the objects unequal; otherwise an undecided lazy attribute,
+    here or in a nested object, raises `LazyComparisonError` (a `TypeError`),
+    which asks for `.compute()`.
+    """
     if not isinstance(b, a.__class__):
         return False
 
+    undecided = None
     for key, value in a.__dict__.items():
-        # print(key)
         if key in exclude:
             continue
 
-        try:
-            other = b.__dict__[key]
-            if isinstance(value, EqualityMixin):
-                # Recurse directly instead of through `value == other`, and
-                # forward the nested object's own exclusions, which its __eq__
-                # would otherwise apply: without them an exclusion holds only
-                # for a top-level operand, and SMatrix(built potential) !=
-                # SMatrix(unbuilt potential) although the two potentials
-                # compare equal. Evaluating `==` as well compares the nested
-                # object a second time, doubling the work at every level.
-                equal = safe_equality(value, other, value._eq_exclude)
-            else:
-                equal = value == other
-        except (KeyError, TypeError, ValueError):
+        if key not in b.__dict__:
             return False
 
-        from abtem.core.ensemble import EmptyEnsemble
-
-        if isinstance(value, EmptyEnsemble) and isinstance(other, EmptyEnsemble):
-            # `continue`, not `return True`: two EmptyEnsembles make THIS
-            # attribute equal, not the whole object. Returning here skipped
-            # every remaining attribute, so two objects differing in anything
-            # declared after an EmptyEnsemble compared equal. Latent today --
-            # nothing in abtem/ instantiates EmptyEnsemble or its subclass
-            # EmptyTransform -- but demonstrable on any class that holds one.
-            continue
-
-        # with warnings.catch_warnings():
-        # warnings.filterwarnings("ignore", category=np.VisibleDeprecationWarning)
-
-        if not isinstance(value, EqualityMixin):
-            try:
-                equal = np.allclose(value, other)
-            except (ValueError, TypeError):
-                pass
-        # else:
-        #    equal = safe_equality(value, b.__dict__[key])
-        # `np.all`, not `equal is False`. The identity test only catches the
-        # `False` singleton, and several producers here return something else:
-        # ase.Atoms.__eq__ returns numpy.bool_, and `np.False_ is False` is
-        # False, so a genuine difference was silently dropped -- two Potentials
-        # whose atoms differ by 1.234 A compared EQUAL. A `==` on arrays that
-        # np.allclose then failed to reduce leaves an array here too.
-        # np.all handles bool, numpy.bool_ and array alike.
-        if is_dask_collection(equal):
-            # Do not reduce a deferred value: np.all on a dask object returns
-            # another dask object, and the `not` in front of it calls
-            # __bool__, which executes the graph. `==` would then run the
-            # simulation it is comparing, throw the result away (the operands
-            # stay lazy) and let any error raised mid-graph escape `==`.
-            # Skipping it keeps the pre-existing behaviour, under which a dask
-            # value could never be the `False` singleton and so never counted
-            # as a difference. That leaves lazy arrays comparing equal
-            # regardless of content -- wrong, but pre-existing and not this
-            # change's to settle; what `==` should mean for a lazy object is
-            # abTEM issue #413.
-            continue
-
-        if not np.all(equal):
+        equal = values_equal(value, b.__dict__[key])
+        if equal is None:
+            undecided = undecided or key
+        elif not equal:
             return False
 
+    if undecided is not None:
+        raise LazyComparisonError(
+            f"cannot compare the lazy attribute `{undecided}` of "
+            f"{a.__class__.__name__} without computing it: compare computed "
+            "objects (.compute() for a lazy array object) instead of lazy ones"
+        )
     return True
+
+
+def _items_equal(value, other) -> Optional[bool]:
+    """`values_equal` item by item, for two lists or tuples of the same length or
+    two dicts with the same keys; `False` for any other pair."""
+    if isinstance(value, dict) and isinstance(other, dict):
+        if value.keys() != other.keys():
+            return False
+        pairs = [(value[key], other[key]) for key in value]
+    elif isinstance(value, (list, tuple)) and isinstance(other, (list, tuple)):
+        if len(value) != len(other):
+            return False
+        pairs = list(zip(value, other))
+    else:
+        return False
+
+    undecided = False
+    for item, other_item in pairs:
+        equal = values_equal(item, other_item)
+        if equal is None:
+            undecided = True
+        elif not equal:
+            return False
+    return None if undecided else True
+
+
+def values_equal(value, other) -> Optional[bool]:
+    """Whether two attribute values are equal by the rules of `safe_equality`, or
+    `None` when lazy content leaves it undecided."""
+    if is_dask_collection(value) or is_dask_collection(other):
+        if _is_same_dask_collection(value, other):
+            return True
+        # A delayed value has no shape: its attributes are delayed too.
+        if not isinstance(value, Delayed) and not isinstance(other, Delayed):
+            if getattr(value, "shape", None) != getattr(other, "shape", None):
+                return False
+        return None
+
+    if not isinstance(value, EqualityMixin):
+        # Arrays of different shapes differ, decided before the values are
+        # compared: a backend can raise its own error for operands that do not
+        # broadcast, and one that does broadcast would compare equal.
+        shapes = getattr(value, "shape", None), getattr(other, "shape", None)
+        if all(isinstance(s, tuple) for s in shapes) and shapes[0] != shapes[1]:
+            return False
+
+    try:
+        # A held EqualityMixin is compared with its own __eq__, which applies
+        # its `_eq_exclude` and any check a subclass adds, and decides every
+        # comparison it cannot make itself, so an error it raises is a defect
+        # and escapes. Lazy content in a held object is deferred like a lazy
+        # attribute. Any other value raises `TypeError` or `ValueError` when
+        # `==` cannot reduce its comparison: a list or dict holding arrays or
+        # delayed values, which is compared item by item, and arrays on two
+        # devices or an ndarray against a list of array objects
+        # (`_TooManyIndicesError`, from the `ArrayObject.__getitem__` NumPy
+        # calls to convert it), which differ. A `KeyError` escapes.
+        equal = value == other
+    except LazyComparisonError:
+        # `==` on a list or dict stops at its first lazy item: a later item can
+        # still differ.
+        if isinstance(value, (list, tuple, dict)):
+            return _items_equal(value, other)
+        return None
+    except (TypeError, ValueError, _TooManyIndicesError):
+        if isinstance(value, EqualityMixin):
+            raise
+        return _items_equal(value, other)
+
+    from abtem.core.ensemble import EmptyEnsemble
+
+    if isinstance(value, EmptyEnsemble) and isinstance(other, EmptyEnsemble):
+        # Two EmptyEnsembles make this value equal, not the whole object.
+        return True
+
+    if not isinstance(value, EqualityMixin):
+        # A tolerance is for floating-point round-off; integers (seeds,
+        # counts, indices) compare without one. Both comparisons broadcast,
+        # so the shapes must match as well: (5,) is not (5, 5).
+        compare = (
+            np.equal if _is_integral(value) and _is_integral(other) else np.allclose
+        )
+        try:
+            equal = np.all(compare(value, other)) and _shape(value) == _shape(other)
+        except (ValueError, TypeError, NotImplementedError, _TooManyIndicesError):
+            # NumPy cannot compare the values whole: numbers and arrays in one
+            # list (`ValueError`), or a list holding array objects, which it
+            # indexes (`_TooManyIndicesError`), or does arithmetic on when they
+            # have only ensemble axes (`NotImplementedError`, for another
+            # operand). A container `==` did not find equal is compared item by
+            # item; any other value keeps the verdict of `==`.
+            if isinstance(value, (list, tuple, dict)) and not np.all(equal):
+                return _items_equal(value, other)
+    # `np.all`, not `equal is False`. The identity test only catches the
+    # `False` singleton, and several producers here return something else:
+    # ase.Atoms.__eq__ returns numpy.bool_, and `np.False_ is False` is
+    # False, so a genuine difference was silently dropped -- two Potentials
+    # whose atoms differ by 1.234 A compared EQUAL. A `==` on arrays that
+    # np.allclose then failed to reduce leaves an array here too.
+    # np.all handles bool, numpy.bool_ and array alike.
+    return bool(np.all(equal))
 
 
 def _get_dims_to_broadcast(

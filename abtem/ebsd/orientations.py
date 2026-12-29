@@ -21,7 +21,12 @@ from typing import Optional
 import numpy as np
 from ase import Atoms
 
-from abtem.adp import _record_adp_frame, _resolve_adp_frame
+from abtem.adp import (
+    _cartesian_adp,
+    _record_adp_frame,
+    _resolve_adp_frame,
+    adp_kinds,
+)
 from abtem.atoms import _transform_per_atom_arrays
 from abtem.inelastic.phonons import BaseFrozenPhonons, FrozenPhonons
 
@@ -448,6 +453,10 @@ def _displaced(
     )
 
 
+class _SymmetryNotFoundError(ValueError):
+    """spglib found no symmetry for the crystal."""
+
+
 def _spglib_errors() -> tuple[type[Exception], ...]:
     """The errors spglib raises where it used to return None.
 
@@ -480,13 +489,16 @@ def is_centrosymmetric(atoms: Atoms, symprec: float = 1e-3) -> bool:
     """
     try:
         import spglib  # type: ignore[import-untyped]
-    except ImportError:
+    except ImportError as error:
         raise ImportError(
             "finding the inversion centre requires spglib; install it with "
             "'pip install spglib', or install abtem[ebsd]"
-        ) from None
+        ) from error
 
-    cell = (atoms.cell.array, atoms.get_scaled_positions(), atoms.numbers)
+    # An inversion leaves ADP tensors unchanged, so it must map atoms onto atoms of
+    # the same tensor as well as element.
+    kinds = adp_kinds(atoms.numbers, _cartesian_adp(atoms))[1]
+    cell = (atoms.cell.array, atoms.get_scaled_positions(), kinds + 1)
     with warnings.catch_warnings():
         # spglib warns about its own internal error handling
         warnings.simplefilter("ignore", DeprecationWarning)
@@ -495,7 +507,9 @@ def is_centrosymmetric(atoms: Atoms, symprec: float = 1e-3) -> bool:
         except _spglib_errors():
             symmetry = None
     if symmetry is None:
-        raise ValueError("spglib could not determine the symmetry of the crystal")
+        raise _SymmetryNotFoundError(
+            "spglib could not determine the symmetry of the crystal"
+        )
     inversion = -np.eye(3, dtype=int)
     return any(
         np.array_equal(rotation, inversion) for rotation in symmetry["rotations"]

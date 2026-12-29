@@ -15,7 +15,7 @@ import numpy as np
 from ase import Atoms
 
 from abtem.antialias import AntialiasAperture
-from abtem.array import validate_lazy
+from abtem.array import _mark_device_work, validate_lazy
 from abtem.core.backend import asnumpy, get_array_module
 from abtem.core.diagnostics import TqdmWrapper
 from abtem.core.utils import CopyMixin, EqualityMixin, get_dtype
@@ -49,7 +49,7 @@ from abtem.ebsd.sampling import (
     potential_sampling,
 )
 from abtem.inelastic.phonons import FrozenPhonons
-from abtem.multislice import FresnelPropagator, conventional_multislice_step
+from abtem.multislice import FreeSpacePropagator, conventional_multislice_step
 from abtem.potentials.iam import Potential
 from abtem.scan import BaseScan, CustomScan
 from abtem.slicing import SliceIndexedAtoms
@@ -90,6 +90,9 @@ def _detector_patch(
                 _displaced(slab, rotation, builder._frozen_phonons),
                 gpts=gpts,
                 slice_thickness=builder._slice_thickness,
+                # Uniform slices: the slab is displaced per configuration, and
+                # slices that followed its atoms would differ between them.
+                commensurate=False,
                 projection="finite",
                 device=builder._device,
             ),
@@ -365,6 +368,8 @@ class EBSDDetectorPattern(CopyMixin, EqualityMixin):
             _displaced(slab, rotation, self._frozen_phonons),
             gpts=fft_friendly_gpts(self.incident_cell[:2], self._sampling),
             slice_thickness=self._slice_thickness,
+            # uniform slices, as for the slabs of the patches
+            commensurate=False,
             projection="finite",
             device=self._device,
         )
@@ -381,7 +386,7 @@ class EBSDDetectorPattern(CopyMixin, EqualityMixin):
         n_sources = int(np.prod(shape)) if shape else 1
 
         sampling = np.array(potential.sampling)
-        propagator = FresnelPropagator()
+        propagator = FreeSpacePropagator()
         aperture = AntialiasAperture()
 
         from scipy.ndimage import map_coordinates  # type: ignore[import-untyped]
@@ -609,13 +614,13 @@ class EBSDDetectorPattern(CopyMixin, EqualityMixin):
                     task = dask.delayed(_detector_patch, pure=True)(
                         self, block_argument, **arguments
                     )
-                    pieces.append(
-                        da.from_delayed(
-                            task,
-                            shape=(n_sources, len(indices)),
-                            dtype=get_dtype(complex=False),
-                        )
+                    piece = da.from_delayed(
+                        task,
+                        shape=(n_sources, len(indices)),
+                        dtype=get_dtype(complex=False),
                     )
+                    _mark_device_work(piece, self._device)
+                    pieces.append(piece)
                 else:
                     pieces.append(_detector_patch(self, block_argument, **arguments))
                 order.append(indices)

@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from ase import Atoms
 from ase.build import bulk
-from utils import gpu
+from utils import gpu, requires_mps
 
 import abtem
 from abtem.adp import (
@@ -19,7 +19,7 @@ from abtem.adp import (
     read_cif_adp,
     set_adp,
 )
-from abtem.atoms import euler_to_rotation, rotate_atoms
+from abtem.atoms import cut_ball, cut_disk, euler_to_rotation, rotate_atoms
 from abtem.bloch.dynamical import calculate_structure_factors
 from abtem.core.backend import asnumpy
 from abtem.core.fft import fft_interpolate
@@ -58,6 +58,20 @@ _atom_site_aniso_U_23
 Ti1 0.00578 0.00578 0.00503 -0.00028 0.0 0.0
 O1 0.00620 0.00620 0.00671 -0.00230 0.0 0.0
 """
+
+
+def _on_metal(function):
+    """Run `function` only on the real Metal device, as emulated float64 needs."""
+    marks = (
+        *requires_mps,
+        pytest.mark.skipif(
+            str(abtem.config.get("torch.device")).lower() != "mps",
+            reason="Metal shaders need the real MPS device",
+        ),
+    )
+    for mark in marks:
+        function = mark(function)
+    return function
 
 
 @pytest.fixture
@@ -1355,7 +1369,11 @@ def test_prism_and_crystal_potential_with_tensors(rutile, device):
     # (1.4e-7 of the maximum measured)
     slice_thickness = atoms.cell[2, 2] / 2
     unit = abtem.Potential(
-        atoms, gpts=(32, 32), slice_thickness=slice_thickness, device=device
+        atoms,
+        gpts=(32, 32),
+        slice_thickness=slice_thickness,
+        commensurate=False,
+        device=device,
     )
     crystal = asnumpy(
         abtem.CrystalPotential(unit, repetitions=(2, 2, 2)).build(lazy=False).array
@@ -1365,12 +1383,160 @@ def test_prism_and_crystal_potential_with_tensors(rutile, device):
             atoms * (2, 2, 2),
             gpts=(64, 64),
             slice_thickness=slice_thickness,
+            commensurate=False,
             device=device,
         )
         .build(lazy=False)
         .array
     )
     np.testing.assert_allclose(crystal, repeated, rtol=0, atol=1e-5 * repeated.max())
+
+
+def test_inversion_center_needs_matching_tensors():
+    # Diamond's centers map each Si onto the other sublattice, so tensors that
+    # differ between the two break the inversion, and the Bloch-wave problem must
+    # not be solved as a real symmetric one: with the centre of the bare
+    # positions forced on it the pattern is off by several times the strongest
+    # diffracted beam.
+    from abtem.bloch import BlochWaves, StructureFactor
+    from abtem.bloch.utils import find_inversion_center
+
+    silicon = bulk("Si", cubic=True)
+    tensor = np.array([[0.01, 0.004, 0.0], [0.004, 0.02, 0.0], [0.0, 0.0, 0.01]])
+    shared = set_adp(silicon, tensor, cartesian=True)
+    center = find_inversion_center(shared)
+    np.testing.assert_allclose(center % 0.5, 0.125)
+
+    tensors = np.tile(tensor, (len(silicon), 1, 1))
+    second = silicon.get_scaled_positions()[:, 0] * 4 % 2 > 0.5
+    tensors[second] *= 8.0
+    atoms = set_adp(silicon, tensors, cartesian=True)
+    assert find_inversion_center(atoms) is None
+
+    def pattern(inversion_center):
+        structure_factor = StructureFactor(
+            atoms, g_max=4.0, centering="P", inversion_center=inversion_center
+        )
+        bloch_waves = BlochWaves(structure_factor, energy=100e3, sg_max=0.1)
+        return np.asarray(
+            bloch_waves.calculate_diffraction_patterns(300.0, lazy=False).array
+        ).ravel()
+
+    complex_problem = pattern(None)
+    scale = np.sort(complex_problem)[-2]
+    np.testing.assert_allclose(
+        pattern("auto"), complex_problem, rtol=0, atol=1e-5 * scale
+    )
+    assert np.abs(pattern(center) - complex_problem).max() > 1e-2 * scale
+
+
+def test_ebsd_inversion_needs_matching_tensors():
+    pytest.importorskip("spglib")
+    from abtem.ebsd.orientations import is_centrosymmetric
+
+    silicon = bulk("Si")
+    assert is_centrosymmetric(set_adp(silicon, [0.01, 0.01]))
+    assert not is_centrosymmetric(set_adp(silicon, [0.01, 0.02]))
+
+
+@pytest.mark.parametrize("cut", [cut_disk, cut_ball])
+def test_rotation_series_turns_the_tensors_of_a_cut_crystallite(cut):
+    # The crystallite cut from a unit cell carries its tensors, and each step of a
+    # rotation series turns them with the positions, as rotating the unit cell
+    # before the tensors are set would.
+    from abtem.rotation_series import (
+        rotated_atoms_ensemble,
+        rotation_series_orientation_matrices,
+    )
+
+    atoms = bulk("NaCl", "rocksalt", a=5.64, cubic=True)
+    tensors = random_tensors(len(atoms))
+    atoms = set_adp(atoms, tensors, cartesian=True)
+    atoms.set_tags(np.arange(len(atoms)))
+    crystallite = cut(atoms, box=(12.0, 12.0, 12.0))
+    np.testing.assert_allclose(
+        get_adp(crystallite, cartesian=True), tensors[crystallite.get_tags()]
+    )
+
+    angles = (0.0, 35.0)
+    series = rotated_atoms_ensemble(crystallite, angles, rotation_axis=20.0)
+    rotations = rotation_series_orientation_matrices(angles, rotation_axis=20.0)
+    for member, rotation in zip(series.trajectory, rotations):
+        member = member.compute()
+        assert len(member) > 0
+        np.testing.assert_allclose(
+            get_adp(member, cartesian=True),
+            np.einsum("ia,nab,jb->nij", rotation, tensors[member.get_tags()], rotation),
+            atol=1e-15,
+        )
+
+
+def test_merging_close_atoms_keeps_tensors_apart():
+    from abtem.atoms import shrink_cell
+
+    copper = bulk("Cu", cubic=True)
+    tensors = random_tensors(1)[0]
+    shrunk = shrink_cell(set_adp(copper, tensors, cartesian=True) * (2, 1, 1))
+    assert len(shrunk) == len(copper)
+    np.testing.assert_allclose(
+        get_adp(shrunk, cartesian=True), np.tile(tensors, (len(copper), 1, 1))
+    )
+
+    # one half of the cell with another tensor is not a repetition of the other
+    doubled = copper * (2, 1, 1)
+    u_iso = np.where(doubled.positions[:, 0] < copper.cell[0, 0], 0.01, 0.02)
+    shrunk = shrink_cell(set_adp(doubled, u_iso))
+    assert len(shrunk) == len(doubled)
+
+
+@pytest.mark.parametrize("projection", ["infinite", "finite"])
+@pytest.mark.parametrize("gpts", [(32, 40), (33, 40)])
+def test_real_transforms_smear_as_the_complex_ones(projection, gpts):
+    # U_xy makes the Debye-Waller factor of a frequency differ from that of its
+    # alias on the Nyquist lines of an even grid, which a half spectrum holds
+    # only once. A narrow Gaussian keeps those lines: without averaging the two
+    # the transforms differ by 2e-3 of the maximum.
+    tensor = np.array([[0.004, 0.0035, 0.0], [0.0035, 0.004, 0.0], [0.0, 0.0, 0.004]])
+    atoms = Atoms("Si", positions=[(1.13, 2.31, 1.0)], cell=(5.0, 6.0, 2.0), pbc=True)
+
+    def potential(tensor, fft):
+        with abtem.config.set({"precision": "float64", "fft": fft}):
+            return (
+                abtem.Potential(
+                    set_adp(atoms, tensor, cartesian=True),
+                    gpts=gpts,
+                    slice_thickness=2.0,
+                    projection=projection,
+                )
+                .build(lazy=False)
+                .array
+            )
+
+    real = potential(tensor, "numpy")
+    np.testing.assert_allclose(
+        potential(tensor, "fftw"), real, rtol=0, atol=1e-10 * real.max()
+    )
+
+
+@_on_metal
+def test_emulated_float64_applies_the_tensors(rutile):
+    # float64 on Metal is an emulation with an integrator path of its own
+    atoms = exaggerated(rutile)
+
+    def potential(atoms, device):
+        with abtem.config.set({"precision": "float64", "torch.emulate-float64": True}):
+            return asnumpy(
+                abtem.Potential(atoms, gpts=32, slice_thickness=1.5, device=device)
+                .build(lazy=False)
+                .array
+            )
+
+    reference = potential(atoms, "cpu")
+    np.testing.assert_allclose(
+        potential(atoms, "mps"), reference, rtol=0, atol=1e-9 * reference.max()
+    )
+    unsmeared = potential(set_adp(atoms, None), "cpu")
+    assert np.abs(unsmeared - reference).max() > 1e-2 * reference.max()
 
 
 # one patch about the pole covers only the directions near it, and says so

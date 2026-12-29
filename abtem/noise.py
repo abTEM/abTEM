@@ -74,18 +74,14 @@ def _poisson_sample_block(block, block_info=None, **kwargs):
 
 def _map_whole_base_arrays(array_object: ArrayObject, func, **kwargs) -> ArrayObject:
     """
-    Apply `func(block, block_info=..., **kwargs)` to a lazy array object, with
-    every base array (image, diffraction pattern, ...) held whole in one block.
+    Apply `func(block, block_info=..., **kwargs)` to a lazy array object whose
+    base arrays (images, diffraction patterns, ...) are each whole in one block, as
+    the output of `ArrayObject.apply_transform` is.
 
     A block inside `apply_transform` does not know its global position, which
     the chunk-independent noise draws need; dask's `map_blocks` provides it.
     """
     array = array_object.array
-    ensemble_dims = array.ndim - len(array_object.base_shape)
-    array = array.rechunk(
-        array.chunks[:ensemble_dims]
-        + tuple((n,) for n in array.shape[ensemble_dims:])
-    )
     xp = get_array_module(array)
     dtype = kwargs.pop("dtype", array.dtype)
     array = array.map_blocks(
@@ -247,11 +243,11 @@ class _PoissonExpectedCounts(NoiseTransform):
 
 def _pixel_times(
     dwell_time: float, flyback_time: float, shape: tuple[int, int]
-) -> np.ndarray:
+) -> tuple[np.ndarray, np.ndarray]:
     """
     Pixel times internal function
 
-    Function for calculating scan pixel times.
+    Function for calculating separable scan pixel times.
 
     Parameters
     ----------
@@ -266,30 +262,81 @@ def _pixel_times(
 
     Returns
     -------
-    times : np.ndarray
-        Time at each pixel. Consecutive pixels along a line are separated by
-        `dwell_time`, and consecutive lines by `shape[0] * dwell_time +
-        flyback_time`.
+    fast_time, slow_time : tuple of np.ndarray
+        1-D time vectors along the fast (axis 0) and slow (axis 1) scan axes,
+        such that pixel ``(i, j)`` is visited at ``fast_time[i] + slow_time[j]``.
+        Consecutive pixels along a line are separated by `dwell_time`, and
+        consecutive lines by `shape[0] * dwell_time + flyback_time`.
     """
 
     line_time = (dwell_time * shape[0]) + flyback_time
-    slow_time = np.tile(
-        np.linspace(line_time, shape[1] * line_time, shape[1]), (shape[0], 1)
-    )
+    slow_time = np.linspace(line_time, shape[1] * line_time, shape[1])
+    fast_time = np.linspace(dwell_time, line_time - flyback_time, shape[0])
+    return fast_time, slow_time
 
-    fast_time = np.tile(
-        np.linspace(dwell_time, line_time - flyback_time, shape[0])[:, None],
-        (1, shape[1]),
-    )
-    return slow_time + fast_time
+
+def _separable_sinusoid_sum(
+    t_x: np.ndarray,
+    t_y: np.ndarray,
+    frequencies: np.ndarray,
+    amplitudes: np.ndarray,
+    displacements: np.ndarray,
+    max_work_elements: int = 8_000_000,
+) -> np.ndarray:
+    """Evaluate ``sum_k a_k * sin(2*pi * (t_x[i] + t_y[j] + d_k) * f_k)`` via GEMM.
+
+    Uses ``sin(a + b) = sin(a) cos(b) + cos(a) sin(b)`` to reduce the sum from
+    ``O(M * n_x * n_y)`` trig evaluations and memory to ``O(M * (n_x + n_y))``
+    trig evaluations plus a blocked ``(n_x, 2m) @ (2m, n_y)`` matrix product.
+    """
+    n_x = t_x.shape[0]
+    n_y = t_y.shape[0]
+    num_components = frequencies.shape[0]
+
+    # Cap `left` + `right` to `max_work_elements` float64s (2 * block * (n_x + n_y));
+    # including `phase_x`, `phase_y`, and the per-block GEMM product, peak memory is
+    # about twice that plus the output array.
+    block_size = max(1, min(num_components, max_work_elements // (2 * (n_x + n_y))))
+
+    out: Optional[np.ndarray] = None
+    two_pi = 2.0 * np.pi
+    for start in range(0, num_components, block_size):
+        stop = min(start + block_size, num_components)
+        m = stop - start
+        f = frequencies[start:stop]
+        a = amplitudes[start:stop]
+        d = displacements[start:stop]
+
+        omega = two_pi * f
+        phase_x = np.outer(t_x, omega)
+        phase_y = two_pi * (t_y[None, :] + d[:, None]) * f[:, None]
+
+        left = np.empty((n_x, 2 * m), dtype=np.float64)
+        np.sin(phase_x, out=left[:, :m])
+        np.cos(phase_x, out=left[:, m:])
+
+        right = np.empty((2 * m, n_y), dtype=np.float64)
+        np.cos(phase_y, out=right[:m, :])
+        right[:m, :] *= a[:, None]
+        np.sin(phase_y, out=right[m:, :])
+        right[m:, :] *= a[:, None]
+
+        block = left @ right
+        if out is None:
+            out = block
+        else:
+            out += block
+
+    assert out is not None
+    return out
 
 
 def _single_axis_distortion(
-    time: np.ndarray,
+    time: tuple[np.ndarray, np.ndarray],
     max_frequency: float,
     num_components: int,
     seed: Optional[int] = None,
-):
+) -> np.ndarray:
     """
     Single axis distortion internal function
 
@@ -297,25 +344,37 @@ def _single_axis_distortion(
 
     Parameters
     ----------
-    time : numpy.ndarray
-        Time constant for the distortion in s.
+    time : tuple of numpy.ndarray
+        Separable 1-D scan time vectors ``(t_x, t_y)`` in s (as returned by
+        `_pixel_times`), such that pixel ``(i, j)`` is visited at
+        ``t_x[i] + t_y[j]``.
     max_frequency : float
         Maximum noise frequency in 1 / s.
-    num_components: int
+    num_components : int
         Number of frequency components.
+    seed : int, optional
+        Seed for the random number generator.
+
+    Returns
+    -------
+    distortion : numpy.ndarray
+        Distortion profile of shape ``(len(t_x), len(t_y))``.
     """
 
+    t_x, t_y = (np.asarray(t, dtype=np.float64) for t in time)
+    if num_components == 0:
+        return np.zeros((t_x.shape[0], t_y.shape[0]), dtype=np.float64)
+
     rng = np.random.RandomState(seed=seed)
-    frequencies = rng.rand(num_components, 1, 1) * max_frequency
-    amplitudes = rng.rand(num_components, 1, 1) / np.sqrt(frequencies)
-    displacements = rng.rand(num_components, 1, 1) / frequencies
-    return (amplitudes * np.sin(2 * np.pi * (time + displacements) * frequencies)).sum(
-        axis=0
-    )
+    frequencies = rng.rand(num_components) * max_frequency
+    amplitudes = rng.rand(num_components) / np.sqrt(frequencies)
+    displacements = rng.rand(num_components) / frequencies
+
+    return _separable_sinusoid_sum(t_x, t_y, frequencies, amplitudes, displacements)
 
 
 def _make_displacement_field(
-    time: np.ndarray,
+    time: tuple[np.ndarray, np.ndarray],
     max_frequency: float,
     num_components: int,
     rms_power: float,
@@ -328,8 +387,9 @@ def _make_displacement_field(
 
     Parameters
     ----------
-    time : numpy.ndarray
-       Time constant for the distortion in s.
+    time : tuple of numpy.ndarray
+       Separable 1-D scan time vectors ``(t_x, t_y)`` in s, as returned by
+       `_pixel_times`.
     max_frequency : float
        Maximum noise frequency in 1 / s.
     num_components : int
@@ -563,10 +623,6 @@ class ScanNoiseTransform(EnsembleTransform):
             ensemble_axes_metadata += [SampleAxis()]
 
         return ensemble_axes_metadata
-
-    @property
-    def metadata(self) -> dict:
-        return {"units": "electrons", "label": "Counts"}
 
     def _tile_ensemble(self, array: np.ndarray) -> np.ndarray:
         # the sample axis, then the rms-power axis in front of it
