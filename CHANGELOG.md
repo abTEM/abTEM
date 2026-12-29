@@ -6,6 +6,15 @@ The changes of each release, newest first.
 
 EBSD is new on `dev`. The phonon-loss workflow and the magnetic potentials and fields from GPAW below are already in the 1.1.0 package; their entries were held back from the 1.1.0 changelog until the open work on them lands.
 
+Changed behaviour:
+- **Angles are scattering angles by default.** `abtem.config["angles"]` is `"exact"`: an angle that you give (detector
+  limits and offsets, apertures and the probe's `semiangle_cutoff`, `max_angle` of crops and patterns, slit
+  coordinates) is the scattering angle `arcsin(wavelength * k)`, not `wavelength * k`. Every result that depends on
+  such an angle changes slightly: by 0.01 % at 25 mrad, 0.7 % at 200 mrad and 19 % at 1000 mrad. A detector without an
+  outer limit counts the propagating beams only, and the axes of patterns are labelled `λk`. Set
+  `abtem.config.set({"angles": "paraxial"})` to reproduce the results of earlier versions
+  ([PR #675](https://github.com/abTEM/abTEM/pull/675))
+
 Features:
 
 - EBSD patterns by multislice reciprocity in the new `abtem.ebsd` package: `EBSD`, `EBSDReferencePattern`,
@@ -33,7 +42,7 @@ Features:
   returning a `GPAWMagneticFields` bundle with `.tile()`, `.combined_potential()` and `.show()`
   ([PR #326](https://github.com/abTEM/abTEM/pull/326))
 - `abtem.config["angles"]`, the relation between the angles that you give and spatial frequencies: `"paraxial"`
-  (default, unchanged) takes an angle as `wavelength * k`, `"exact"` as the scattering angle,
+  takes an angle as `wavelength * k`, as earlier versions did, `"exact"` (now the default) as the scattering angle,
   `arcsin(wavelength * k)`. The two differ by 0.2 % at 100 mrad, 19 % at 1000 mrad, and matter for wide-angle
   scattering at low energies: at 200 eV the {200} reflection of graphene is at 951 mrad, not the 814 mrad of
   `wavelength * k`. With `"exact"`, detector limits and offsets, `PixelatedDetector(max_angle=...)`, `crop`,

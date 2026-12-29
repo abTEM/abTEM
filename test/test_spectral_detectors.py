@@ -2,7 +2,13 @@
 
 import numpy as np
 import pytest
-from utils import devices, gpu
+from utils import (  # noqa: F401
+    angle_by_hand,
+    devices,
+    each_angle_convention,
+    gpu,
+    grid_angle_by_hand,
+)
 
 import abtem
 from abtem.core.axes import OrdinalAxis
@@ -75,12 +81,15 @@ def test_slit_geometry_and_corners_same_spectrum():
     spec_corn = momentum_resolved_spectrum(dp, det_corn)
 
     np.testing.assert_allclose(
-        spec_geom.array, spec_corn.array, rtol=1e-5,
-        err_msg="geometry and corners modes give different spectra"
+        spec_geom.array,
+        spec_corn.array,
+        rtol=1e-5,
+        err_msg="geometry and corners modes give different spectra",
     )
     np.testing.assert_allclose(
-        spec_geom._q_values, spec_corn._q_values,
-        err_msg="geometry and corners modes give different q_values"
+        spec_geom._q_values,
+        spec_corn._q_values,
+        err_msg="geometry and corners modes give different q_values",
     )
 
 
@@ -118,9 +127,7 @@ def test_slit_spectrum_sums_the_pixels_of_two_gaussian_peaks(extent, device):
     energy, gpts, angle = 100e3, 80, 20.0
     inv_ang_per_mrad = 1e-3 / energy2wavelength(energy)
     sampling = tuple(1 / e for e in extent)
-    kx, ky = (
-        (np.arange(gpts) - gpts // 2) * d / inv_ang_per_mrad for d in sampling
-    )
+    kx, ky = ((np.arange(gpts) - gpts // 2) * d / inv_ang_per_mrad for d in sampling)
     kx, ky = np.meshgrid(kx, ky, indexing="ij")  # mrad
 
     sigma = 2.5  # mrad
@@ -182,15 +189,23 @@ def _slit_dp(array, device, aspect=1.0):
     return dp.copy_to_device(device)
 
 
+def _slit_angle(pixels, pixel=_PIXEL_MRAD):
+    """The angle [mrad] of the slit coordinate that is *pixels* pixels on the
+    grid, in the configured angles convention: with "exact" the slit's
+    coordinates are angles whose sines are on the grid, so a slit given in these
+    angles covers exactly the pixels these tests count in either convention."""
+    return angle_by_hand(pixels * pixel)
+
+
 def _slit_rows(dp, detector):
     """The spectrum of *detector* in pixel rows: each q cell of the line holds
     the sum of the pixels of the strip cell around it, divided by the number of
-    pixels the cell is long, so a pixel row inside the strip weighs 1 and a
-    uniform pattern of 1 gives the width in pixels. Shape (n_q, n_energy)."""
+    pixels the cell is long on the grid, so a pixel row inside the strip weighs 1
+    and a uniform pattern of 1 gives the width in pixels. Shape (n_q, n_energy)."""
     spectrum = momentum_resolved_spectrum(dp, detector)
     values = np.asarray(asnumpy(spectrum.array), dtype=np.float64)
-    q_step = (detector.q_max - detector.q_min) / (len(values) - 1)
-    return values / (q_step / _PIXEL_MRAD)
+    length = grid_angle_by_hand(detector.q_max) - grid_angle_by_hand(detector.q_min)
+    return values / (length / (len(values) - 1) / _PIXEL_MRAD)
 
 
 @pytest.mark.parametrize(
@@ -200,7 +215,7 @@ def _slit_rows(dp, detector):
 )
 @devices
 def test_slit_spectrum_of_a_uniform_pattern_is_the_width_in_pixels(
-    width_pixels, device
+    width_pixels, device, each_angle_convention
 ):
     """A uniform pattern of 1 per pixel gives width / pixel pixel rows in every
     q cell, for widths below, between and either side of the odd pixel counts
@@ -209,12 +224,11 @@ def test_slit_spectrum_of_a_uniform_pattern_is_the_width_in_pixels(
     wrong width (one more or fewer samples, or the spacing of the samples in
     place of the width) differs by at least 1e-3 of it, so rtol 1e-5 separates
     them."""
-    width = width_pixels * _PIXEL_MRAD
     array = np.ones((1, _SLIT_GPTS, _SLIT_GPTS))
     detector = SpectralSlitDetector(
-        width=width,
+        width=2 * _slit_angle(width_pixels / 2),
         q_min=0.0,
-        q_max=_SLIT_Q_MAX_PIXELS * _PIXEL_MRAD,
+        q_max=_slit_angle(_SLIT_Q_MAX_PIXELS),
         angle=30.0,
     )
     rows = _slit_rows(_slit_dp(array, device), detector)
@@ -225,7 +239,7 @@ def test_slit_spectrum_of_a_uniform_pattern_is_the_width_in_pixels(
 @pytest.mark.parametrize("width_pixels", [2.08, 4.5, 5.0, 5.352, 8.0])
 @devices
 def test_slit_spectrum_weight_of_a_single_pixel_row(
-    width_pixels, axis_offset_pixels, device
+    width_pixels, axis_offset_pixels, device, each_angle_convention
 ):
     """One bright pixel row (all kx, ky = r pixels) of a slit along kx, its axis
     on the row ky = axis_offset, is weighed 0 beyond w / 2 + 1 pixel of the
@@ -238,11 +252,13 @@ def test_slit_spectrum_weight_of_a_single_pixel_row(
     array = np.zeros((len(radii), _SLIT_GPTS, _SLIT_GPTS))
     for i, r in enumerate(radii):
         array[i, :, _SLIT_GPTS // 2 + r] = 1.0
+    # with "exact", an offset of the axis across the slit narrows it on the grid
+    # by cos(offset), 1 - 5e-8 here
     detector = SpectralSlitDetector(
-        width=width_pixels * _PIXEL_MRAD,
+        width=2 * _slit_angle(width_pixels / 2),
         q_min=0.0,
-        q_max=_SLIT_Q_MAX_PIXELS * _PIXEL_MRAD,
-        offset=(0.0, axis_offset_pixels * _PIXEL_MRAD),
+        q_max=_slit_angle(_SLIT_Q_MAX_PIXELS),
+        offset=(0.0, _slit_angle(axis_offset_pixels)),
     )
     weights = _slit_rows(_slit_dp(array, device), detector)[_SLIT_Q_MAX_PIXELS // 2]
 
@@ -257,7 +273,7 @@ def test_slit_spectrum_weight_of_a_single_pixel_row(
 @pytest.mark.parametrize("lazy", [False, True])
 @pytest.mark.parametrize("width_pixels", [0.5, 2.007, 5.352])
 def test_slit_spectrum_of_a_uniform_pattern_with_rectangular_pixels(
-    width_pixels, lazy, q_sampling_pixels
+    width_pixels, lazy, q_sampling_pixels, each_angle_convention
 ):
     """Pixels 1.5 times as long along ky as along kx, a slit at 30 degrees and
     a uniform pattern of 1: each q cell holds width / (1.5 pixel) kx-pixel rows,
@@ -269,8 +285,8 @@ def test_slit_spectrum_of_a_uniform_pattern_with_rectangular_pixels(
         dp = dp.ensure_lazy(chunks=(1, 41, 41))
     q_sampling = None if q_sampling_pixels is None else q_sampling_pixels * _PIXEL_MRAD
     detector = SpectralSlitDetector(
-        width=width_pixels * _PIXEL_MRAD,
-        q_max=_SLIT_Q_MAX_PIXELS * _PIXEL_MRAD,
+        width=2 * _slit_angle(width_pixels / 2),
+        q_max=_slit_angle(_SLIT_Q_MAX_PIXELS),
         angle=30.0,
         q_sampling=q_sampling,
     )
@@ -282,11 +298,13 @@ def test_slit_spectrum_of_a_uniform_pattern_with_rectangular_pixels(
 
 
 @devices
-def test_slit_of_width_zero_is_a_line_cut_of_one_pixel_row(device):
+def test_slit_of_width_zero_is_a_line_cut_of_one_pixel_row(
+    device, each_angle_convention
+):
     """A slit of width 0, also through corners with equal ky edges, integrates
     one pixel row."""
     dp = _slit_dp(np.ones((1, _SLIT_GPTS, _SLIT_GPTS)), device)
-    q_max = _SLIT_Q_MAX_PIXELS * _PIXEL_MRAD
+    q_max = _slit_angle(_SLIT_Q_MAX_PIXELS)
     for detector in (
         SpectralSlitDetector(width=0.0, q_max=q_max),
         SpectralSlitDetector(corners=(0.0, q_max, 0.0, 0.0)),
@@ -295,19 +313,23 @@ def test_slit_of_width_zero_is_a_line_cut_of_one_pixel_row(device):
 
 
 @devices
-def test_slit_of_width_zero_is_weighted_as_a_strip_of_the_smaller_pixel(device):
+def test_slit_of_width_zero_is_weighted_as_a_strip_of_the_smaller_pixel(
+    device, each_angle_convention
+):
     """For pixels 1.5 times as long along ky as along kx, the line cut along kx
     is weighted as a strip one kx pixel wide: 1 / 1.5 of a ky pixel row."""
     dp = _slit_dp(np.ones((1, _SLIT_GPTS, _SLIT_GPTS)), device, aspect=1.5)
-    detector = SpectralSlitDetector(width=0.0, q_max=_SLIT_Q_MAX_PIXELS * _PIXEL_MRAD)
+    detector = SpectralSlitDetector(width=0.0, q_max=_slit_angle(_SLIT_Q_MAX_PIXELS))
     np.testing.assert_allclose(_slit_rows(dp, detector), 1 / 1.5, rtol=1e-5)
 
 
 @devices
-def test_slit_narrower_than_a_pixel_integrates_its_fraction_of_a_row(device):
+def test_slit_narrower_than_a_pixel_integrates_its_fraction_of_a_row(
+    device, each_angle_convention
+):
     dp = _slit_dp(np.ones((1, _SLIT_GPTS, _SLIT_GPTS)), device)
     detector = SpectralSlitDetector(
-        width=0.25 * _PIXEL_MRAD, q_max=_SLIT_Q_MAX_PIXELS * _PIXEL_MRAD
+        width=2 * _slit_angle(0.25 / 2), q_max=_slit_angle(_SLIT_Q_MAX_PIXELS)
     )
     np.testing.assert_allclose(_slit_rows(dp, detector), 0.25, rtol=1e-5)
 
@@ -412,12 +434,14 @@ def test_annular_q_sampling_none_matches_default():
 def test_spectrum_show_no_warning():
     """show() should not emit a pcolormesh monotonicity warning."""
     import warnings
+
     dp = _make_dp(gpts=64, sampling=0.5)
     det = SpectralSlitDetector(width=3.0, q_max=15.0)
     spec = momentum_resolved_spectrum(dp, det)
     with warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
         import matplotlib
+
         matplotlib.use("Agg")
         spec.show()
 
@@ -448,8 +472,8 @@ def test_slit_mask_area_matches_true_rectangle_at_any_angle(angle):
 
     pixel_area = sampling[0] * sampling[1]
     true_area = extent * width
-    aabb_area = (
-        (det._corners[1] - det._corners[0]) * (det._corners[3] - det._corners[2])
+    aabb_area = (det._corners[1] - det._corners[0]) * (
+        det._corners[3] - det._corners[2]
     )
 
     mask_area = mask.sum() * pixel_area
@@ -540,8 +564,11 @@ def test_show_explode_sequence_any_order(explode_axes):
     axes_flat = axes.flatten()
     n = len(expected_panels)
     for k, expected in enumerate(expected_panels):
-        plotted = axes_flat[k].collections[0].get_array().reshape(
-            expected.shape[1], expected.shape[0]
+        plotted = (
+            axes_flat[k]
+            .collections[0]
+            .get_array()
+            .reshape(expected.shape[1], expected.shape[0])
         )
         np.testing.assert_allclose(plotted, expected.T)
     for k in range(n, len(axes_flat)):
@@ -563,9 +590,7 @@ def test_show_explode_true_matches_full_range():
 
 
 @pytest.mark.parametrize("n_panels, ncols", [(4, 4), (6, 4)])
-def test_show_explode_shares_axes_and_places_colorbar_beside_panels(
-    n_panels, ncols
-):
+def test_show_explode_shares_axes_and_places_colorbar_beside_panels(n_panels, ncols):
     """An exploded grid must not repeat the y-axis label/tick labels on every
     panel (only the leftmost column of each row), and the colorbar must land
     in its own strip beside the panels rather than overlapping the last one
@@ -616,7 +641,9 @@ def test_show_explode_shares_axes_and_places_colorbar_beside_panels(
 
     # The colorbar should sit close to the rightmost panel, not stranded with
     # a large empty gap.
-    rightmost_panel_bbox = panel_bboxes[ncols - 1 if ncols <= n_panels else n_panels - 1]
+    rightmost_panel_bbox = panel_bboxes[
+        ncols - 1 if ncols <= n_panels else n_panels - 1
+    ]
     gap = cbar_bbox.x0 - rightmost_panel_bbox.x1
     assert gap < 0.25 * rightmost_panel_bbox.width
 
