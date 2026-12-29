@@ -575,21 +575,24 @@ def _si_potential(device="cpu"):
 
 
 @devices
-def test_potential_depth_profile_sums_the_slices_along_the_projection_axis(device):
+def test_potential_depth_profile_integrates_the_slices_along_the_projection_axis(
+    device,
+):
     """Oracle: the slices summed by hand along y (an x-z section) or x (a y-z
-    section), over the whole axis or over the `depth` in its middle, with depth
-    along the second axis."""
+    section) and multiplied by the sampling along it, over the whole axis or over
+    the `depth` in its middle, with depth along the second axis."""
     potential = _si_potential(device).build().compute()
     assert_array_matches_device(potential.array, device)
     array = asnumpy(potential.array).astype(np.float64)  # (z, x, y)
     # 3 A of the 10.86 A axis: round(3 / 0.339) = 9 of the 32 pixels along x,
     # round(3 / 0.4525) = 7 of the 24 along y, the ones in the middle.
     middle_x, middle_y = slice(11, 20), slice(8, 15)
+    sx, sy = potential.sampling
     oracles = {
-        ("y", None): array.sum(axis=2).T,
-        ("x", None): array.sum(axis=1).T,
-        ("y", 3.0): array[:, :, middle_y].sum(axis=2).T,
-        ("x", 3.0): array[:, middle_x, :].sum(axis=1).T,
+        ("y", None): array.sum(axis=2).T * sy,
+        ("x", None): array.sum(axis=1).T * sx,
+        ("y", 3.0): array[:, :, middle_y].sum(axis=2).T * sy,
+        ("x", 3.0): array[:, middle_x, :].sum(axis=1).T * sx,
     }
     z_sampling = potential.thickness / potential.num_slices
     for (axis, depth), oracle in oracles.items():
