@@ -35,6 +35,7 @@ from abtem.bloch.band_chebyshev import (
     gershgorin_bounds,
     propagate_incident_beam,
 )
+from abtem.core._cublas_emulation import emulated_float64_products
 from abtem.bloch.utils import (
     auto_detect_centering,
     calculate_g_vec,
@@ -1459,10 +1460,11 @@ def _eigh_dynamical_scattering(
     z = xp.asarray(z, dtype=gamma.dtype)
     phases = xp.exp(2.0j * xp.pi * z[None] * gamma[:, None])
     weights = phases * alpha[:, None]
-    if xp.iscomplexobj(C):
-        return C @ weights
-    # two real products: a mixed one would first copy C to complex
-    return C @ weights.real + 1j * (C @ weights.imag)
+    with emulated_float64_products(xp):
+        if xp.iscomplexobj(C):
+            return C @ weights
+        # two real products: a mixed one would first copy C to complex
+        return C @ weights.real + 1j * (C @ weights.imag)
 
 
 def _structure_factor_dynamical_scattering(
@@ -1518,7 +1520,8 @@ def expm(A: np.ndarray) -> np.ndarray:
     xp = get_array_module(A)
 
     if xp == cp:
-        return expm_cupy(A)
+        with emulated_float64_products(xp):
+            return expm_cupy(A)
     elif xp is np:
         return expm_scipy(A)
     else:

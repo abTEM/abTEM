@@ -32,6 +32,17 @@ Features:
   electrostatic potential, vector potential and magnetic field from the same calculator(s) in one call,
   returning a `GPAWMagneticFields` bundle with `.tile()`, `.combined_potential()` and `.show()`
   ([PR #326](https://github.com/abTEM/abTEM/pull/326))
+- Emulated float64 matrix products on NVIDIA GPUs: with the new configuration key `cupy.emulate-float64`
+  (default `auto`), the float64 matrix products of the PRISM reduction (also the compressed S-matrix and
+  the PRISM-EELS contraction) and of Bloch waves (the band solver, the exit-wave sum, the matrix
+  exponential) run on the integer tensor cores through cuBLAS's Ozaki scheme (CUDA 13.0 Update 2 and
+  later), as accurate as native float64. Consumer GPUs run float64 at 1/64 of the float32 rate; on an
+  RTX 5080 a float64 PRISM scan took 1.3 s instead of 5.7 s, and the Bloch band solver 4.6 s instead of
+  7.9 s for 8811 beams (1.3 times faster for 5127 beams, the same below 3000). The workspace of an
+  emulated product is taken from the free GPU memory for the duration of the product only, and cuBLAS
+  uses the native product where it does not fit. `auto` lets cuBLAS decide per product where emulation
+  pays (the band solver asks for it from 2000 beams), `true` emulates every float64 product (and raises
+  where cuBLAS cannot), `false` keeps the native products. FFTs and eigendecompositions are unchanged
 
 Bugfixes:
 
