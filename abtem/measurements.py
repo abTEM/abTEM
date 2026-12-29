@@ -2683,7 +2683,7 @@ class Images(_BaseMeasurement2D):
             Maximum frequency of the scan noise [Hz].
         num_components : int
             Number of random frequency components in each of the x and y
-            distortions. Default is 200.
+            distortions, at least 1. Default is 200.
         seed : int, optional
             Seed for the random distortion. If given, the result has a sample
             axis of length 1.

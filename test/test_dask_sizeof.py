@@ -46,6 +46,8 @@ def _run(script: str) -> dict:
 _COLD_SCRIPT = """
 import importlib
 import json
+import random
+import statistics
 
 import numpy as np
 from ase import Atoms
@@ -101,6 +103,40 @@ out["foo_array_sizeof"] = int(sizeof(foos))
 out["foo_wrapper_nbytes"] = int(foos.nbytes)
 out["foo_element_sizeof_sum"] = int(sum(sizeof(x) for x in foos))
 
+string = "x" * 10000
+out["string_sizeof"] = int(sizeof(string))
+out["broadcast_object_sizeof"] = int(
+    sizeof(np.broadcast_to(np.array([string], dtype=object), (1000,)))
+)
+repeated = np.empty((1000,), dtype=object)
+repeated.fill(string)
+out["repeated_object_sizeof"] = int(sizeof(repeated))
+distinct = np.empty((1000,), dtype=object)
+for i in range(1000):
+    distinct[i] = np.zeros(100)
+out["distinct_object_sizeof"] = int(sizeof(distinct))
+# 300 distinct 8 kB arrays among 700 None: the size is that of the arrays, and the
+# sample of 100 slots holds 30 of them in the median
+mixed = np.empty((1000,), dtype=object)
+for i in range(1000):
+    if i % 10 < 3:
+        mixed[i] = np.zeros(1000)
+out["mixed_object_true"] = int(mixed.nbytes + 300 * sizeof(np.zeros(1000)))
+out["mixed_object_sizeof_median"] = int(
+    statistics.median(sizeof(mixed) for _ in range(101))
+)
+# 8 distinct 8 kB arrays, each in 62 of the 500 even slots, None in the odd ones
+roundrobin = np.empty((1000,), dtype=object)
+heavy = [np.zeros(1000) for _ in range(8)]
+for i in range(0, 1000, 2):
+    roundrobin[i] = heavy[(i // 2) % 8]
+true = roundrobin.nbytes + 8 * sizeof(heavy[0]) + sizeof(None)
+ratios = []
+for seed in range(301):
+    random.seed(seed)
+    ratios.append(sizeof(roundrobin) / true)
+out["roundrobin_smallest_estimate_over_true"] = min(ratios)
+
 # Last: reloading re-registers abtem's implementations.
 out["before_reload"] = int(sizeof(np.zeros(10)))
 importlib.reload(m)
@@ -155,6 +191,40 @@ def test_ase_atoms_sizeof_reflects_positions(cold):
     bytes regardless of atom count."""
     assert cold["atoms_sizeof"] >= cold["atoms_positions_nbytes"]
     assert cold["atoms_sizeof"] < cold["atoms_positions_nbytes"] * 1.5
+
+
+@pytest.mark.parametrize("key", ["broadcast_object_sizeof", "repeated_object_sizeof"])
+def test_object_array_repeating_one_reference_counts_it_once(cold, key):
+    """A broadcast view, or an array holding one object in every element, carries
+    that object once; counted per element, 1000 references to a 10 kB string
+    weighed 10 MB."""
+    assert cold["string_sizeof"] <= cold[key] < 2 * cold["string_sizeof"]
+
+
+def test_object_array_of_distinct_elements_is_scaled_from_its_sample(cold):
+    """More elements than the sample: distinct ones are still all counted."""
+    assert cold["distinct_object_sizeof"] == 1000 * 8 + 1000 * 100 * 8
+
+
+def test_object_array_of_distinct_elements_among_a_repeated_filler_is_scaled(cold):
+    """Distinct objects among None, 30 % of the slots: the sample stands for the
+    array, so the size is of the order of the objects' total, not of the few of
+    them that the sample holds. The median over 101 weighings is within a factor
+    2 for every outcome but a vanishing share of draws."""
+    true = cold["mixed_object_true"]
+    assert true / 2 <= cold["mixed_object_sizeof_median"] <= 2 * true
+
+
+def test_object_array_of_a_few_heavy_objects_repeated_is_not_undercounted(cold):
+    """8 heavy objects repeated round robin among None: an object seen twice in the
+    sample counts once, so an undersized sample misses repeated objects that it
+    does not see, and an estimate falls short. Over 301 weighings with fixed
+    seeds the smallest stays above 0.7 of the true size: a weighing falls below
+    that only when 3 of the 8 objects are missed by the sample of 100 (at most 1.6e-8
+    per weighing, the sum over the triples of objects of the chance that the sample
+    misses all three; 5e-6 over the 301), where a sample of 10 does so in about 3 %
+    of the weighings."""
+    assert cold["roundrobin_smallest_estimate_over_true"] >= 0.7
 
 
 def test_ordinary_ndarray_sizeof_unchanged(cold):

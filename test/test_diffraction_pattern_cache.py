@@ -92,8 +92,7 @@ def test_shared_fft_is_a_noop_by_default():
 def test_share_block_computes_once_and_is_reused():
     """Inside a ``share_diffraction_pattern_fft`` block, repeated
     ``get_shared_diffraction_pattern_fft`` calls with the same ``normalize``
-    must reuse the precomputed value (compute called once, for the
-    ``share_diffraction_pattern_fft`` call itself)."""
+    must reuse the shared value (compute called once, on the first read)."""
     waves = _FakeWaves()
     calls = []
 
@@ -203,6 +202,49 @@ def test_nested_share_blocks_restore_outer_value():
 
     # And after both blocks: back to always recomputing.
     assert get_shared_diffraction_pattern_fft(waves, False, lambda: "fresh") == "fresh"
+
+
+def test_share_block_without_a_read_does_not_compute():
+    """The shared FFT is computed on the first read, so a block whose detectors
+    never read it (a WavesDetector) costs nothing."""
+    calls = []
+    with share_diffraction_pattern_fft(_FakeWaves(), False, lambda: calls.append(1)):
+        pass
+    assert calls == []
+
+
+@devices
+@pytest.mark.parametrize(
+    "detectors, fft_per_plane",
+    [
+        (None, 0),
+        ([AnnularDetector(10, 50), PixelatedDetector(max_angle="full")], 1),
+    ],
+)
+def test_multislice_computes_one_diffraction_fft_per_exit_plane_that_reads_it(
+    monkeypatch, device, detectors, fft_per_plane
+):
+    """The default WavesDetector reads no diffraction pattern; two detectors that
+    do read one FFT per exit plane between them."""
+    calls = []
+    fft = abtem.waves.Waves._diffraction_pattern_fft
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return fft(*args, **kwargs)
+
+    monkeypatch.setattr(
+        abtem.waves.Waves, "_diffraction_pattern_fft", staticmethod(counting)
+    )
+    atoms = ase.Atoms("C", positions=[(5, 5, 1)], cell=[10, 12, 4])
+    potential = Potential(
+        atoms, gpts=(48, 64), slice_thickness=1.0, exit_planes=1, device=device
+    )
+    kwargs = {} if detectors is None else {"detectors": detectors}
+    abtem.PlaneWave(energy=100e3, device=device).multislice(
+        potential, lazy=False, **kwargs
+    )
+    assert len(calls) == fft_per_plane * len(potential.exit_planes)
 
 
 # ---------------------------------------------------------------------------
