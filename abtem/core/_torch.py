@@ -25,10 +25,13 @@ from typing import Any
 import dask.array as da
 import numpy as np
 
+# The import error is kept and chained into the error raised when torch is used.
+_torch_import_error: ImportError | None = None
 try:
     import torch
-except ModuleNotFoundError:
+except ImportError as error:
     torch = None  # type: ignore[assignment]
+    _torch_import_error = error
 
 
 # The torch device the arrays live on: "mps", or "cpu" to run this layer on any
@@ -131,9 +134,9 @@ def is_available() -> bool:
 def _check_available() -> None:
     if torch is None:
         raise RuntimeError(
-            "PyTorch is not installed, Metal (MPS) calculations are disabled. "
+            "PyTorch could not be imported, Metal (MPS) calculations are disabled. "
             "Install it from https://pytorch.org, or change the device to 'cpu'."
-        )
+        ) from _torch_import_error
     if DEVICE == "mps" and not torch.backends.mps.is_available():
         raise RuntimeError(
             "The Metal (MPS) backend is not available: it needs macOS with a "
@@ -520,6 +523,18 @@ class TorchNDArray:
 
     @_serialized
     def __bool__(self) -> bool:
+        # NumPy's error for an ambiguous truth value (torch raises RuntimeError),
+        # which code written for NumPy arrays expects, such as `==` on two lists
+        # of arrays.
+        if self._tensor.numel() > 1:
+            raise ValueError(
+                "The truth value of an array with more than one element is "
+                "ambiguous. Use a.any() or a.all()"
+            )
+        if self._tensor.numel() == 0:
+            # The installed NumPy's own verdict: it raises from NumPy 2.2, and
+            # gives False with a DeprecationWarning before.
+            return bool(np.empty(0))
         return bool(self._tensor)
 
     def __getattr__(self, name):
@@ -1383,6 +1398,16 @@ def flip(x, axis=None):
 
 
 @_serialized
+def take(a, indices, axis=None):
+    """``numpy.take`` without ``mode``: a negative index counts from the end of the
+    axis, and ``axis=None`` indexes the flattened array. This is what dask calls to
+    index a lazy array with an index array."""
+    if axis is None:
+        a, axis = a.reshape(-1), 0
+    return a[(slice(None),) * (axis % a.ndim) + (indices,)]
+
+
+@_serialized
 def broadcast_to(x, shape):
     """``numpy.broadcast_to``: a view, as NumPy's is, though not a read-only one."""
     if isinstance(shape, (int, np.integer)):
@@ -1659,6 +1684,8 @@ _ARRAY_FUNCTIONS.update(
         np.broadcast_to: broadcast_to,
         np.broadcast_arrays: broadcast_arrays,
         np.flip: flip,
+        np.take: take,
+        np.moveaxis: torch_numpy.moveaxis,
         np.ones_like: torch_numpy.ones_like,
         np.empty_like: torch_numpy.empty_like,
         np.sum: torch_numpy.sum,

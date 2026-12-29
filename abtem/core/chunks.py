@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import warnings
 from functools import reduce
 from itertools import accumulate
 from operator import mul
@@ -493,7 +494,8 @@ def estimate_potential_chunk_size(
     abundant.  The default is therefore to place the entire potential in
     a single chunk (no chunking), matching pre-chunking behaviour.  Set
     ``potential.slice-chunk-size`` in the configuration to a positive
-    integer to enable CPU chunking when memory is genuinely limited.
+    integer to enable CPU chunking when memory is genuinely limited; the values
+    the key takes are described in ``abtem/core/abtem.yaml``.
 
     On GPU the budget uses the CUDA-reported free memory plus the idle blocks
     of CuPy's memory pool, capped by the total memory minus the pool's live
@@ -523,11 +525,20 @@ def estimate_potential_chunk_size(
     if dtype is None:
         dtype = np.dtype(get_dtype(complex=False))
 
-    chunk_size_key = "potential.slice-chunk-size"
-    chunk_size_setting = config.get(chunk_size_key, "auto")
-
-    if chunk_size_setting != "auto":
-        return int(chunk_size_setting)
+    setting = config.get("potential.slice-chunk-size", "auto")
+    if not (isinstance(setting, str) and setting.lower() == "auto"):
+        try:
+            chunk_size = int(setting)
+        except (TypeError, ValueError, OverflowError):
+            chunk_size = 0
+        if chunk_size > 0:
+            return chunk_size
+        warnings.warn(
+            "configuration 'potential.slice-chunk-size' must be a positive integer "
+            f"or 'auto', got {setting!r}; using 'auto'",
+            UserWarning,
+            stacklevel=2,
+        )
 
     slice_bytes = int(np.prod(slice_shape)) * dtype.itemsize
 

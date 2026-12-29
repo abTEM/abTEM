@@ -22,17 +22,21 @@ import scipy.ndimage  # type: ignore
 from abtem.core.config import config
 from abtem.core.config import get as _config_get
 
+# The import error is kept and chained into the error raised when CuPy is used.
+_cupy_import_error: ImportError | None = None
 try:
     import cupy as cp  # type: ignore
-except ModuleNotFoundError:
+except ImportError as error:
     cp = None
-except ImportError:
-    if config.get("device") == "gpu":
+    _cupy_import_error = error
+    # "No module named 'cupy'" means not installed; any other error, a broken install.
+    if config.get("device") == "gpu" and not (
+        isinstance(error, ModuleNotFoundError) and error.name == "cupy"
+    ):
         warnings.warn(
             "The CuPy library could not be imported. Please check your installation, or"
             " change your configuration to use CPU."
         )
-    cp = None
 
 
 try:
@@ -122,10 +126,12 @@ logger = logging.getLogger(__name__)
 
 def check_cupy_is_installed():
     """
-    Check if CuPy is installed, raise an error if not.
+    Raise an error if CuPy could not be imported, chained from the import error.
     """
     if cp is None:
-        raise RuntimeError("CuPy is not installed, GPU calculations disabled")
+        raise RuntimeError(
+            "CuPy could not be imported, GPU calculations disabled"
+        ) from _cupy_import_error
 
 
 # The oldest PyTorch whose Metal backend abTEM supports. Before it MPS has no
@@ -168,6 +174,100 @@ def check_mps_is_available():
     module
         The Metal array namespace, as returned by ``get_array_module('mps')``.
     """
+    _load_torch()
+
+    if config.get("precision") != "float32":
+        raise RuntimeError(
+            "Metal (MPS) is a single-precision backend, but the configured "
+            f"precision is '{config.get('precision')}'. Set "
+            "abtem.config.set({'precision': 'float32'}), or run on the 'cpu' or "
+            "'gpu' device for double precision."
+        )
+
+    return tp
+
+
+_METAL_DEVICE_NAMES = frozenset({"mps", "metal", "torch"})
+_kernels_checked = False
+
+
+def _check_kernels_once() -> None:
+    global _kernels_checked
+    if not _kernels_checked:
+        check_metal_kernels_are_available()
+        _kernels_checked = True
+
+
+def emulates_float64(device: str | None = None) -> bool:
+    """
+    Whether float64 work runs on the Metal GPU in emulated double precision.
+
+    That is the case on the device 'mps' with precision 'float64', which Metal
+    cannot hold in arrays and so gets from :mod:`abtem.core._double_float`: the
+    data stay float64 on the host and the heavy loops run in double-float on the
+    GPU. The configuration key ``torch.emulate-float64`` asks for the same with
+    the device 'cpu'. Neither does anything in single precision.
+
+    The device is the configured one, or ``device``, the one an object of the
+    computation was made for: float64 arrays of an object made with
+    ``device='mps'`` are NumPy arrays, which nothing but its device name says
+    were meant for the GPU, so the GPU is used when either is 'mps'.
+
+    Parameters
+    ----------
+    device : str, optional
+        The device of an object of the computation.
+    """
+    if config.get("precision") != "float64":
+        return False
+    if _config_get("torch.emulate-float64"):
+        return True
+    return any(
+        isinstance(name, str) and name.lower() in _METAL_DEVICE_NAMES
+        for name in (device, config.get("device"))
+    )
+
+
+def check_metal_kernels_are_available():
+    """
+    Load PyTorch for abTEM's own Metal kernels, raising if they cannot run.
+
+    The emulated double precision of ``torch.emulate-float64``
+    (:mod:`abtem.core._double_float`) runs float64 work on the GPU, so unlike
+    :func:`check_mps_is_available` it takes any precision; it needs the real
+    Metal device and a PyTorch that compiles Metal shaders. Loading goes
+    through the same guards: importing PyTorch any other way would skip the
+    refusal to load it after pyfftw, after which torch's CPU work crashes the
+    process.
+
+    Returns
+    -------
+    module
+        ``abtem.core._torch``.
+    """
+    _load_torch()
+
+    from abtem.core import _torch
+
+    if _torch.DEVICE != "mps":
+        raise RuntimeError(
+            "Emulated float64 (device 'mps' with precision 'float64', or "
+            "torch.emulate-float64) runs Metal kernels, so it needs the 'mps' torch "
+            f"device, but the configuration key 'torch.device' is "
+            f"'{_torch.DEVICE}'."
+        )
+    if not hasattr(_torch.torch.mps, "compile_shader"):
+        raise RuntimeError(
+            "Emulated float64 on Metal compiles Metal kernels with "
+            "torch.mps.compile_shader, which PyTorch "
+            f"{_torch.torch.__version__} does not have. Upgrade PyTorch."
+        )
+    return _torch
+
+
+def _load_torch():
+    """Import PyTorch and the Metal array namespace once, behind the guards
+    against the crashes an unguarded import can cause."""
     global tp, TorchNDArray
 
     if tp is None:
@@ -215,16 +315,6 @@ def check_mps_is_available():
                 TorchNDArray = _torch.TorchNDArray
                 tp = _torch.torch_numpy
 
-    if config.get("precision") != "float32":
-        raise RuntimeError(
-            "Metal (MPS) is a single-precision backend, but the configured "
-            f"precision is '{config.get('precision')}'. Set "
-            "abtem.config.set({'precision': 'float32'}), or run on the 'cpu' or "
-            "'gpu' device for double precision."
-        )
-
-    return tp
-
 
 _cuda_cluster_client = None
 
@@ -260,7 +350,8 @@ def _visible_gpu_count(cupy_module) -> int:
 
 def ensure_cuda_cluster():
     """
-    Start a dask-cuda cluster spanning all visible GPUs and return its client.
+    Start a dask-cuda cluster spanning all visible GPUs, or the ones listed in the
+    configuration option ``dask.multi-gpu-devices``, and return its client.
 
     The cluster assigns one worker process to each GPU, allowing dask to distribute
     computations across all of them. It is created once per process and reused on
@@ -298,9 +389,22 @@ def ensure_cuda_cluster():
     from distributed.system import MEMORY_LIMIT
 
     cluster_kwargs: dict = {}
+
+    # Optional subset of GPUs to span, as a list of device indices, a single index
+    # or a comma-separated string. By default the cluster spans all visible GPUs.
+    devices = _config_get("dask.multi-gpu-devices", None)
+    if isinstance(devices, int):  # one device, as from ABTEM_DASK__MULTI_GPU_DEVICES=1
+        devices = [devices]
+    if devices:
+        if not isinstance(devices, str):
+            devices = ",".join(str(d) for d in devices)
+        cluster_kwargs["CUDA_VISIBLE_DEVICES"] = devices
+
     n_gpus = _visible_gpu_count(cp) if cp is not None else 0
     if n_gpus > 0:
-        cluster_kwargs["memory_limit"] = int(0.85 * MEMORY_LIMIT / n_gpus)
+        # One worker per spanned GPU.
+        n_workers = len(devices.split(",")) if devices else n_gpus
+        cluster_kwargs["memory_limit"] = int(0.85 * MEMORY_LIMIT / n_workers)
 
     # Optional RMM memory pool per worker (e.g. "20 GB"), forwarded to
     # dask-cuda; a pre-grown pool avoids allocator churn on memory-intensive
@@ -308,14 +412,6 @@ def ensure_cuda_cluster():
     rmm_pool = _config_get("dask.multi-gpu-rmm-pool", None)
     if rmm_pool:
         cluster_kwargs["rmm_pool_size"] = rmm_pool
-
-    # Optional subset of GPUs to span, as a list of device indices or a
-    # comma-separated string. By default the cluster spans all visible GPUs.
-    devices = _config_get("dask.multi-gpu-devices", None)
-    if devices:
-        if not isinstance(devices, str):
-            devices = ",".join(str(d) for d in devices)
-        cluster_kwargs["CUDA_VISIBLE_DEVICES"] = devices
 
     try:
         _cuda_cluster_client = Client(LocalCUDACluster(**cluster_kwargs))
@@ -337,7 +433,7 @@ def ensure_cuda_cluster():
 
     logger.info(
         "dask.multi-gpu: started a dask-cuda LocalCUDACluster; computations "
-        "will be distributed with one worker per visible GPU."
+        "will be distributed with one worker per spanned GPU."
     )
 
     return _cuda_cluster_client
@@ -438,10 +534,7 @@ def push_config_to_workers(client):
     if token == _pushed_config_token:
         return
     plugin = _make_config_plugin(snapshot)
-    try:
-        client.register_plugin(plugin, name=_CONFIG_PLUGIN_NAME)
-    except AttributeError:  # distributed without Client.register_plugin
-        client.register_worker_plugin(plugin, name=_CONFIG_PLUGIN_NAME)
+    client.register_plugin(plugin, name=_CONFIG_PLUGIN_NAME)
     _pushed_config_token = token
 
 
@@ -477,6 +570,14 @@ def is_gpu_dask_client(client) -> bool:
     return len(nthreads) > 0 and all(n == 1 for n in nthreads.values())
 
 
+def canonical_device_name(device: str) -> str:
+    """The name abTEM compares devices by: 'mps' for the aliases of the Metal
+    backend ('metal' and 'torch', in any case), and the name unchanged otherwise."""
+    if isinstance(device, str) and device.lower() in _METAL_DEVICE_NAMES:
+        return "mps"
+    return device
+
+
 def validate_device(device: str | None = None) -> str:
     """
     Validate the device string.
@@ -484,8 +585,9 @@ def validate_device(device: str | None = None) -> str:
     Parameters
     ----------
     device : str, None
-        The device string to validate. Must be either 'cpu' or 'gpu'. If None, the
-        device from the configuration is used.
+        The device string to validate. Must be either 'cpu', 'gpu' or 'mps'; 'metal'
+        and 'torch' are aliases of 'mps'. If None, the device from the configuration
+        is used.
 
     Returns
     -------
@@ -496,9 +598,8 @@ def validate_device(device: str | None = None) -> str:
     if device is None:
         device = config.get("device")
         assert isinstance(device, str)
-        return device
 
-    return device
+    return canonical_device_name(device)
 
 
 def get_array_module(
@@ -533,7 +634,13 @@ def get_array_module(
             check_cupy_is_installed()
             return cp
 
-        if x.lower() in ("torch", "mps", "metal"):
+        if x.lower() in _METAL_DEVICE_NAMES:
+            if config.get("precision") == "float64":
+                # Metal has no float64 arrays: double precision on 'mps' is the
+                # emulation, whose data are float64 NumPy arrays on the host (see
+                # emulates_float64), so this device is NumPy's with Metal kernels.
+                _check_kernels_once()
+                return np
             return check_mps_is_available()
 
     if isinstance(x, np.ndarray):
