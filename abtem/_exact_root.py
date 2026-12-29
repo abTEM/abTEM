@@ -100,7 +100,7 @@ def _exact_root_step(
     k = 2 * np.pi / wavelength
     potentials = [potential_slice.array[0] * sigma / thickness]
     if next_slice is not None:
-        potentials.append(next_slice.array[0] * sigma / thickness)
+        potentials.append(next_slice.array[0] * sigma / next_slice.thickness)
     # two slices of the same potential per length have the same wave number: nothing
     # is backscattered, exactly (vacuum padding, the inside of a uniform slab, two
     # identical layers), and the step alone is all there is to do

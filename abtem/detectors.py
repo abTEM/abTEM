@@ -378,11 +378,14 @@ class BaseDetector(ArrayObjectTransform[Waves, BaseMeasurements | Waves]):
        specimen instead of the transmitted one, with angles measured from -z and x, y
        in the specimen's frame. It has no exit-plane axis. Only for a multislice
        algorithm that reflects (default False); `detect` takes only reflected waves,
-       such as the output of a `WavesDetector(reflected=True)`. The multislice keeps
-       the wave backscattered at every slice until the end of the pass, one wave per
-       slice more per block, and the potential's slices, which `potential_chunk_size`
-       then does not bound. The automatic batch of a `Probe` or `PlaneWave` counts
-       the waves; a lazy `Waves` array keeps its chunks.
+       such as the output of a `WavesDetector(reflected=True)`. A face of the
+       specimen reflects only if the potential has a vacuum slice on that side of it,
+       so the potential needs at least one vacuum slice before and one after the
+       specimen. With a vacuum slice on one side only, the transmitted wave is biased
+       as well. The multislice keeps the wave backscattered at every slice until the
+       end of the pass, one wave per slice more per block, and the potential's slices,
+       which `potential_chunk_size` then does not bound. The automatic batch of a
+       `Probe` or `PlaneWave` counts the waves; a lazy `Waves` array keeps its chunks.
     """
 
     _splits_energy_ensembles = True
