@@ -422,11 +422,11 @@ def test_adp_from_phonopy_is_the_thermal_displacement_sum(tmp_path):
     phonon.run_mesh(
         mesh, with_eigenvectors=True, is_mesh_symmetry=False, is_gamma_center=True
     )
-    modes = phonon.get_mesh_dict()
+    modes = phonon.mesh
     mass = phonon.primitive.masses[0] * atomic_mass
     expected = np.zeros((3, 3), dtype=complex)
     for frequencies, vectors, weight in zip(
-        modes["frequencies"], modes["eigenvectors"], modes["weights"]
+        modes.frequencies, modes.eigenvectors, modes.weights
     ):
         for nu, frequency in enumerate(frequencies):
             if frequency < 1e-3:
@@ -435,7 +435,7 @@ def test_adp_from_phonopy_is_the_thermal_displacement_sum(tmp_path):
             e = vectors[:3, nu]
             occupation = 1 / np.tanh(hbar * omega / (2 * k * temperature))
             expected += weight * np.outer(e, e.conj()) * occupation / omega
-    expected = (hbar / (2 * mass * modes["weights"].sum()) * expected).real * 1e20
+    expected = (hbar / (2 * mass * modes.weights.sum()) * expected).real * 1e20
 
     np.testing.assert_allclose(
         adp, np.broadcast_to(expected, adp.shape), rtol=1e-5, atol=1e-12
