@@ -429,9 +429,6 @@ class Grid(CopyMixin, EqualityMixin):
             # is refused, not matched, and one that agrees within tolerance is kept
             self.check_match(other)
 
-        # if (self.extent is None) & (other.extent is None):
-        #    raise RuntimeError('Grid extent cannot be inferred')
-
         if other.extent is None:
             other.extent = self.extent
         elif self.extent is None or (
@@ -441,9 +438,6 @@ class Grid(CopyMixin, EqualityMixin):
             )
         ):
             self.extent = other.extent
-
-        # if (self.gpts is None) & (other.gpts is None):
-        #    raise RuntimeError('Grid gpts cannot be inferred')
 
         if other.gpts is None:
             other.gpts = self.gpts
@@ -618,56 +612,6 @@ class Grid(CopyMixin, EqualityMixin):
 
     def spatial_frequencies(self):
         return spatial_frequencies(self.gpts, self.sampling, False)
-
-
-# class HasGridMixin:
-#     """
-#     Mixin class for objects that have a Grid.
-#     """
-
-#     _grid: Grid
-
-#     @property
-#     def grid(self) -> Grid:
-#         """Simulation grid."""
-#         return self._grid
-
-#     def match_grid(self, other: HasGridMixin, check_match: bool = False):
-#         """Match the grid to another object with a Grid."""
-#         self.grid.match(other, check_match=check_match)
-#         return self
-
-#     @property
-#     def extent(self) -> tuple[float, ...] | None:
-#         """Extent of grid for each dimension in Ångstrom."""
-#         return self.grid.extent
-
-#     @extent.setter
-#     def extent(self, extent: tuple[float, ...] | None):
-#         self.grid.extent = extent
-
-#     @property
-#     def gpts(self) -> tuple[int, ...] | None:
-#         """Number of grid points for each dimension."""
-#         return self.grid.gpts
-
-#     @gpts.setter
-#     def gpts(self, gpts: tuple[int, ...]):
-#         self.grid.gpts = gpts
-
-#     @property
-#     def sampling(self) -> tuple[float, ...] | None:
-#         """Grid sampling for each dimension in Ångstrom per grid point."""
-#         return self.grid.sampling
-
-#     @sampling.setter
-#     def sampling(self, sampling: tuple[float, ...]):
-#         self.grid.sampling = sampling
-
-#     @property
-#     def reciprocal_space_sampling(self) -> tuple[float, ...]:
-#         """Reciprocal-space sampling in reciprocal Ångstrom."""
-#         return self.grid.reciprocal_space_sampling
 
 
 class HasGrid2DMixin:

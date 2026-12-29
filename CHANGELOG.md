@@ -104,7 +104,8 @@ Internal:
   dask collections (such as a node shared by every block). The scans, frozen phonons, atoms ensembles,
   plasmon scattering events, distributions, and the GPAW and charge-density potentials use them instead
   of building the object arrays, `from_delayed` blocks and concatenations themselves; `block_rebuilder`
-  rebuilds the scans and frozen phonons from their blocks. Results are unchanged, but the blocks of an eager
+  rebuilds the scans and frozen phonons from their blocks. The crystal potentials and the per-configuration core-loss
+  sites follow in [PR #692](https://github.com/abTEM/abTEM/pull/692). Results are unchanged, but the blocks of an eager
   partition now arrive wrapped in a one-element object array, as the lazy ones do, so the elements returned by
   `DistributionFromValues.divide(..., lazy=False)` are one-element object arrays holding the sub-distributions
   rather than the distributions themselves ([PR #679](https://github.com/abTEM/abTEM/pull/679))
@@ -159,6 +160,20 @@ Bugfixes:
 - `GPAWPotential` with `FrozenPhonons` can be built in chunks of several configurations: its partition had one entry
   per configuration instead of one per chunk, so `chunks` greater than 1 failed, lazy and eager alike (the default of
   one configuration per chunk was not affected) ([PR #679](https://github.com/abTEM/abTEM/pull/679))
+- `AtomsEnsemble` with a multi-dimensional trajectory partitions along every axis, so each block holds its own part
+  of the trajectory. Its blocks were built along the first axis only: `generate_blocks` raised an `AssertionError`,
+  and `ensemble_blocks` gave every block of a row the whole row
+  ([PR #692](https://github.com/abTEM/abTEM/pull/692))
+- Lazy arrays with ensemble chunks of unknown size, e.g. after indexing with a lazy mask: `bandlimit`, `crop`,
+  `interpolate`, `Waves.downsample` and the diffraction patterns of waves work when the base axes are split into
+  chunks, and the filters of images work, where dask raised an error. Operations that need the sizes
+  (`poisson_noise`, `scan_noise`, the source-size filters, transfer functions, multislice) raise a `ValueError` that
+  says to call `compute_chunk_sizes` ([PR #692](https://github.com/abTEM/abTEM/pull/692))
+- `PolarMeasurements.differentials` of a line scan returns complex `RealSpaceLineProfiles`; it raised a `RuntimeError`,
+  as the result was always made into `Images` ([PR #692](https://github.com/abTEM/abTEM/pull/692))
+- `PlasmonScatteringEvents` can be applied to lazy waves with `Waves.apply_transform`, which raised an
+  `AttributeError`, and its `ensemble_blocks` hold each block once, not once per member
+  ([PR #692](https://github.com/abTEM/abTEM/pull/692))
 
 ## 1.1.0
 

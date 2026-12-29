@@ -147,3 +147,33 @@ def test_cumulative_scattering_events_plot_the_requested_excitation_number():
         assert ax.get_title() == "Second scattering event"
     finally:
         plt.close("all")
+
+
+@pytest.mark.parametrize("lazy", [False, True], ids=["eager", "lazy"])
+def test_scattering_events_partition_into_their_own_blocks(lazy):
+    # The blocks were rebuilt as bare objects, not object arrays: a lazy
+    # apply_transform raised, and ensemble_blocks repeated each block's events once
+    # per member.
+    n = 5
+    events = PlasmonScatteringEvents(
+        depths=tuple((float(i),) for i in range(n)),
+        radial_angles=((1.0,),) * n,
+        azimuthal_angles=((0.0,),) * n,
+        weights=tuple(float(i) for i in range(n)),
+        ensemble_mean=False,
+    )
+
+    if lazy:
+        blocks = events.ensemble_blocks(2).compute().ravel()
+    else:
+        blocks = [block.item() for _, _, block in events.generate_blocks(2)]
+    assert [block.weights for block in blocks] == [(0.0, 1.0), (2.0, 3.0), (4.0,)]
+    assert [block.depths[0] for block in blocks] == [(0.0,), (2.0,), (4.0,)]
+
+    waves = abtem.PlaneWave(energy=100e3, gpts=8, extent=4).build(lazy=lazy)
+    transformed = waves.apply_transform(events)
+    applied = events.apply(waves)
+    assert transformed.shape == applied.shape == (n, 8, 8)
+    np.testing.assert_array_equal(
+        transformed.compute().array, applied.compute().array
+    )

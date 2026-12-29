@@ -2631,10 +2631,7 @@ class CompressedSMatrixArray(BaseSMatrix, CopyMixin, EqualityMixin):
         # which a diffraction pattern at the reference depth keeps
         exit_waves = waves
         if self._detects_the_wave(detectors):
-            exit_waves = Waves(
-                self._to_exit_reference(waves_array),
-                **waves._copy_kwargs(exclude=("array",)),
-            )
+            exit_waves = waves._with_array(self._to_exit_reference(waves_array))
 
         indices = ctf_slics + slics
 

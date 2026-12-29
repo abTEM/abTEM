@@ -16,6 +16,7 @@ from abtem.core.backend import asnumpy, get_array_module
 from abtem.measurements import (
     DiffractionPatterns,
     Images,
+    PolarMeasurements,
     RealSpaceLineProfiles,
 )
 
@@ -144,3 +145,78 @@ def test_lazy_with_unknown_ensemble_chunks_and_split_base_axes(operation):
     expected = operation(DiffractionPatterns(array, **kwargs)).array
 
     np.testing.assert_allclose(result, expected, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("chunks", [(1, 16, 16), (1, 8, 8)], ids=["whole", "split"])
+def test_filter_of_base_axes_with_unknown_ensemble_chunks(chunks):
+    # dask's map_overlap refuses unknown chunks along any axis (a bare
+    # AssertionError), also along those the filter does not act on
+    array = np.random.default_rng(3).random((4, 16, 16)).astype(np.float32)
+    kwargs = dict(sampling=0.1, ensemble_axes_metadata=[UnknownAxis()])
+    lazy = Images(_with_unknown_ensemble_chunks(array, chunks), **kwargs)
+
+    result = lazy.gaussian_filter(0.1).compute().array
+
+    expected = Images(array, **kwargs).gaussian_filter(0.1).array
+    np.testing.assert_allclose(result, expected, rtol=1e-5)
+
+
+def test_no_base_chunks_keeps_unknown_ensemble_chunks():
+    array = np.random.default_rng(4).random((4, 16, 16)).astype(np.float32)
+    lazy = Images(
+        _with_unknown_ensemble_chunks(array, (1, 8, 8)),
+        sampling=0.1,
+        ensemble_axes_metadata=[UnknownAxis()],
+    )
+
+    merged = lazy.no_base_chunks()
+
+    assert merged.array.chunks[1:] == ((16,), (16,))
+    assert len(merged.array.chunks[0]) == 4 and np.isnan(merged.array.chunks[0]).all()
+    np.testing.assert_array_equal(merged.compute().array, array)
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        lambda m: m.poisson_noise(total_dose=1e6, seed=1),
+        lambda m: m.gaussian_source_size(0.2),
+    ],
+    ids=["poisson_noise", "gaussian_source_size"],
+)
+def test_operations_that_need_the_chunk_sizes_say_so(operation):
+    # The noise of a pattern is keyed on its index in the whole array, and a source
+    # size filters along the scan axes: neither is possible with unknown chunks.
+    array = np.random.default_rng(5).random((4, 16, 16)).astype(np.float32)
+    array = np.stack([array] * 3, axis=1)
+    lazy_array = da.from_array(array, chunks=(2, 3, 8, 8))
+    lazy = DiffractionPatterns(lazy_array[lazy_array[:, 0, 0, 0] > -1], **DP_KWARGS)
+
+    with pytest.raises(ValueError, match="compute_chunk_sizes"):
+        operation(lazy)
+
+    lazy.array.compute_chunk_sizes()  # the remedy the message names
+    result = operation(lazy).compute().array
+    expected = operation(DiffractionPatterns(array, **DP_KWARGS)).array
+    np.testing.assert_allclose(result, expected, rtol=1e-5)
+
+
+@pytest.mark.parametrize("lazy", [False, True], ids=["eager", "lazy"])
+def test_complex_differentials_of_a_line_scan_are_line_profiles(lazy):
+    # they were always made into Images, which refuse a single scan axis
+    array = np.random.default_rng(6).random((5, 1, 4)).astype(np.float32)
+    measurement = PolarMeasurements(
+        da.from_array(array, chunks=(2, 1, 4)) if lazy else array,
+        radial_sampling=1.0,
+        azimuthal_sampling=np.pi / 2,
+        ensemble_axes_metadata=[ScanAxis(sampling=0.3, _main=True)],
+        metadata={"energy": 100e3},
+    )
+
+    differentials = measurement.differentials((0, 2), (1, 3)).compute()
+
+    assert isinstance(differentials, RealSpaceLineProfiles)
+    assert differentials.sampling == pytest.approx(0.3)
+    a, b, c, d = array[:, 0].T
+    expected = (c - a) + 1j * (d - b)
+    np.testing.assert_allclose(differentials.array, expected, rtol=1e-5)

@@ -188,62 +188,6 @@ class BaseScan(ReciprocalSpaceMultiplication):
         return kernel
 
 
-#
-# class SourceDistribution(BaseScan):
-#     """
-#     Distribution of electron source offsets.
-#
-#     Parameters
-#     ----------
-#     distribution : 2D :class:`.BaseDistribution`
-#         Distribution describing the positions and weights of the source offsets.
-#     """
-#
-#     def __init__(self, distribution: BaseDistribution):
-#         self._distribution = distribution
-#
-#     @property
-#     def shape(self):
-#         return self._distribution.shape
-#
-#     def get_positions(self):
-#         xi = [factor.values for factor in self._distribution.factors]
-#         return np.stack(np.meshgrid(*xi, indexing="ij"), axis=-1)
-#
-#     def _get_weights(self):
-#         return self._distribution.weights
-#
-#     @property
-#     def ensemble_axes_metadata(self):
-#         return [PositionsAxis()] * len(self.shape)
-#
-#     def ensemble_blocks(self, chunks=None):
-#         if chunks is None:
-#             chunks = self._default_ensemble_chunks
-#
-#         chunks = validate_chunks(self.ensemble_shape, chunks, limit=None)
-#
-#         blocks = ()
-#         for parameter, n in zip(self._distribution.factors, chunks):
-#             blocks += (parameter.divide(n, lazy=True),)
-#
-#         return blocks
-#
-#     def ensemble_partial(self):
-#         def distribution(*args):
-#             factors = [arg.item() for arg in args]
-#             dist = SourceDistribution(AxisAlignedDistributionND(factors))
-#             arr = np.empty((1,) * len(args), dtype=object)
-#             arr.itemset(dist)
-#             return arr
-#
-#         return distribution
-#
-#     @property
-#     def limits(self):
-#         pass
-
-
 class CustomScan(BaseScan):
     """
     Custom scan based on explicit 2D probe positions.
@@ -707,17 +651,6 @@ class LineScan(BaseScan):
     def _out_ensemble_shape(self, array_object: ArrayObject) -> tuple[tuple[int, ...]]:
         return (self.ensemble_shape + array_object.ensemble_shape,)
 
-    # def _out_ensemble_axes_metadata(
-    #    self, array_object: ArrayObject | ArrayObjectSubclass, index: int = 0
-    # ) -> list[AxisMetadata] | tuple[list[AxisMetadata], ...]:
-    #    ensemble_axes_metadata = self.ensemble_axes_metadata
-    #    #
-    #    if len(_scan_axes(array_object)) > 0:
-    #        for axis in ensemble_axes_metadata:
-    #            axis._main = False
-    #
-    #    return [*ensemble_axes_metadata, *array_object.ensemble_axes_metadata]
-
     @property
     def _default_ensemble_chunks(self):
         return ("auto",)
@@ -1155,17 +1088,6 @@ class GridScan(HasGrid2DMixin, BaseScan):
                 )
             )
         return axes_metadata
-
-    # def _out_ensemble_axes_metadata(
-    #    self, array_object: ArrayObject | ArrayObjectSubclass, index: int = 0
-    # ) -> list[AxisMetadata] | tuple[list[AxisMetadata], ...]:
-    #    ensemble_axes_metadata = self.ensemble_axes_metadata
-    #
-    #    if len(_scan_axes(array_object)) > 0:
-    #        for axis in ensemble_axes_metadata:
-    #            axis._main = False
-    #
-    #    return [*ensemble_axes_metadata, *array_object.ensemble_axes_metadata]
 
     @classmethod
     def _from_block_entry(cls, x_scan, y_scan):

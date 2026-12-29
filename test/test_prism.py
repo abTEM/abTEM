@@ -147,9 +147,9 @@ def test_prism_scan(data, detector, device):
 
     # A lazy result only promises its shape and dtype; computing checks them.
     if lazy:
-        computed = measurement.compute()
-        assert computed.shape == measurement.shape
-        assert computed.dtype == measurement.dtype
+        declared = measurement.shape, measurement.dtype
+        computed = measurement.compute()  # in place
+        assert (computed.shape, computed.dtype) == declared
 
 
 @given(data=st.data())

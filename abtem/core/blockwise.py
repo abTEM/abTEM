@@ -63,6 +63,25 @@ def _array_and_base_ndim(source: Any, base_ndim: Optional[int]) -> tuple[Any, in
     return array, base_ndim
 
 
+def has_unknown_chunks(array: da.Array, axes: Optional[tuple[int, ...]] = None) -> bool:
+    """Whether the chunk sizes of a dask array are unknown (``nan``) along any of
+    `axes` (default: all), as after indexing with a lazy boolean mask."""
+    if axes is None:
+        axes = tuple(range(array.ndim))
+    return any(np.isnan(n) for axis in axes for n in array.chunks[axis])
+
+
+def require_known_chunks(array: da.Array, axes: Optional[tuple[int, ...]] = None):
+    """Raise a ``ValueError`` if the chunk sizes of a dask array are unknown along
+    any of `axes` (default: all), for an operation that depends on them."""
+    if has_unknown_chunks(array, axes):
+        raise ValueError(
+            "this operation needs the chunk sizes of the lazy array, which are "
+            f"unknown (nan), e.g. after indexing with a lazy mask: {array.chunks}. "
+            "Call `.array.compute_chunk_sizes()` on the array object first."
+        )
+
+
 def merge_base_chunks(array: da.Array, base_ndim: int) -> da.Array:
     """Rechunk a dask array so that its trailing `base_ndim` axes are in one chunk.
 
@@ -75,7 +94,7 @@ def merge_base_chunks(array: da.Array, base_ndim: int) -> da.Array:
     n_ensemble = array.ndim - base_ndim
     if all(len(c) == 1 for c in array.chunks[n_ensemble:]):
         return array
-    if any(np.isnan(n) for c in array.chunks[:n_ensemble] for n in c):
+    if has_unknown_chunks(array, tuple(range(n_ensemble))):
         return array.rechunk({axis: -1 for axis in range(n_ensemble, array.ndim)})
     return array.rechunk(("auto",) * n_ensemble + (-1,) * base_ndim)
 
@@ -292,6 +311,16 @@ def map_overlapping_kernel(
 
     if dtype is None:
         dtype = array.dtype
+
+    filtered = tuple(axis for axis, d in depth.items() if d)
+    require_known_chunks(array, filtered)
+
+    if has_unknown_chunks(array):
+        # map_overlap refuses unknown chunks along any axis; with the filtered axes
+        # in one chunk each block needs no overlap, the kernel handles the edges
+        return array.rechunk({axis: -1 for axis in filtered}).map_blocks(
+            kernel, meta=get_array_module(array).array((), dtype=dtype), **kwargs
+        )
 
     # Clip to the axis length: dask refuses an overlap larger than the whole axis
     # (it merges chunks that are smaller than the overlap itself).

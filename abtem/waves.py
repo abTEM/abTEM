@@ -7,7 +7,7 @@ import itertools
 import numbers
 import warnings
 from abc import abstractmethod
-from copy import copy
+from copy import copy, deepcopy
 from functools import partial
 from numbers import Number
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence, overload
@@ -1085,11 +1085,12 @@ class Waves(BaseWaves, ArrayObject):
         if not fourier_space_out:
             array = ifft2(array, overwrite_x=in_place)
 
-        d = waves._copy_kwargs(exclude=("array",))
-        d["reciprocal_space"] = fourier_space_out
-        d["array"] = array
-        d["ensemble_axes_metadata"] = axes_metadata + d["ensemble_axes_metadata"]
-        return waves.__class__(**d)
+        return waves._with_array(
+            array,
+            reciprocal_space=fourier_space_out,
+            ensemble_axes_metadata=axes_metadata
+            + deepcopy(waves.ensemble_axes_metadata),
+        )
 
     def normalize(self, space: str = "reciprocal", in_place: bool = False) -> Waves:
         """Normalize the wave functions in real or reciprocal space.
@@ -1138,9 +1139,6 @@ class Waves(BaseWaves, ArrayObject):
         if hasattr(array, "rechunk"):
             array = array.rechunk(array.chunks[:-2] + (-1, -1))
 
-        kwargs = self._copy_kwargs(exclude=("array", "extent"))
-        kwargs["array"] = array
-
         if renormalize:
             # A Python scalar, not a NumPy one and not a 0-d array: under NEP 50
             # both of those take part in promotion, so dividing a complex64 wave
@@ -1149,9 +1147,10 @@ class Waves(BaseWaves, ArrayObject):
             # Python int leaves the dtype alone. It also keeps the divisor off
             # the device, which is what let a dask array and a Metal array meet
             # here as operands neither of them could accept.
-            kwargs["array"] /= int(np.prod(repetitions))
+            array /= int(np.prod(repetitions))
 
-        return self.__class__(**kwargs)
+        # the sampling is kept, so the extent follows from the new shape
+        return self._with_array(array, extent=None)
 
     def crop(
         self,
@@ -1218,9 +1217,7 @@ class Waves(BaseWaves, ArrayObject):
             offset_gpts[1] : offset_gpts[1] + new_shape[1],
         ]
 
-        kwargs = self._copy_kwargs(exclude=("array", "extent"))
-        kwargs["array"] = array
-        return self.__class__(**kwargs)
+        return self._with_array(array, extent=None)
 
     def window(
         self,
