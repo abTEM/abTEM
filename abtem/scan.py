@@ -115,8 +115,9 @@ class BaseScan(ReciprocalSpaceMultiplication):
 
     @property
     def num_positions(self) -> int:
-        """Number of probe positions in the scan."""
-        return len(self.get_positions())
+        """Number of probe positions in the scan (the product of its shape)."""
+        positions = self.get_positions()
+        return int(np.prod(positions.shape[:-1]))
 
     @property
     @abstractmethod
@@ -980,7 +981,9 @@ class GridScan(HasGrid2DMixin, BaseScan):
             fft_grid=False,
         )
 
-    def __len__(self):
+    @property
+    def num_positions(self) -> int:
+        """Number of probe positions in the scan."""
         return self.gpts[0] * self.gpts[1]
 
     @property
