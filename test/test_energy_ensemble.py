@@ -1425,6 +1425,9 @@ def test_smatrix_energy_distribution_averages_several_detectors(device):
 @float64_devices
 @lazy_params
 @pytest.mark.parametrize("frozen_phonons", [False, True], ids=["static", "phonons"])
+# The 6 A cell is below the inelastic delocalisation margin of the B K edge; the
+# test compares energies with one another, so the truncation cancels.
+@pytest.mark.filterwarnings("ignore:the cell:RuntimeWarning")
 def test_smatrix_energy_distribution_is_averaged_in_transition_potential_scan(
     device, lazy, frozen_phonons
 ):
