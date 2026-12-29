@@ -246,10 +246,9 @@ def _calculate_new_array_per_energy(transform, array_object: "ArrayObject"):
     for the whole array it is given, which is right for one energy only. Each
     energy member is therefore transformed separately and the results are
     restacked where indexing removed the energy axis: after the transform's own
-    ensemble axes, among the array object's own axes in their natural order,
-    which is the order every `_calculate_new_array` returns. This runs on the
-    whole array of an eager call and on every block of a lazy one, whatever
-    energies the block holds.
+    ensemble axes that the output keeps, among the array object's own axes in their
+    natural order, which is the order every `_calculate_new_array` returns. This
+    runs on the whole array of an eager call and on every block of a lazy one.
     """
     if not getattr(transform, "_splits_energy_ensembles", False):
         return transform._calculate_new_array(array_object)
@@ -263,13 +262,18 @@ def _calculate_new_array_per_energy(transform, array_object: "ArrayObject"):
         items = array_object.get_items((slice(None),) * index + (j,))
         members.append(transform._calculate_new_array(array_object.__class__(**items)))
 
-    axis = len(transform.ensemble_shape) + index
+    own = len(transform.ensemble_shape)
+    dropped = transform._out_dropped_ensemble_axes(array_object)
     if isinstance(members[0], tuple):
         return tuple(
-            get_array_module(outputs[0]).stack(outputs, axis=axis)
-            for outputs in zip(*members)
+            get_array_module(outputs[0]).stack(
+                outputs, axis=own - len(dropped[i]) + index
+            )
+            for i, outputs in enumerate(zip(*members))
         )
-    return get_array_module(members[0]).stack(members, axis=axis)
+    return get_array_module(members[0]).stack(
+        members, axis=own - len(dropped[0]) + index
+    )
 
 
 def _transpose_to_ensemble_source(array, order: tuple[int, ...]):
@@ -373,13 +377,15 @@ def multi_output_blockwise(
         # function -- see apply_transform), matching `chunks`, `drop_axis`
         # and out_array's own axes, none of which are ever reordered by
         # da.blockwise above.
+        # pair the kept axes with new_shape: a dropped axis need not be the last
         drop_chunks = []
-        for j, (item, ns) in enumerate(zip(chunks, new_shape)):
-            if j not in drop_axis:
-                if sum(item) != ns:
-                    assert len(item) == 1
-                    item = (ns,)
-                drop_chunks.append(item)
+        kept = [j for j in range(len(chunks)) if j not in drop_axis]
+        for j, ns in zip(kept, new_shape):
+            item = chunks[j]
+            if sum(item) != ns:
+                assert len(item) == 1
+                item = (ns,)
+            drop_chunks.append(item)
         drop_chunks = tuple(drop_chunks)
 
         with (
@@ -2536,8 +2542,14 @@ class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
             # over dropped axes (AnnularDetector drops the wave-function axes).
             out_ndim = len(self.shape) + sum(len(axis.shape) for axis in new_axes)
 
+            # an output may also drop some of the transform's own ensemble axes
+            # (a detector of the reflected wave has no exit-plane axis)
+            ensemble_drops = transform._out_dropped_ensemble_axes(self)
             num_dropped_axes = tuple(
-                len(shape) - len(out_shape) for out_shape in transform._out_shape(self)
+                len(shape) - len(out_shape) - len(dropped)
+                for out_shape, dropped in zip(
+                    transform._out_shape(self), ensemble_drops
+                )
             )
 
             # drop_axes = tuple(
@@ -2547,13 +2559,14 @@ class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
 
             n = len(transform.ensemble_shape)
             drop_axes = tuple(
-                tuple(
+                tuple(dropped)
+                + tuple(
                     range(
                         self.ensemble_dims + n,
                         self.ensemble_dims + num_dropped_axis + n,
                     )
                 )
-                for num_dropped_axis in num_dropped_axes
+                for dropped, num_dropped_axis in zip(ensemble_drops, num_dropped_axes)
             )
 
             out_metas = transform._out_meta(self)
