@@ -681,6 +681,7 @@ def _atoms_by_kind(
     a lattice centering, holds for the structure factors only if it maps atoms onto
     atoms of the same kind; per-atom tensors or occupancies can break it."""
     occupancies = validate_per_atom_property(atoms, occupancy, return_array=True)
+    assert isinstance(occupancies, np.ndarray)  # Type narrowing for mypy
     kinds, inverse = adp_kinds(atoms.numbers, adp, occupancies)
     if len(kinds) == len(np.unique(atoms.numbers)):
         return atoms
@@ -743,6 +744,7 @@ def find_inversion_center(
         sigmas = validate_sigmas(atoms, sigmas, return_array=True)[0]
         assert isinstance(sigmas, np.ndarray)  # Type narrowing for mypy
     occupancies = validate_per_atom_property(atoms, occupancy, return_array=True)
+    assert isinstance(occupancies, np.ndarray)  # Type narrowing for mypy
 
     # atoms that may map onto each other: same species, ADP tensor and occupancy
     kinds = adp_kinds(atoms.numbers, resolve_adp(atoms, sigmas), occupancies)[1]
