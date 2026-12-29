@@ -371,6 +371,15 @@ def test_diag_and_fill_diagonal_match_numpy():
     assert np.array_equal(asnumpy(on_device), expected)
 
 
+def test_result_type_follows_numpy_promotion_for_device_arrays():
+    xp = get_array_module("mps")
+    on_device = copy_to_device(np.zeros((2, 2), dtype=np.float32), "mps")
+
+    # a real array promoted with a complex dtype keeps the single precision
+    assert xp.result_type(on_device.dtype, xp.complex64) == np.complex64
+    assert xp.result_type(on_device, xp.complex64) == np.complex64
+
+
 @pytest.mark.parametrize(
     "indices, axis",
     [

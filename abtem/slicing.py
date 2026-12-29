@@ -10,7 +10,7 @@ import numpy as np
 from ase import Atoms
 
 from abtem.atoms import (
-    is_cell_orthogonal,
+    is_cell_ab_in_plane,
     wrap_and_snap_atoms,
 )
 from abtem.core.utils import (
@@ -85,10 +85,13 @@ def commensurate_slice_thickness(
     makes the slicing commensurate, except at the cell faces, which cut a plane that
     sits on them.
 
+    Only the `z`-height of the cell (``atoms.cell[2, 2]``) is used, so this is
+    unaffected by whether the in-plane (`a`, `b`) cell is skewed.
+
     Parameters
     ----------
     atoms : Atoms
-        The atoms to be sliced. Must have an orthogonal cell.
+        The atoms to be sliced.
     target_thickness : float
         Largest slice thickness [Å].
     tolerance : float
@@ -358,12 +361,13 @@ def commensurate_gpts(
     target_sampling: float | tuple[float, float] = 0.05,
     tolerance: float = 1e-3,
     round_to_fast_fft: bool = True,
+    cell: Optional[np.ndarray] = None,
 ) -> tuple[int, int]:
     """
     Find grid points such that the sampling grid is commensurate with the atom
     positions in x and y, no coarser than a target sampling.
 
-    For each axis the function identifies the unique atom planes and computes the
+    For each lattice direction the function identifies the unique atom planes and computes the
     GCD of the spacings between them.  This gives the primitive lattice spacing
     and therefore the required grid period p (= number of primitive periods along
     the extent).  The result is invariant under rigid translations of the
@@ -397,8 +401,9 @@ def commensurate_gpts(
     Parameters
     ----------
     extent : tuple of float
-        Grid extent in x and y [Å].
-    positions : numpy.ndarray
+        Lattice-vector lengths (|a1|, |a2|) [Å]. For an orthogonal cell this is
+        the same as the Cartesian extent.
+    positions : np.ndarray
         Atom positions with shape (N, 3) or (N, 2).
     target_sampling : float or tuple of float
         Largest grid sampling in x and y [Å].
@@ -411,6 +416,15 @@ def commensurate_gpts(
         finer. Setting this to False gives the plain commensurate grid,
         including for the incommensurate structures above, which then simply
         take the plain grid.
+    cell : np.ndarray, optional
+        Optional 2x2 real-space cell (rows are the in-plane lattice vectors a1,
+        a2). When given, atom planes are identified along each *lattice*
+        direction using fractional coordinates (``positions @ inv(cell)``)
+        rather than raw Cartesian ``x``/``y`` -- the correct generalization for
+        a non-orthogonal (skewed) cell, where atoms are periodic under
+        translation by a1/a2 but not independently along Cartesian x or y.
+        ``None`` (default) reproduces the original Cartesian-only algorithm
+        exactly; for a diagonal (orthogonal) cell the two are identical.
 
     Returns
     -------
@@ -502,12 +516,23 @@ def commensurate_gpts(
             return plain_gpts(n_target) if n is None else n
         return best[1]
 
+    if cell is not None:
+        cell_2d = np.asarray(cell, dtype=float)[:2, :2]
+        inv_cell = np.linalg.inv(cell_2d)
+        # fractional coordinates along each lattice vector, wrapped to [0, 1)
+        frac = (positions[:, :2] @ inv_cell) % 1.0
+
     gpts = []
     for i in range(2):
         L = extent[i]
         n_target = max(safe_ceiling_int(L / target_sampling[i]), 1)
 
-        x = positions[:, i] % L
+        if cell is not None:
+            # along-axis Angstrom coordinate for lattice direction i, exactly
+            # analogous to positions[:, i] % extent[i] for an orthogonal cell
+            x = frac[:, i] * L
+        else:
+            x = positions[:, i] % L
         # Snap values at x ≈ L back to 0: floating-point modulo can leave atoms
         # from cell-transform at L−ε rather than 0, creating a spurious near-zero
         # spacing that breaks the GCD calculation.
@@ -686,8 +711,11 @@ class BaseSlicedAtoms(EqualityMixin):
     """
 
     def __init__(self, atoms: Atoms, slice_thickness: float | Sequence[float] | str):
-        if not is_cell_orthogonal(atoms):
-            raise RuntimeError("atoms must have an orthogonal cell")
+        if not is_cell_ab_in_plane(atoms):
+            raise RuntimeError(
+                "atoms must have the a- and b-axes in the xy-plane (the in-plane cell "
+                "may be non-orthogonal and the c-axis may be tilted out of z)"
+            )
 
         self._atoms = atoms
 
@@ -708,9 +736,14 @@ class BaseSlicedAtoms(EqualityMixin):
 
     @property
     def box(self) -> tuple[float, float, float]:
-        """The simulation box [Å]."""
-        diag = np.diag(self._atoms.cell)
-        return float(diag[0]), float(diag[1]), float(diag[2])
+        """The simulation box [Å]: the lengths of the in-plane lattice vectors a and
+        b, and the thickness along z, `cell[2, 2]` -- the extent the slicing and
+        `Potential.box` use, so a tilted c vector does not lengthen it. For an
+        orthogonal cell this is the same as the diagonal; for a skewed in-plane cell
+        the lattice-vector length differs from the diagonal entry."""
+        cell = np.asarray(self._atoms.cell, dtype=float)
+        lengths = np.linalg.norm(cell[:2], axis=1)
+        return float(lengths[0]), float(lengths[1]), float(cell[2, 2])
 
     @property
     def num_slices(self) -> int:
@@ -856,9 +889,14 @@ class SliceIndexedAtoms(BaseSlicedAtoms):
         # Callers that know the potential's convention pass it through; the
         # default wraps, since that is right for everything else that reaches
         # here.
-        # Validate first: wrapping reads np.diag(atoms.cell) and would
-        # silently ignore the shear terms of a non-orthogonal cell before
-        # BaseSlicedAtoms raises for it.
+        # Validate first: BaseSlicedAtoms checks the weaker is_cell_ab_in_plane
+        # (a and b in the xy-plane; the in-plane cell may itself be skewed --
+        # see test_skew_potential_non_orthogonal_cell, which builds an
+        # "infinite" projection Potential, i.e. through this class, on a
+        # genuinely non-orthogonal cell). A cell that fails even that (e.g.
+        # the a-axis has a z-component) must be rejected here rather than by
+        # wrap_and_snap_atoms below, which reads np.diag(atoms.cell) and would
+        # silently ignore shear terms instead of raising.
         super().__init__(atoms, slice_thickness)
 
         if wrap:
@@ -983,7 +1021,14 @@ class SlicedAtoms(BaseSlicedAtoms):
             in_slice = (self.atoms.numbers == atomic_number) * in_slice
 
         atoms = self.atoms[in_slice]
-        atoms.cell = tuple(np.diag(atoms.cell)[:2]) + (b - a,)
+        # Preserve the true in-plane (a, b) cell -- which may be skewed -- instead of
+        # collapsing it to its diagonal; only the z-extent changes, to this slice's
+        # thickness.
+        cell = np.array(atoms.cell, dtype=float)
+        new_cell = np.zeros((3, 3))
+        new_cell[:2, :2] = cell[:2, :2]
+        new_cell[2, 2] = b - a
+        atoms.cell = new_cell
         return atoms
 
 

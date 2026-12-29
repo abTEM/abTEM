@@ -21,6 +21,7 @@ _UNLOCKED_BY_DESIGN = {
     "_check_available": "queries the backend, launches nothing",
     "_wrap": "an isinstance check",
     "iscomplexobj": "a dtype query",
+    "result_type": "a dtype query",
     "_unwrap_key": "only called under the lock, from __getitem__/__setitem__",
     "_resolve_reversed_slices": "only called under the lock, from __getitem__",
     "_common_dtype": "only called under the lock, from the contractions",

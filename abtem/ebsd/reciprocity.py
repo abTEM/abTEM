@@ -38,6 +38,7 @@ from ase import Atoms
 
 from abtem.antialias import AntialiasAperture, antialias_aperture
 from abtem.array import _mark_device_work, validate_lazy
+from abtem.atoms import is_cell_orthogonal
 from abtem.core.axes import (
     AxisMetadata,
     BackscatterEnergyAxis,
@@ -522,6 +523,17 @@ class EBSD(CopyMixin, EqualityMixin):
         device: Optional[str] = None,
     ):
         potential = validate_potential(potential)
+        # The backscattered waves, their propagators and the detector overlap
+        # are all on per-axis spatial frequencies, which a skewed in-plane
+        # cell (a hexagonal crystal's, auto-detected by Potential) does not have.
+        cell = getattr(potential, "cell", None)
+        if cell is not None and not is_cell_orthogonal(cell):
+            raise NotImplementedError(
+                "EBSD does not support a skewed (non-orthogonal) cell: its "
+                "reciprocal-space propagation assumes orthogonal pixel axes. Pass "
+                "a Potential built with non_orthogonal=False, which orthogonalises "
+                "the cell, or orthogonalise the cell yourself."
+            )
         frozen_phonons = getattr(potential, "frozen_phonons", None)
         if frozen_phonons is None:
             raise ValueError(

@@ -201,6 +201,39 @@ class TestScatteringFactorCacheKey:
             assert np.array_equal(got.array, reference.array)
 
     @devices
+    def test_second_cell_is_not_served_the_first_cells_arrays(self, device):
+        # Same gpts and sampling, different angle: only the cell tells the two
+        # reciprocal metrics apart. One integrator serves both, and each result
+        # must be what a fresh integrator gives (and the two must differ).
+        gpts, sampling = (24, 20), (0.2, 0.2)
+        cells = [
+            np.array([[4.8, 0.0], [4.0 * np.cos(angle), 4.0 * np.sin(angle)]])
+            for angle in np.deg2rad((60.0, 80.0))
+        ]
+        shared = ScatteringFactorProjectionIntegrals()
+
+        for getter in (
+            lambda integrator, cell: integrator.get_scattering_factor(
+                "Si", gpts, sampling, device, cell=cell
+            ),
+            lambda integrator, cell: integrator._get_sinc(
+                gpts,
+                sampling,
+                device,
+                like=get_array_module(device).zeros(1),
+                cell=cell,
+            ),
+        ):
+            served = [asnumpy(getter(shared, cell)) for cell in cells]
+            fresh = [
+                asnumpy(getter(ScatteringFactorProjectionIntegrals(), cell))
+                for cell in cells
+            ]
+            for got, expected in zip(served, fresh):
+                np.testing.assert_array_equal(got, expected)
+            assert not np.allclose(served[0], served[1], rtol=1e-3)
+
+    @devices
     def test_array_lands_on_the_requested_device(self, device):
         integrator = ScatteringFactorProjectionIntegrals()
         # Warm the cache on the cpu first: the array served for ``device``
@@ -249,9 +282,9 @@ class TestScatteringFactorCacheKey:
         recomputations: dict = collections.Counter()
         original = integrator._calculate_scattering_factor_on_device
 
-        def counting(symbol, gpts, sampling, device_key):
+        def counting(symbol, gpts, sampling, device_key, cell=None):
             recomputations[tuple(gpts)] += 1
-            return original(symbol, gpts, sampling, device_key)
+            return original(symbol, gpts, sampling, device_key, cell=cell)
 
         integrator._calculate_scattering_factor_on_device = counting
 
@@ -497,7 +530,7 @@ class TestSincIsBuiltOncePerGrid:
         monkeypatch.setattr(
             ScatteringFactorProjectionIntegrals,
             "_get_sinc",
-            lambda self, gpts, sampling, device, like: counting_sinc(
+            lambda self, gpts, sampling, device, like, cell=None: counting_sinc(
                 gpts, sampling, device
             ),
         )

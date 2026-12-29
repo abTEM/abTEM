@@ -370,6 +370,13 @@ def calculate_cbed_patterns(
     if not isinstance(probe, Probe):
         raise TypeError(f"probe must be a Probe, not {type(probe).__name__}")
     probe.grid.check_is_defined()
+    if not probe.grid.is_orthogonal:
+        raise NotImplementedError(
+            "Bloch-wave CBED patterns are not implemented for a probe on a skewed "
+            "(non-orthogonal) in-plane cell: the plane waves of the probe would be "
+            "placed on the Cartesian axes. Use a probe on an orthogonal cell "
+            "(`non_orthogonal=False` on the potential, or an orthogonalised cell)."
+        )
     if pbar is None:
         pbar = config.get("diagnostics.task_progress", False)
 

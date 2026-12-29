@@ -12,7 +12,7 @@ from matplotlib.colors import LogNorm
 
 from abtem.core.axes import OrdinalAxis, RealSpaceAxis
 from abtem.measurements import Images, RealSpaceLineProfiles
-from abtem.visualize.artists import get_extent
+from abtem.visualize.artists import DomainColoringArtist, ImageArtist, get_extent
 
 
 @pytest.fixture(autouse=True)
@@ -212,3 +212,45 @@ def test_show_atoms_refuses_a_plane_that_is_not_a_string_of_axes():
 
     with pytest.raises(ValueError, match="string of axes"):
         show_atoms(ase.build.bulk("Si", cubic=True), plane=(45.0, 45.0))
+
+
+def _parallelogram_limits(cell, gpts, sampling):
+    """The x and y limits of the pixel-edge parallelogram: the lattice vectors are
+    spanned from half a pixel before the first pixel centre to half a pixel before
+    the end of the cell."""
+    cell = np.asarray(cell, dtype=float)
+    hats = cell / np.linalg.norm(cell, axis=1, keepdims=True)
+    u = np.array([-0.5, gpts[0] - 0.5]) * sampling[0]
+    v = np.array([-0.5, gpts[1] - 0.5]) * sampling[1]
+    corners = np.array(
+        [ui * hats[0] + vi * hats[1] for ui in u for vi in v]
+    )
+    return (
+        (corners[:, 0].min(), corners[:, 0].max()),
+        (corners[:, 1].min(), corners[:, 1].max()),
+    )
+
+
+@pytest.mark.parametrize("complex_", [False, True])
+def test_a_skewed_image_is_drawn_as_a_parallelogram(complex_):
+    cell = np.array(
+        [[7.0, 0.0], [11.0 * np.cos(np.deg2rad(70)), 11.0 * np.sin(np.deg2rad(70))]]
+    )
+    gpts = (14, 11)
+    sampling = tuple(np.linalg.norm(cell, axis=1) / np.array(gpts))
+    rng = np.random.default_rng(0)
+    array = rng.random(gpts) + 1.0
+    if complex_:
+        array = array * np.exp(1j * rng.uniform(-3, 3, gpts))
+    images = Images(array, sampling=sampling, metadata={"cell": tuple(map(tuple, cell))})
+
+    visualization = images.show()
+    artist = visualization.artists.ravel()[0]
+    axes = np.asarray(visualization.axes).ravel()[0]
+    assert isinstance(artist, DomainColoringArtist if complex_ else ImageArtist)
+
+    xlim, ylim = _parallelogram_limits(cell, gpts, sampling)
+    np.testing.assert_allclose(axes.get_xlim(), xlim, atol=1e-6)
+    np.testing.assert_allclose(axes.get_ylim(), ylim, atol=1e-6)
+    np.testing.assert_allclose(artist.get_xlim(), xlim, atol=1e-6)
+    np.testing.assert_allclose(artist.get_ylim(), ylim, atol=1e-6)

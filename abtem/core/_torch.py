@@ -1380,6 +1380,19 @@ def iscomplexobj(x) -> bool:
     return np.iscomplexobj(tensor)
 
 
+def result_type(*arrays_and_dtypes):
+    """``numpy.result_type`` -- a dtype question, answered without the device.
+
+    Tensors are read as their NumPy dtype, so promotion follows NumPy exactly.
+    """
+    return np.result_type(
+        *(
+            to_numpy_dtype(x.dtype) if isinstance(x, torch.Tensor) else x
+            for x in map(_unwrap, arrays_and_dtypes)
+        )
+    )
+
+
 @_serialized
 def roll(x, shift, axis=None):
     """``numpy.roll``, whose ``shift``/``axis`` torch spells ``shifts``/``dims``."""
@@ -1605,6 +1618,7 @@ class _TorchNumpyNamespace:
     ceil = staticmethod(_elementwise("ceil"))
     isclose = staticmethod(isclose)
     iscomplexobj = staticmethod(iscomplexobj)
+    result_type = staticmethod(result_type)
     round = staticmethod(round)
     rint = staticmethod(_elementwise("round"))
     conjugate = staticmethod(_elementwise("conj"))
@@ -1698,6 +1712,7 @@ _ARRAY_FUNCTIONS.update(
         np.angle: torch_numpy.angle,
         np.round: torch_numpy.round,
         np.iscomplexobj: iscomplexobj,
+        np.result_type: result_type,
         np.isfinite: _elementwise("isfinite"),
         np.isnan: _elementwise("isnan"),
         np.isinf: _elementwise("isinf"),
