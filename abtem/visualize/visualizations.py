@@ -266,7 +266,7 @@ class Visualization:
 
         self._complex_conversion = convert_complex
 
-        self._autoscale = config.get("visualize.autoscale", False)
+        self._autoscale = config._get_flag("visualize.autoscale")
         self._column_titles = []
         self._row_titles = []
         self._panel_labels = []

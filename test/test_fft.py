@@ -1160,3 +1160,61 @@ def test_metal_and_emulated_warnings_warn_once_per_grid():
         _warn_slow_metal_fft_size((4, 200, 200))
         warn_if_slow_emulated_fft((360, 360))
         warn_if_slow_emulated_fft((7, 7))
+
+
+@pytest.mark.parametrize("value", ["numpy", "NumPy", "fftw", "FFTW"])
+def test_the_fft_configuration_names_a_library_in_any_case(value):
+    """Device-independent: the configuration 'fft' chooses the CPU library."""
+    from abtem.core import config
+    from abtem.core.fft import fft2
+
+    x = np.random.default_rng(0).standard_normal((2, 8, 12)).astype(np.complex64)
+    with config.set({"fft": value}), warnings.catch_warnings():
+        warnings.simplefilter("error")
+        expected = np.fft.fft2(x)
+        scale = np.abs(expected).max()
+        np.testing.assert_allclose(fft2(x), expected, rtol=0, atol=1e-5 * scale)
+
+
+@pytest.mark.parametrize("value", [None, 1, "", "fftw3", np.array([1, 0])], ids=repr)
+@pytest.mark.parametrize("lazy", [False, True], ids=["eager", "lazy"])
+def test_an_invalid_fft_configuration_uses_fftw_with_a_warning(value, lazy):
+    """Device-independent: the configuration 'fft' chooses the CPU library. It is
+    read in every FFT, so an invalid value must not end a computation."""
+    import dask.array as da
+
+    from abtem.core import config
+    from abtem.core.fft import fft2
+
+    x = np.random.default_rng(0).standard_normal((2, 8, 12)).astype(np.complex64)
+    _warned_slow_fft_shapes.clear()
+    with config.set({"fft": value}):
+        with pytest.warns(UserWarning, match="configuration 'fft'") as record:
+            if lazy:
+                result = fft2(da.from_array(x, chunks=(1, -1, -1)))
+                result = result.compute(scheduler="synchronous")
+            else:
+                result = fft2(x)
+    assert repr(value) in str(record[0].message)
+    expected = np.fft.fft2(x)
+    scale = np.abs(expected).max()
+    np.testing.assert_allclose(result, expected, rtol=0, atol=1e-5 * scale)
+
+
+def test_an_invalid_fft_configuration_warns_once_per_value():
+    """Device-independent: the configuration 'fft' is read in each FFT of a NumPy
+    array, so the warning must not repeat with each one."""
+    from abtem.core import config
+    from abtem.core.fft import fft2
+
+    x = np.random.default_rng(0).standard_normal((2, 8, 12)).astype(np.complex64)
+    _warned_slow_fft_shapes.clear()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for value in ["fftw3", "fftw3", "fftw4", [1], [1]]:
+            with config.set({"fft": value}):
+                fft2(x)
+                fft2(x)
+    named = [str(w.message) for w in caught if "configuration 'fft'" in str(w.message)]
+    assert len(named) == 3
+    assert [repr(v) in m for v, m in zip(["fftw3", "fftw4", [1]], named)] == [True] * 3

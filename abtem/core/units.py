@@ -72,7 +72,7 @@ def format_units(units: Optional[str], use_tex: Optional[bool] = None) -> str:
     if units is None:
         return ""
 
-    use_tex = config.get("visualize.use_tex", False) if use_tex is None else use_tex
+    use_tex = config._get_flag("visualize.use_tex") if use_tex is None else use_tex
 
     if use_tex:
         try:

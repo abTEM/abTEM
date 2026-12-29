@@ -2659,6 +2659,7 @@ def prism_transition_potential_scan(
 
 
 def _check_beam_basis_options(
+    s_matrix,
     double_channel,
     partitions_s1=None,
     partitions_s2=None,
@@ -2666,12 +2667,21 @@ def _check_beam_basis_options(
     collection_angle=None,
     focal_backprop=None,
 ):
-    """Refuse BiP-PRISM options that would have no effect.
+    """Refuse an S-matrix the beam-basis reduction cannot reduce, and BiP-PRISM
+    options that would have no effect.
 
-    An ignored option lets a user believe they ran BiP-PRISM when they did not,
-    so each one raises instead.
+    The reduction needs an S-matrix whose ``downsampled_gpts`` equal its ``gpts``.
+    An ignored option lets a user believe they ran BiP-PRISM when they did not, so
+    each one raises instead.
     """
     from abtem.prism._bipartite import focal_backprop_distance
+
+    if s_matrix.downsampled_gpts != s_matrix.gpts:
+        raise NotImplementedError(
+            "PRISM-EELS beam-basis does not support a downsampled S-matrix "
+            f"(downsampled_gpts {s_matrix.downsampled_gpts} != gpts "
+            f"{s_matrix.gpts}); create the SMatrix with downsample=False."
+        )
 
     for name, value in (("partitions_s1", partitions_s1),
                         ("partitions_s2", partitions_s2)):
@@ -2921,7 +2931,8 @@ def prism_transition_potential_scan_beam_basis(
     Parameters
     ----------
     s_matrix : SMatrix
-        S-matrix specification (any ``interpolation``).
+        S-matrix specification (any ``interpolation``), not downsampled
+        (``downsample=False``).
     transition_potentials : BaseTransitionPotential
         Atomic transition potential.
     scan : BaseScan or tuple
@@ -3013,8 +3024,13 @@ def prism_transition_potential_scan_beam_basis(
     from abtem.waves import Waves
 
     _check_beam_basis_options(
-        double_channel, partitions_s1, partitions_s2, n_angular,
-        collection_angle, focal_backprop,
+        s_matrix,
+        double_channel,
+        partitions_s1,
+        partitions_s2,
+        n_angular,
+        collection_angle,
+        focal_backprop,
     )
 
     # Select the S1 parents first, so that the setup builds only their columns.
@@ -3054,12 +3070,6 @@ def prism_transition_potential_scan_beam_basis(
     coefficients = ctx.coefficients
     full_sampling = ctx.full_sampling
     full_sampling_arr = ctx.full_sampling_arr
-
-    if s_matrix.downsampled_gpts != gpts:
-        raise NotImplementedError(
-            "PRISM-EELS beam-basis does not yet support downsample "
-            "(s_matrix.downsampled_gpts != s_matrix.gpts)."
-        )
 
     # One configuration per call: SMatrix.transition_potential_scan hands each
     # configuration over as a sub-potential with length-1 ensemble axes. A

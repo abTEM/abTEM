@@ -752,6 +752,149 @@ def test_reduce_multislices_max_batch_multislice_plane_waves_at_a_time(
 
 
 @devices
+@pytest.mark.parametrize("upsample", [False, True], ids=["PRISM", "C-PRISM"])
+@pytest.mark.parametrize(
+    "lazy, disable_s_matrix_chunks",
+    [(False, "auto"), (True, False), (True, True)],
+    ids=["eager", "lazy", "lazy, one task per S-matrix"],
+)
+def test_reduce_reduces_max_batch_reduction_positions_at_a_time(
+    device, lazy, disable_s_matrix_chunks, upsample, monkeypatch
+):
+    # 6 positions in batches of 2, so that the automatic batch (all 6) and an
+    # honoured one differ. The oracle is the multislice of the same probe; C-PRISM
+    # (interpolation 2) is not equal to it, so only its batches are checked.
+    import ase.build
+
+    import abtem
+    from abtem.prism.s_matrix import SMatrixArray
+
+    batches = []
+    batch_reduce = SMatrixArray._batch_reduce_to_measurements
+
+    def recording(self, scan, ctf, detectors, max_batch_reduction, *args, **kwargs):
+        batches.append(max_batch_reduction)
+        return batch_reduce(
+            self, scan, ctf, detectors, max_batch_reduction, *args, **kwargs
+        )
+
+    monkeypatch.setattr(SMatrixArray, "_batch_reduce_to_measurements", recording)
+
+    potential = abtem.Potential(
+        ase.build.bulk("Si", cubic=True),
+        gpts=(16, 20),
+        slice_thickness=2,
+        device=device,
+    )
+    s_matrix = abtem.SMatrix(
+        potential=potential,
+        energy=100e3,
+        semiangle_cutoff=10,
+        interpolation=2 if upsample else 1,
+        upsample=upsample,
+        device=device,
+    )
+    scan = abtem.GridScan(gpts=(2, 3))
+    detector = abtem.AnnularDetector(0, 20)
+
+    measurement = s_matrix.reduce(
+        scan=scan,
+        detectors=detector,
+        max_batch_reduction=2,
+        lazy=lazy,
+        disable_s_matrix_chunks=disable_s_matrix_chunks,
+    )
+    if lazy:
+        measurement = measurement.compute(progress_bar=False)
+
+    assert batches == [2]
+    if not upsample:
+        probe = abtem.Probe(energy=100e3, semiangle_cutoff=10, device=device)
+        expected = to_host_array(
+            probe.scan(potential, scan, detector, lazy=False).array
+        )
+        np.testing.assert_allclose(
+            to_host_array(measurement.array), expected, atol=1e-5
+        )
+
+
+@devices
+def test_a_compressed_s_matrix_reads_task_progress_as_a_switch(device):
+    import ase.build
+
+    import abtem
+
+    potential = abtem.Potential(
+        ase.build.bulk("Si", cubic=True),
+        gpts=(16, 20),
+        slice_thickness=2,
+        device=device,
+    )
+    s_matrix = abtem.SMatrix(
+        potential=potential,
+        energy=100e3,
+        semiangle_cutoff=10,
+        interpolation=2,
+        upsample=True,
+        device=device,
+    ).build(lazy=False)
+    assert type(s_matrix).__name__ == "CompressedSMatrixArray"
+    with abtem.config.set({"diagnostics.task_progress": "off"}):
+        with pytest.warns(
+            UserWarning, match="configuration 'diagnostics.task_progress'"
+        ):
+            s_matrix.reduce(
+                scan=abtem.GridScan(gpts=(2, 3)),
+                detectors=abtem.AnnularDetector(0, 20),
+                method="modes",
+            )
+
+
+@devices
+@pytest.mark.parametrize("value", [0, "x", 1.5, None], ids=repr)
+@pytest.mark.parametrize(
+    "lazy, disable_s_matrix_chunks",
+    [(False, "auto"), (True, True)],
+    ids=["eager", "lazy, one task per S-matrix"],
+)
+def test_reduce_refuses_an_invalid_max_batch_reduction_as_the_chunked_path_does(
+    device, lazy, disable_s_matrix_chunks, value
+):
+    import ase.build
+
+    import abtem
+
+    potential = abtem.Potential(
+        ase.build.bulk("Si", cubic=True),
+        gpts=(16, 20),
+        slice_thickness=2,
+        device=device,
+    )
+    s_matrix = abtem.SMatrix(
+        potential=potential,
+        energy=100e3,
+        semiangle_cutoff=10,
+        interpolation=1,
+        device=device,
+    )
+    kwargs = dict(
+        scan=abtem.GridScan(gpts=(2, 3)),
+        detectors=abtem.AnnularDetector(0, 20),
+        max_batch_reduction=value,
+    )
+    with pytest.raises(Exception) as chunked:
+        s_matrix.reduce(lazy=True, disable_s_matrix_chunks=False, **kwargs).compute(
+            progress_bar=False
+        )
+    with pytest.raises(chunked.type):
+        measurement = s_matrix.reduce(
+            lazy=lazy, disable_s_matrix_chunks=disable_s_matrix_chunks, **kwargs
+        )
+        if lazy:
+            measurement.compute(progress_bar=False)
+
+
+@devices
 def test_a_small_max_batch_multislice_builds_each_reseeded_pool_once(
     device, monkeypatch
 ):

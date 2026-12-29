@@ -529,6 +529,11 @@ def get_dtype(complex: bool = False) -> np.dtype:
     ----------
     complex : bool, optional
         If True, return a complex dtype. Defaults to False.
+
+    Raises
+    ------
+    ValueError
+        If the configuration 'precision' is neither 'float32' nor 'float64'.
     """
     dtype = config.get("precision")
 
@@ -541,7 +546,9 @@ def get_dtype(complex: bool = False) -> np.dtype:
     elif dtype == "float64":
         dtype = np.float64
     else:
-        raise RuntimeError(f"Invalid dtype: {dtype}")
+        raise ValueError(
+            f"configuration 'precision' must be 'float32' or 'float64', got {dtype!r}"
+        )
 
     return dtype
 

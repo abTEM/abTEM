@@ -19,7 +19,7 @@ from abtem.core.utils import safe_equality
 
 
 def format_label(axes: AxisMetadata, units: Optional[str] = None) -> str:
-    if axes.tex_label is not None and config.get("visualize.use_tex", False):
+    if axes.tex_label is not None and config._get_flag("visualize.use_tex"):
         label = axes.tex_label
     else:
         label = axes.label
@@ -58,7 +58,7 @@ def format_value(
         else:
             float_value = value
 
-        if config.get("visualize.use_tex", False):
+        if config._get_flag("visualize.use_tex"):
             return f"${latex_float(float_value, formatting)}$"
         else:
             return f"{float_value:>{formatting}}"
@@ -84,7 +84,7 @@ def format_title(
 
     units = validate_units(units, axes.units)
 
-    use_tex = config.get("visualize.use_tex", False)
+    use_tex = config._get_flag("visualize.use_tex")
 
     if include_label and use_tex and (axes.tex_label is not None):
         label = f"{axes.tex_label} = "

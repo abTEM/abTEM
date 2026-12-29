@@ -14,6 +14,7 @@ import textwrap
 import warnings
 
 import dask.config
+import numpy as np
 import pytest
 
 from abtem.core import config
@@ -405,3 +406,136 @@ def test_config_file_is_read_at_import(tmp_path):
     )
 
     assert result.stdout.strip() == "gpu"
+
+
+def _flag_is_on(key):
+    """Whether the switch `key` is on, read where abTEM reads it, and the warnings
+    that name the key."""
+    import contextlib
+
+    import matplotlib.pyplot as plt
+
+    import abtem
+    from abtem.array import _get_progress_bar, validate_lazy
+    from abtem.core.axes import LinearAxis
+    from abtem.core.backend import emulates_float64
+    from abtem.core.diagnostics import TqdmWrapper
+    from abtem.core.fft import get_fftw_object
+    from abtem.core.grid import Grid
+    from abtem.visualize.widgets import slider_from_axes_metadata
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        if key == "dask.lazy":
+            on = validate_lazy(None)
+        elif key == "diagnostics.progress_bar":
+            on = not isinstance(_get_progress_bar(), contextlib.nullcontext)
+        elif key == "diagnostics.task_progress":
+            on = TqdmWrapper(total=1, disable=True)._pbar is not None
+        elif key == "torch.emulate-float64":
+            with config.set({"precision": "float64"}):
+                on = emulates_float64("cpu")
+        elif key == "warnings.overspecified-grid":
+            Grid(extent=4, gpts=10, sampling=0.5)
+            on = any("Overspecified grid" in str(w.message) for w in caught)
+        elif key == "fftw.allow_fallback":
+            # a layout no earlier FFT has made wisdom for
+            array = np.zeros((5, 6, 7), dtype=np.complex64)
+            try:
+                get_fftw_object(array, "fft2", allow_new_wisdom=False)
+                on = True
+            except RuntimeError:
+                on = False
+        elif key == "visualize.use_tex":
+            axis = LinearAxis(label="x", units=None, tex_label="$x$")
+            on = axis.format_label() == "$x$"
+        elif key == "visualize.continuous_update":
+            slider = slider_from_axes_metadata(LinearAxis(label="x"), 3)
+            on = slider.continuous_update
+        elif key == "visualize.autoscale":
+            visualization = abtem.Images(np.ones((4, 4)), sampling=0.1).show()
+            on = visualization.autoscale
+            plt.close("all")
+    named = [w for w in caught if f"configuration '{key}'" in str(w.message)]
+    return on, named
+
+
+_FLAG_DEFAULTS = {
+    "dask.lazy": True,
+    "diagnostics.progress_bar": True,
+    "diagnostics.task_progress": False,
+    "torch.emulate-float64": False,
+    "warnings.overspecified-grid": True,
+    "fftw.allow_fallback": True,
+    "visualize.use_tex": True,
+    "visualize.continuous_update": False,
+    "visualize.autoscale": False,
+}
+
+
+# The full table of values on one key, then each other key once as the value of a
+# valid and of an invalid setting, read where abTEM reads it.
+_VALID_FLAGS = [
+    ("dask.lazy", value, expected)
+    for value, expected in [(True, True), (1, True), (False, False), (0, False)]
+    + [(None, False), ("true", True), ("TRUE", True), ("False", False)]
+    + [(np.True_, True), (np.int64(1), True), (np.bool_(False), False)]
+    + [(np.int8(0), False)]
+] + [
+    (key, value, expected)
+    for key, default in _FLAG_DEFAULTS.items()
+    if key != "dask.lazy"
+    for value, expected in [(not default, not default), (None, False)]
+    + [("false", False), ("True", True)]
+]
+# Floats and arrays are no switch values, and an array must not raise.
+_INVALID_FLAGS = [
+    ("dask.lazy", value)
+    for value in ("off", "1", [0], 1.0, 0.0, 2, -1, np.array([1, 0]), np.float64(1))
+] + [(key, "off") for key in _FLAG_DEFAULTS if key != "dask.lazy"]
+_INVALID_FLAGS += [("diagnostics.progress_bar", np.array([1, 0]))]
+
+
+@pytest.mark.parametrize("key, value, expected", _VALID_FLAGS, ids=repr)
+def test_a_switch_is_on_for_true_or_1_and_off_for_false_0_or_null(key, value, expected):
+    with config.set({key: value}):
+        on, named = _flag_is_on(key)
+    assert bool(on) is expected
+    assert named == []
+
+
+@pytest.mark.parametrize("key, value", _INVALID_FLAGS, ids=repr)
+def test_any_other_value_of_a_switch_gives_its_default_with_a_warning(key, value):
+    with config.set({key: value}):
+        on, named = _flag_is_on(key)
+    assert bool(on) is _FLAG_DEFAULTS[key]
+    assert len(named) == 1
+    assert repr(value) in str(named[0].message)
+    # attributed to the code that reads the switch, which is not abTEM's
+    assert named[0].filename == __file__
+
+
+@pytest.mark.parametrize(
+    "key, section",
+    [
+        ("dask.lazy", {"dask": {"chunk-size": "64 MB"}}),
+        ("diagnostics.progress_bar", {"diagnostics": {"task_progress": False}}),
+        ("diagnostics.task_progress", {"diagnostics": {"progress_bar": False}}),
+        ("visualize.use_tex", {"visualize": {"cmap": "gray"}}),
+        ("visualize.continuous_update", {"visualize": {}}),
+    ],
+    ids=[
+        "dask.lazy",
+        "diagnostics.progress_bar",
+        "diagnostics.task_progress",
+        "visualize.use_tex",
+        "visualize.continuous_update",
+    ],
+)
+def test_a_switch_missing_from_a_replaced_section_takes_its_default_silently(
+    key, section
+):
+    with config.set(section):
+        on, named = _flag_is_on(key)
+    assert bool(on) is _FLAG_DEFAULTS[key]
+    assert named == []
