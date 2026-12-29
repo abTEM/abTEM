@@ -18,6 +18,7 @@ onto itself.
 import ase
 import numpy as np
 import pytest
+from ase import units
 from utils import gpu, to_host_array
 
 import abtem
@@ -733,3 +734,78 @@ def test_the_fresnel_names_are_deprecated_names_of_the_free_space_ones():
 
     with pytest.raises(AttributeError, match="no attribute 'NoSuchName'"):
         multislice.NoSuchName  # noqa: B018
+
+
+# ---------------------------------------------------------------------------
+# Scattering by one atom: the Born cross section
+# ---------------------------------------------------------------------------
+
+
+def _hydrogen_scattering_factor(q):
+    """The electron scattering factor of a hydrogen atom [Å], q in 1/Å.
+
+    The Mott-Bethe formula with the exact form factor of the 1s density,
+    1 / (1 + (pi a0 q)^2)^2. It has no fitted number, and tends to Rutherford
+    scattering at large q.
+    """
+    form_factor = 1 / (1 + (np.pi * units.Bohr * q) ** 2) ** 2
+    return (1 - form_factor) / (2 * np.pi**2 * units.Bohr * q**2)
+
+
+@devices
+@pytest.mark.parametrize("projection", ["infinite", "finite"])
+@pytest.mark.parametrize(
+    "offset",
+    [(0.0, 0.0), (0.5, 0.0), (0.5, 0.5)],
+    ids=["on a pixel", "between two", "between four"],
+)
+def test_a_hydrogen_atom_scatters_with_its_born_cross_section(
+    offset, projection, device
+):
+    """The 50-90 mrad signal of a plane wave through one hydrogen atom.
+
+    Oracle: in the Born approximation, which holds for hydrogen to far better than
+    the tolerance, reflection q has the intensity (gamma lambda f(q) / A)^2 of a
+    beam of unit intensity, A being the area of the cell. It has no dependence on
+    where the atom is, so it also holds for an atom between pixels: there the
+    infinite projection of abTEM 1.1.0 was 11 % and 21 % low, and the finite one was
+    5 % to 17 % low wherever the atom was (abTEM#747).
+
+    The signal is within 1.1e-4 of the oracle in single and double precision, most
+    of which is the potential parametrization, a fit; the tolerance is 1e-3.
+    """
+    energy, (inner, outer) = 80e3, (50.0, 90.0)
+    extent, gpts, thickness = (8.0, 7.0), (80, 70), 4.0
+
+    sampling = np.array(extent) / gpts
+    position = (np.array(gpts) // 2 + offset) * sampling
+    atom = ase.Atoms(
+        "H", positions=[(*position, thickness / 2)], cell=(*extent, thickness), pbc=True
+    )
+    potential = abtem.Potential(
+        atom,
+        gpts=gpts,
+        slice_thickness=thickness,
+        projection=projection,
+        device=device,
+    )
+    signal = (
+        abtem.PlaneWave(energy=energy, device=device)
+        .multislice(potential, detectors=abtem.AnnularDetector(inner, outer))
+        .compute()
+    )
+
+    wavelength = energy2wavelength(energy)
+    gamma = 1 + energy * units._e / (units._me * units._c**2)
+    q = np.hypot(
+        np.fft.fftfreq(gpts[0], sampling[0])[:, None],
+        np.fft.fftfreq(gpts[1], sampling[1])[None],
+    )
+    # no reflection is close enough to an edge for rounding to decide its side
+    angles = q * wavelength * 1e3
+    assert np.abs(angles[..., None] - (inner, outer)).min() > 1e-3
+    q = q[(angles > inner) & (angles < outer)]
+    born = (gamma * wavelength * _hydrogen_scattering_factor(q)) ** 2
+    expected = born.sum() / np.prod(extent) ** 2
+
+    np.testing.assert_allclose(to_host_array(signal.array), expected, rtol=1e-3)
