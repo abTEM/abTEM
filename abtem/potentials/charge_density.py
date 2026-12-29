@@ -19,9 +19,19 @@ from abtem.core.constants import eps0
 from abtem.core.ensemble import _wrap_with_array
 from abtem.core.fft import fft_crop
 from abtem.core.utils import get_dtype, itemset, safe_ceiling_int
-from abtem.inelastic.phonons import SOURCE_INDEX, AtomsEnsemble, DummyFrozenPhonons
+from abtem.inelastic.phonons import (
+    SOURCE_INDEX,
+    AtomsEnsemble,
+    DummyFrozenPhonons,
+    FrozenPhonons,
+)
 from abtem.parametrizations import EwaldParametrization
-from abtem.potentials.iam import Potential, PotentialArray, _PotentialBuilder
+from abtem.potentials.iam import (
+    Potential,
+    PotentialArray,
+    _PotentialBuilder,
+    _refuse_static_adp,
+)
 
 
 def _spatial_frequencies_orthorhombic(shape, cell: Cell):
@@ -414,6 +424,13 @@ class ChargeDensityPotential(_PotentialBuilder):
             self._frozen_phonons = DummyFrozenPhonons(atoms)
         else:
             raise RuntimeError()
+
+        _refuse_static_adp(
+            self._frozen_phonons,
+            "ChargeDensityPotential",
+            "the electron density",
+            "abtem.adp.set_adp(atoms, None)",
+        )
 
         self._charge_density = charge_density.astype(get_dtype(complex=False))
         self._repetitions = repetitions

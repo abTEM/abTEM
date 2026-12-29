@@ -19,6 +19,14 @@ from ase.data import chemical_symbols
 from scipy.cluster.hierarchy import fcluster, linkage  # type: ignore
 from scipy.spatial.distance import pdist  # type: ignore
 
+from abtem.adp import (
+    _cartesian_adp,
+    _record_adp_frame,
+    _resolve_adp_frame,
+    _store_adp,
+    _transform_adp_array,
+    adp_kinds,
+)
 from abtem.core.utils import get_dtype, is_scalar, label_to_index
 
 axis_mapping = {"x": (1.0, 0.0, 0.0), "y": (0.0, 1.0, 0.0), "z": (0.0, 0.0, 1.0)}
@@ -207,6 +215,17 @@ def _rotate_pseudovector_arrays(atoms: Atoms, linear_map: np.ndarray) -> None:
         atoms.set_array(name, (vectors @ rotation).astype(vectors.dtype))
 
 
+def _transform_per_atom_arrays(atoms: Atoms, linear_map: np.ndarray) -> None:
+    """
+    Transform the per-atom arrays of `atoms` that depend on the frame in place with
+    the linear map applied to their positions (a 3x3 matrix acting on row vectors):
+    the pseudovectors, such as magnetic moments (see `_rotate_pseudovector_arrays`),
+    and the ADP tensors (see `abtem.adp.transform_adp`).
+    """
+    _rotate_pseudovector_arrays(atoms, linear_map)
+    _transform_adp_array(atoms, linear_map)
+
+
 def is_cell_hexagonal(atoms: Atoms | Cell) -> bool:
     """
     Check whether the cell of given atoms is hexagonal.
@@ -321,7 +340,8 @@ def standardize_cell(atoms: Atoms, tol: float = 1e-12) -> Atoms:
 def _standardize_cell(atoms: Atoms, tol: float = 1e-12) -> tuple[Atoms, np.ndarray]:
     """`standardize_cell`, also returning the rotation it applies to the
     positions, as a 3x3 matrix acting on row vectors."""
-    atoms = atoms.copy()
+    # apply a rotation of the cell made outside abTEM to the ADP tensors first
+    atoms = _resolve_adp_frame(atoms).copy()
 
     cell = np.array(atoms.cell)
 
@@ -333,6 +353,8 @@ def _standardize_cell(atoms: Atoms, tol: float = 1e-12) -> tuple[Atoms, np.ndarr
     if np.all(np.sum(np.abs(atoms.cell) < 1e-6, axis=0) == 2):
         new_order = np.argmax(np.abs(cell), axis=0)
         atoms.set_cell(np.diag(np.abs(cell[new_order])))
+        # the lattice vectors are relabelled, the atoms are not moved
+        _record_adp_frame(atoms)
 
         atoms.pbc = True
         atoms.wrap()
@@ -356,12 +378,13 @@ def _standardize_cell(atoms: Atoms, tol: float = 1e-12) -> tuple[Atoms, np.ndarr
         unit_vectors = Atoms(positions=np.eye(3))
         unit_vectors.rotate(-r, "z")
         rotation = unit_vectors.positions
-        _rotate_pseudovector_arrays(atoms, rotation)
+        _transform_per_atom_arrays(atoms, rotation)
 
     if not np.all(atoms.cell.lengths() == np.abs(np.diag(atoms.cell))):
         raise RuntimeError("Cell has non-orthogonal lattice vectors.")
 
     atoms.set_cell(np.diag(np.abs(atoms.get_cell())))
+    _record_adp_frame(atoms)
 
     atoms.pbc = True
     atoms.wrap()
@@ -574,7 +597,7 @@ def merge_close_atoms(atoms: Atoms, tol: float = 1e-7) -> Atoms:
         Atoms to merge.
     tol : float
         Atoms closer to each other than this value are merged if they have identical
-        atomic numbers.
+        atomic numbers and ADP tensors (see `abtem.adp`).
 
     Returns
     -------
@@ -587,27 +610,38 @@ def merge_close_atoms(atoms: Atoms, tol: float = 1e-7) -> Atoms:
     atoms = wrap_with_tolerance(atoms)
 
     new_points = np.zeros_like(atoms.positions)
-    new_numbers = np.zeros_like(atoms.numbers)
+    # the first of the merged atoms, which the others share their kind with
+    sources = np.zeros(len(atoms), dtype=int)
+
+    adp = _cartesian_adp(atoms)
+    kinds, kind_of_atom = adp_kinds(atoms.numbers, adp)
 
     k = 0
-    for unique in np.unique(atoms.numbers):
-        points = atoms.positions[atoms.numbers == unique]
-        clusters = fcluster(
-            linkage(pdist(points), method="complete"), tol, criterion="distance"
-        )
+    for kind in np.argsort(kinds[:, 0], kind="stable"):
+        members = np.where(kind_of_atom == kind)[0]
+        points = atoms.positions[members]
+        if len(points) == 1:
+            clusters = np.ones(1, dtype=int)
+        else:
+            clusters = fcluster(
+                linkage(pdist(points), method="complete"), tol, criterion="distance"
+            )
 
         i = 0
         for cluster in label_to_index(clusters):
             if len(cluster) > 0:
                 new_points[k + i] = np.mean(points[cluster], axis=0)
-                new_numbers[k + i] = unique
+                sources[k + i] = members[cluster[0]]
                 i += 1
 
         k += i
 
     new_atoms = Atoms(
-        positions=new_points[:k], numbers=new_numbers[:k], cell=atoms.cell
+        positions=new_points[:k], numbers=atoms.numbers[sources[:k]], cell=atoms.cell
     )
+    if adp is not None:
+        _store_adp(new_atoms, adp[sources[:k]])
+        _record_adp_frame(new_atoms)
 
     return new_atoms
 
@@ -748,7 +782,8 @@ def rotate_atoms(
     Atoms
         The rotated atoms object.
     """
-    atoms = atoms.copy()
+    # apply a rotation of the cell made outside abTEM to the ADP tensors first
+    atoms = _resolve_adp_frame(atoms).copy()
 
     if is_scalar(angles):
         padded_angles = (float(angles), 0.0, 0.0)
@@ -771,6 +806,7 @@ def rotate_atoms(
 
     atoms.positions[:] = np.dot(atoms.positions, R.T)
     atoms.cell[:] = np.dot(atoms.cell, R.T)
+    _transform_per_atom_arrays(atoms, R.T)
     return atoms
 
 
@@ -819,7 +855,8 @@ def _rotate_atoms_to_plane(
     if not isinstance(plane, str):
         raise NotImplementedError("plane must be given as a string, such as 'xz'.")
 
-    atoms = atoms.copy()
+    # apply a rotation of the cell made outside abTEM to the ADP tensors first
+    atoms = _resolve_adp_frame(atoms).copy()
     rotation = _plane_rotation(plane)
 
     # A reversed axis gives the cell a negative lattice vector and the atoms
@@ -827,7 +864,7 @@ def _rotate_atoms_to_plane(
     # and wraps the atoms back into the cell, which translates them by it.
     atoms.positions[:] = atoms.positions @ rotation
     atoms.cell[:] = np.array(atoms.cell) @ rotation
-    _rotate_pseudovector_arrays(atoms, rotation)
+    _transform_per_atom_arrays(atoms, rotation)
 
     atoms, standard_rotation = _standardize_cell(atoms)
 
@@ -851,8 +888,12 @@ def flip_atoms(atoms: Atoms, axis: int = 2) -> Atoms:
     atoms : ase.Atoms
         Inverted atoms.
     """
-    atoms = atoms.copy()
+    # apply a rotation of the cell made outside abTEM to the ADP tensors first
+    atoms = _resolve_adp_frame(atoms).copy()
     atoms.positions[:, axis] = atoms.cell[axis, axis] - atoms.positions[:, axis]
+    mirror = np.eye(3)
+    mirror[axis, axis] = -1.0
+    _transform_per_atom_arrays(atoms, mirror)
     return atoms
 
 
@@ -1313,7 +1354,8 @@ def orthogonalize_cell(
     # before `cut()` in the repeat-and-cut branch further down -- so copying
     # at only one of those call sites still leaves the others writing into
     # the caller's object.
-    atoms = atoms.copy()
+    # apply a rotation of the cell made outside abTEM to the ADP tensors first
+    atoms = _resolve_adp_frame(atoms).copy()
 
     cell = atoms.cell
     cell[np.abs(cell) < 1e-6] = 0.0
@@ -1359,7 +1401,7 @@ def orthogonalize_cell(
     if allow_transform:
         atoms.positions[:] = np.dot(atoms.positions, A)
         atoms.cell[:] = np.diag(box)
-        _rotate_pseudovector_arrays(atoms, A)
+        _transform_per_atom_arrays(atoms, A)
 
     # elif not np.allclose(A, np.eye(3)):
     #    raise RuntimeError()
@@ -1448,7 +1490,8 @@ def cut_cell(
     if isinstance(margin, SupportsFloat):
         margin = (float(margin), float(margin), float(margin))
 
-    atoms = atoms.copy()
+    # apply a rotation of the cell made outside abTEM to the ADP tensors first
+    atoms = _resolve_adp_frame(atoms).copy()
     if not np.all(np.isclose(origin, (0.0, 0.0, 0.0))):
         atoms.positions[:] = atoms.positions - origin
         atoms.wrap()
@@ -1524,6 +1567,8 @@ def cut_cell(
     new_atoms.extend(atoms_in_cell(missed, margin=margin))
 
     # new_atoms = wrap_with_tolerance(new_atoms)
+    # The box is a new cell in the same frame.
+    _record_adp_frame(new_atoms)
     return new_atoms
 
 
@@ -1721,13 +1766,22 @@ def _ball_lattice_points(
 def _finite_crystal_from_lattice_points(
     atoms: Atoms, points: np.ndarray, box: tuple[float, float, float]
 ) -> Atoms:
-    """Broadcast the atomic basis of `atoms` onto each of `points`. `box` is set
+    """Broadcast the atomic basis of `atoms`, with its per-atom arrays such as ADP
+    tensors and magnetic moments, onto each of `points`. `box` is set
     as the returned structure's cell -- not because the crystallite is actually
     periodic, but because downstream potential-building (e.g. `Potential`) uses
     the cell to size the simulation domain around the finite structure."""
+    # apply a rotation of the cell made outside abTEM to the ADP tensors first
+    atoms = _resolve_adp_frame(atoms)
     positions = (points[:, None] + atoms.positions[None]).reshape(-1, 3)
     numbers = np.tile(atoms.numbers, len(points))
-    return Atoms(numbers, positions=positions, cell=box, pbc=True)
+    crystal = Atoms(numbers, positions=positions, cell=box, pbc=True)
+    for name, array in atoms.arrays.items():
+        if name not in ("numbers", "positions"):
+            repeats = (len(points),) + (1,) * (array.ndim - 1)
+            crystal.set_array(name, np.tile(array, repeats))
+    _record_adp_frame(crystal)
+    return crystal
 
 
 def cut_disk(
@@ -2071,6 +2125,24 @@ def validate_per_atom_property(
         return atom_property_dict_to_atom_property_array(atoms, validated_props)
 
     return validated_props
+
+
+def _warn_if_per_axis_sigmas(anisotropic: bool, stacklevel: int = 3) -> None:
+    """Deprecate standard deviations given along the Cartesian axes for the
+    structure factors, where they have no crystallographic meaning in a skewed
+    cell. Frozen phonons keep them, as displacements along the axes of the atoms."""
+    if anisotropic:
+        warnings.warn(
+            "Standard deviations along the Cartesian axes, (sigma_x, sigma_y, "
+            "sigma_z), are deprecated for the structure factors: they have no "
+            "crystallographic meaning in a skewed cell. Give ADP tensors instead, "
+            "for example "
+            "abtem.adp.set_adp(atoms, {'Si': (u_xx, u_yy, u_zz)}, cartesian=True) "
+            "with u = sigma**2 [Å²], or crystallographic U^ij without "
+            "cartesian=True.",
+            FutureWarning,
+            stacklevel=stacklevel,
+        )
 
 
 def validate_sigmas(

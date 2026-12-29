@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import itertools
+import warnings
 from typing import Iterable, Literal, Optional, Sequence
 
 import numpy as np
@@ -8,6 +9,7 @@ from ase import Atoms
 from ase.cell import Cell
 from numba import njit  # type: ignore
 
+from abtem.adp import adp_kinds, resolve_adp
 from abtem.atoms import AtomProperties, validate_per_atom_property, validate_sigmas
 from abtem.core.backend import get_array_module
 from abtem.core.energy import energy2wavelength
@@ -652,18 +654,60 @@ def _wrap_scaled(positions: np.ndarray) -> np.ndarray:
     return positions
 
 
+def _renamed_thermal_sigma(
+    sigmas: Optional[AtomProperties], thermal_sigma: Optional[AtomProperties]
+) -> Optional[AtomProperties]:
+    """`sigmas`, or the value given by its deprecated name `thermal_sigma`."""
+    if thermal_sigma is None:
+        return sigmas
+    warnings.warn(
+        "`thermal_sigma` is deprecated; use `sigmas`, the standard deviation of the "
+        "atomic displacements [Å], or ADP tensors (see abtem.adp).",
+        FutureWarning,
+        stacklevel=3,
+    )
+    if sigmas is not None:
+        raise TypeError(
+            "Give `sigmas` or its deprecated name `thermal_sigma`, not both."
+        )
+    return thermal_sigma
+
+
+def _atoms_by_kind(
+    atoms: Atoms, adp: Optional[np.ndarray], occupancy: AtomProperties
+) -> Atoms:
+    """A copy of the atoms whose atomic numbers name their kind: element, ADP tensor
+    and occupancy. Symmetry found from positions and atomic numbers alone, such as
+    a lattice centering, holds for the structure factors only if it maps atoms onto
+    atoms of the same kind; per-atom tensors or occupancies can break it."""
+    occupancies = validate_per_atom_property(atoms, occupancy, return_array=True)
+    assert isinstance(occupancies, np.ndarray)  # Type narrowing for mypy
+    kinds, inverse = adp_kinds(atoms.numbers, adp, occupancies)
+    if len(kinds) == len(np.unique(atoms.numbers)):
+        return atoms
+    labelled = Atoms(
+        numbers=inverse + 1,
+        positions=atoms.positions,
+        cell=atoms.cell,
+        pbc=atoms.pbc,
+    )
+    return labelled
+
+
 def find_inversion_center(
     atoms: Atoms,
-    thermal_sigma: AtomProperties = 0.0,
+    sigmas: Optional[AtomProperties] = None,
     occupancy: AtomProperties = 1.0,
     tol: float = 1e-6,
+    thermal_sigma: Optional[AtomProperties] = None,
 ) -> Optional[np.ndarray]:
     """
     Find a center of inversion symmetry of a crystal.
 
     The crystal is centrosymmetric about t when inverting it through t, r -> 2t - r,
-    maps every atom onto a periodic image of an atom of the same species, thermal
-    displacement and occupancy, with coincident atoms counted. Its structure factors
+    maps every atom onto a periodic image of an atom of the same species, ADP tensor
+    and occupancy, with coincident atoms counted (an inversion leaves a tensor
+    unchanged). Its structure factors
     are then U(g) = exp(2 pi i g.t) times a real number, which makes the Bloch-wave
     eigenproblem real symmetric up to a diagonal phase. If t is a center, so is
     t + n / 2 for any lattice vector n; one of them is returned.
@@ -672,14 +716,17 @@ def find_inversion_center(
     ----------
     atoms : Atoms
         The crystal structure.
-    thermal_sigma : float, dict or sequence
-        The thermal displacements of the atoms, as for the structure factors.
+    sigmas : float, dict or sequence, optional
+        The standard deviations of the atomic displacements [Å], as for the structure
+        factors. If None (default), the ADP tensors the atoms carry are used, if any.
     occupancy : float, dict or sequence
         The occupancies of the atoms, as for the structure factors.
     tol : float
         The largest distance in scaled coordinates at which an inverted atom matches
         an atom. Small enough that the asymmetry it could hide is below the rounding
         of single precision.
+    thermal_sigma : float, dict or sequence, optional
+        Deprecated name of `sigmas`.
 
     Returns
     -------
@@ -688,19 +735,19 @@ def find_inversion_center(
     """
     from scipy.spatial import cKDTree  # type: ignore
 
+    sigmas = _renamed_thermal_sigma(sigmas, thermal_sigma)
+
     if len(atoms) == 0:
         return None
 
-    sigmas = validate_sigmas(atoms, thermal_sigma, return_array=True)[0]
+    if sigmas is not None:
+        sigmas = validate_sigmas(atoms, sigmas, return_array=True)[0]
+        assert isinstance(sigmas, np.ndarray)  # Type narrowing for mypy
     occupancies = validate_per_atom_property(atoms, occupancy, return_array=True)
-    assert isinstance(sigmas, np.ndarray)  # Type narrowing for mypy
     assert isinstance(occupancies, np.ndarray)  # Type narrowing for mypy
 
-    # atoms that may map onto each other: same species, displacement and occupancy
-    properties = np.column_stack(
-        [atoms.numbers, np.reshape(sigmas, (len(atoms), -1)), occupancies]
-    )
-    kinds = np.unique(properties, axis=0, return_inverse=True)[1].ravel()
+    # atoms that may map onto each other: same species, ADP tensor and occupancy
+    kinds = adp_kinds(atoms.numbers, resolve_adp(atoms, sigmas), occupancies)[1]
 
     positions = _wrap_scaled(atoms.get_scaled_positions(wrap=False))
     groups = [positions[kinds == kind] for kind in range(kinds.max() + 1)]

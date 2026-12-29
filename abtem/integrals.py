@@ -17,13 +17,13 @@ from scipy import integrate  # type: ignore
 from scipy.optimize import brentq  # type: ignore
 from scipy.special import erf  # type: ignore
 
+from abtem.adp import ADP_ARRAY, _cartesian_adp, adp_kinds
 from abtem.core import _numba_threads, backend
 from abtem.core.backend import (
     asnumpy,
     cp,
     device_name_from_array_module,
     get_array_module,
-    get_ndimage_module,
 )
 from abtem.core.fft import fft2, ifft2, irfft2, real_fft2_available, rfft2
 from abtem.core.grid import (
@@ -365,6 +365,175 @@ def _sinc_on_device(gpts, sampling, device, device_key):
         return sinc(gpts, sampling, "gpu")
 
 
+def _refuse_adp_and_sigmas(atoms: Atoms, sigmas: Mapping[str, float]) -> None:
+    """Raise if the atoms carry ADP tensors and the parametrization has standard
+    deviations: both would smear the atoms."""
+    if sigmas and _cartesian_adp(atoms) is not None:
+        raise ValueError(
+            f"The atoms carry ADP tensors (the '{ADP_ARRAY}' array) and the "
+            "parametrization has `sigmas`. Give one of them: remove the tensors "
+            "with abtem.adp.set_adp(atoms, None), or the sigmas from the "
+            "parametrization."
+        )
+
+
+def _adp_groups(
+    atoms: Atoms, sigmas: Mapping[str, float]
+) -> list[tuple[int, Optional[tuple[float, float, float]], np.ndarray]]:
+    """Group atoms by atomic number and in-plane ADP.
+
+    The in-plane block of an atom's ADP tensor, ``(U_xx, U_xy, U_yy)`` [Å²], is
+    taken from the tensors the atoms carry or, if they carry none, from the
+    standard deviations of the parametrization, as ``sigma^2 I``. Smearing a
+    potential projected along z only involves this block: the marginal of a
+    Gaussian of covariance U in the xy plane has covariance U[:2, :2].
+
+    Parameters
+    ----------
+    atoms : Atoms
+        The atoms.
+    sigmas : mapping
+        Standard deviations of the parametrization [Å], keyed by chemical symbol.
+
+    Returns
+    -------
+    groups : list of tuple
+        The atomic number, the in-plane ADP (None for an atom that is not smeared)
+        and the mask of the atoms of each group.
+    """
+    adp = _cartesian_adp(atoms)
+
+    if adp is None:
+        groups = []
+        for number in np.unique(atoms.numbers):
+            sigma = float(sigmas.get(chemical_symbols[number], 0.0))
+            sigma2d = (sigma**2, 0.0, sigma**2) if sigma else None
+            groups.append((int(number), sigma2d, atoms.numbers == number))
+        return groups
+
+    _refuse_adp_and_sigmas(atoms, sigmas)
+
+    kinds, inverse = adp_kinds(atoms.numbers, adp, in_plane=True)
+    groups = []
+    for k, kind in enumerate(kinds):
+        sigma2d = (float(kind[1]), float(kind[2]), float(kind[3]))
+        groups.append(
+            (int(kind[0]), sigma2d if any(sigma2d) else None, inverse == k)
+        )
+    return groups
+
+
+def debye_waller_filter(
+    sigma2d: tuple[float, float, float],
+    gpts: tuple[int, int],
+    sampling: tuple[float, float],
+    device: str = "cpu",
+) -> np.ndarray:
+    """The in-plane Debye-Waller factor ``exp(-2 pi^2 k^T Sigma k)`` on a grid.
+
+    Multiplying the Fourier transform of a projected potential by this smears it
+    with a Gaussian of covariance Sigma: the projection of the averaged potential
+    of atoms with ADP tensors U, whose in-plane block is Sigma.
+
+    On the Nyquist lines of an even grid, k and its alias of opposite sign are one
+    sample, at which ``U_xy`` gives two values; the filter holds their mean. It is
+    then even on the grid, so a real slice stays real, and its half spectrum (as of
+    `rfft2`) holds all of it.
+
+    Parameters
+    ----------
+    sigma2d : three float
+        The in-plane ADP ``(U_xx, U_xy, U_yy)`` [Å²].
+    gpts : two int
+        Number of grid points.
+    sampling : two float
+        Sampling of the grid [Å].
+    device : str
+        The array is created on this device.
+
+    Returns
+    -------
+    dwf : array
+        The factor with shape `gpts`, in the configured precision.
+    """
+    # Only the frequency vectors are moved to the device, as a column and a row;
+    # the grid is formed there by broadcasting, in the configured precision.
+    xp = get_array_module(device)
+    dtype = get_dtype(complex=False)
+    kx, ky = spatial_frequencies(gpts, sampling, xp=np)
+    kx = xp.asarray(np.asarray(kx, dtype=np.float64)[:, None], dtype=dtype)
+    ky = xp.asarray(np.asarray(ky, dtype=np.float64)[None], dtype=dtype)
+    # Python floats keep the arrays' precision.
+    a, b, c = (float(-2 * np.pi**2 * u) for u in sigma2d)
+
+    def factor(kx, ky):
+        return xp.exp(a * kx**2 + (2 * b) * kx * ky + c * ky**2)
+
+    dwf = factor(kx, ky)
+    if b != 0.0:
+        if gpts[0] % 2 == 0:
+            i = gpts[0] // 2
+            dwf[i] = (factor(kx[i], ky[0]) + factor(-kx[i], ky[0])) / 2
+        if gpts[1] % 2 == 0:
+            j = gpts[1] // 2
+            dwf[:, j] = (factor(kx[:, 0], ky[0, j]) + factor(kx[:, 0], -ky[0, j])) / 2
+    return dwf
+
+
+def _debye_waller_filter_on_device(sigma2d, gpts, sampling, device_key):
+    """``debye_waller_filter`` built inside the context of the device its key
+    names."""
+    if device_key in ("cpu", "mps"):
+        return debye_waller_filter(sigma2d, gpts, sampling, device_key)
+
+    import cupy as cp  # noqa: PLC0415 -- optional dependency
+
+    with cp.cuda.Device(device_key[1]):
+        return debye_waller_filter(sigma2d, gpts, sampling, "gpu")
+
+
+# Each filter is a full grid, and rebuilding one costs a few elementwise
+# operations on the device, so the cache is bounded by memory as well as by
+# count: all 32 on small grids, 4 on a 4096^2 float32 grid. A crystal has few
+# in-plane ADPs; atoms with many more (per-atom tensors) are dominated by the FFT
+# each ADP costs per slice anyway.
+_DEBYE_WALLER_FILTER_BUDGET = 256 * 1024**2
+
+
+class _DebyeWallerFilterMixin:
+    """A cache of in-plane Debye-Waller factors, one per ADP, grid and device."""
+
+    _debye_waller_filters: _DeviceArrayCache
+
+    def get_debye_waller_filter(
+        self,
+        sigma2d: tuple[float, float, float],
+        gpts: tuple[int, int],
+        sampling: tuple[float, float],
+        device: str = "cpu",
+        like=None,
+    ):
+        """The cached `debye_waller_filter` of an in-plane ADP on a grid."""
+        device_key = _device_cache_key(device, like)
+        key = (
+            tuple(sigma2d),
+            tuple(gpts),
+            tuple(sampling),
+            device_key,
+            _precision_key(),
+        )
+        cache = self._debye_waller_filters
+        dwf = cache.get(key)
+        if dwf is None:
+            dwf = _debye_waller_filter_on_device(sigma2d, gpts, sampling, device_key)
+            nbytes = int(np.prod(gpts)) * np.dtype(get_dtype(complex=False)).itemsize
+            cache._maxsize = int(
+                np.clip(_DEBYE_WALLER_FILTER_BUDGET // nbytes, 2, _MAX_CACHE_ENTRIES)
+            )
+            cache.put(key, dwf)
+        return dwf
+
+
 # Largest scale-relative deviation between a Gaussian-form parametrization and
 # the Gaussian sum rebuilt from its own parameters. Peng reaches 1.8e-07 at
 # float32; Kirkland and Lobato are 0.275 and 2.3-3.8.
@@ -405,7 +574,9 @@ def _check_gaussian_form(parametrization, symbol: str, gpts, sampling):
         )
 
 
-class GaussianProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
+class GaussianProjectionIntegrals(
+    _CacheStateMixin, _DebyeWallerFilterMixin, FieldIntegrator
+):
     """
     Parameters
     ----------
@@ -462,7 +633,12 @@ class GaussianProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
     a slice matters, and this class where periodicity does.
     """
 
-    _cache_attributes = ("_gaussians", "_corrections", "_sinc_cache")
+    _cache_attributes = (
+        "_gaussians",
+        "_corrections",
+        "_sinc_cache",
+        "_debye_waller_filters",
+    )
 
     def __init__(
         self,
@@ -499,6 +675,7 @@ class GaussianProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         self._gaussians = _DeviceArrayCache()
         self._corrections = _DeviceArrayCache()
         self._sinc_cache = _DeviceArrayCache()
+        self._debye_waller_filters = _DeviceArrayCache()
 
     @property
     def cutoff_tolerance(self):
@@ -642,16 +819,24 @@ class GaussianProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         xp = get_array_module(device)
 
         array = xp.zeros(gpts, dtype=get_dtype(complex=True))
-        for number in np.unique(atoms.numbers):
-            positions = atoms.positions[atoms.numbers == number]
+        groups = _adp_groups(atoms, self._correction_parametrization.sigmas)
+        for number, sigma2d, mask in groups:
+            positions = atoms.positions[mask]
             symbol = chemical_symbols[number]
 
-            array += self._integrate_gaussians(
+            contribution = self._integrate_gaussians(
                 positions, symbol, a, b, gpts, sampling, device
             )
-            array += self._integrate_corrections(
+            contribution += self._integrate_corrections(
                 positions, symbol, a, b, gpts, sampling, device
             )
+
+            if sigma2d is not None:
+                contribution *= self.get_debye_waller_filter(
+                    sigma2d, gpts, sampling, device, like=array
+                )
+
+            array += contribution
 
         # `array` is already on the device this result must live on, so use it
         # as the anchor rather than the ambient CUDA context, and build the
@@ -779,7 +964,9 @@ def superpose_deltas(
     return array
 
 
-class ScatteringFactorProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
+class ScatteringFactorProjectionIntegrals(
+    _CacheStateMixin, _DebyeWallerFilterMixin, FieldIntegrator
+):
     """
     A FieldIntegrator calculating infinite projections of radial potential
     parametrizations. The hybrid real and reciprocal space method by
@@ -797,12 +984,18 @@ class ScatteringFactorProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
     doi:10.1016/j.ultramic.2015.07.005.
     """
 
-    _cache_attributes = ("_scattering_factors", "_emulated_kernels", "_sinc_cache")
+    _cache_attributes = (
+        "_scattering_factors",
+        "_emulated_kernels",
+        "_sinc_cache",
+        "_debye_waller_filters",
+    )
 
     def __init__(self, parametrization: str | Parametrization = "lobato"):
         self._parametrization = validate_parametrization(parametrization)
         # See _DeviceArrayCache for why this is not a functools.lru_cache.
         self._scattering_factors = _DeviceArrayCache()
+        self._debye_waller_filters = _DeviceArrayCache()
         self._emulated_kernels = _DeviceArrayCache()
         # One array per grid, not per element: rebuilding it for every slice and
         # element cost about as much as an FFT of the slice.
@@ -914,10 +1107,24 @@ class ScatteringFactorProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         device."""
         return self._scattering_factors
 
-    def _emulated_kernel(self, symbol: str, gpts, sampling):
+    def _emulated_kernel(self, symbol: str, gpts, sampling, sigma2d=None):
         """The Fourier-space factor ``scattering_factor / sinc`` of an element,
-        in float64 on the host, as a double-float array on the device."""
+        in float64 on the host, as a double-float array on the device. The factor
+        of an in-plane ADP is multiplied on here; those kernels are not kept, since
+        there can be one per atom and each is two full grids."""
         from abtem.core import _double_float as double_float
+
+        if sigma2d is not None:
+            return double_float.from_numpy(
+                np.asarray(
+                    self.get_scattering_factor(
+                        symbol, gpts, sampling, "cpu", like=np.zeros(1)
+                    )
+                    / self._get_sinc(gpts, sampling, "cpu", like=np.zeros(1))
+                    * self.get_debye_waller_filter(sigma2d, gpts, sampling, "cpu"),
+                    dtype=np.float64,
+                )
+            )
 
         key = (symbol, tuple(gpts), tuple(sampling))
         kernel = self._emulated_kernels.get(key)
@@ -941,15 +1148,17 @@ class ScatteringFactorProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         from abtem.core import _double_float as double_float
 
         array = np.zeros(gpts, dtype=np.float64)
-        for number in np.unique(atoms.numbers):
-            positions = atoms.positions[atoms.numbers == number]
+        for number, sigma2d, mask in _adp_groups(atoms, {}):
+            positions = atoms.positions[mask]
             positions = (positions[:, :2] / sampling).astype(np.float64)
             deltas = superpose_deltas(positions, np.zeros(gpts, dtype=np.float64))
 
             # The factor rides on the stores of the forward transform.
             spectrum = double_float.fft2(
                 double_float.from_numpy(deltas),
-                post=self._emulated_kernel(chemical_symbols[number], gpts, sampling),
+                post=self._emulated_kernel(
+                    chemical_symbols[number], gpts, sampling, sigma2d
+                ),
             )
             array += double_float.to_numpy(
                 double_float.fft2(spectrum, inverse=True)
@@ -969,6 +1178,10 @@ class ScatteringFactorProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         if len(atoms) == 0:
             return xp.zeros(gpts, dtype=get_dtype(complex=False))
 
+        # The standard deviations of the parametrization are in its scattering
+        # factors already; only the ADP tensors the atoms carry are applied here.
+        _refuse_adp_and_sigmas(atoms, self.parametrization.sigmas)
+
         if _emulates_float64_on_metal(xp, gpts, device):
             return self._integrate_on_grid_emulated(atoms, gpts, sampling)
 
@@ -978,8 +1191,8 @@ class ScatteringFactorProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         real = real_fft2_available(xp.zeros(1, dtype=fp_dtype))
         array = None if real else xp.zeros(gpts, dtype=fp_dtype)
         spectrum = None
-        for number in np.unique(atoms.numbers):
-            positions = atoms.positions[atoms.numbers == number]
+        for number, sigma2d, mask in _adp_groups(atoms, {}):
+            positions = atoms.positions[mask]
 
             positions = (positions[:, :2] / sampling).astype(fp_dtype)
 
@@ -994,6 +1207,11 @@ class ScatteringFactorProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
                 chemical_symbols[number], gpts, sampling, device, like=temp_array
             )
             sinc_array = self._get_sinc(gpts, sampling, device, like=temp_array)
+            dwf = None
+            if sigma2d is not None:
+                dwf = self.get_debye_waller_filter(
+                    sigma2d, gpts, sampling, device, like=temp_array
+                )
 
             if real:
                 # The deltas are real and the factor is real and even, so the
@@ -1002,6 +1220,8 @@ class ScatteringFactorProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
                 temp_array = rfft2(temp_array)
                 half = temp_array.shape[-1]
                 temp_array *= scattering_factor[:, :half] / sinc_array[:, :half]
+                if dwf is not None:
+                    temp_array *= dwf[:, :half]
                 if spectrum is None:
                     spectrum = temp_array
                 else:
@@ -1013,6 +1233,8 @@ class ScatteringFactorProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
             temp_array = fft2(temp_array, overwrite_x=True)
 
             temp_array *= scattering_factor / sinc_array
+            if dwf is not None:
+                temp_array *= dwf
 
             # if not fourier_space:
             temp_array = ifft2(temp_array, overwrite_x=True).real
@@ -1261,7 +1483,9 @@ def cutoff_taper(radial_gpts, cutoff, taper):
     return taper_values
 
 
-class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
+class QuadratureProjectionIntegrals(
+    _CacheStateMixin, _DebyeWallerFilterMixin, FieldIntegrator
+):
     """
     Projection integration plan for calculating finite projection integrals based on
     Gaussian quadrature rule.
@@ -1286,7 +1510,12 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         Default is 8.
     """
 
-    _cache_attributes = ("_tables", "_sorted_disks", "_device_arrays")
+    _cache_attributes = (
+        "_tables",
+        "_sorted_disks",
+        "_device_arrays",
+        "_debye_waller_filters",
+    )
 
     def __init__(
         self,
@@ -1322,6 +1551,7 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         # the chunked-transfer bound are cached; larger disks are streamed
         # in memory-bounded chunks instead (see integrate_on_grid).
         self._device_arrays = _DeviceArrayCache()
+        self._debye_waller_filters = _DeviceArrayCache()
 
         super().__init__(periodic=False, finite=True)
 
@@ -1466,10 +1696,39 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         xp = get_array_module(device)
 
         array = xp.zeros(gpts, dtype=get_dtype(complex=False))
-        for number in np.unique(atoms.numbers):
+        # The groups of one in-plane ADP are accumulated in one buffer, which is
+        # transformed, filtered and added to the spectrum of all smeared groups
+        # when the next ADP starts; the spectrum is transformed back once. The
+        # groups are ordered by ADP, so one buffer serves any number of them.
+        groups = sorted(
+            _adp_groups(atoms, self._parametrization.sigmas),
+            key=lambda group: (group[1] is not None, group[1] or (), group[0]),
+        )
+        buffer = None
+        buffer_sigma2d = None
+        smeared_spectrum = None
+
+        # The buffers are real and the filters even, so half spectra hold them.
+        real = real_fft2_available(array)
+
+        def flush():
+            nonlocal smeared_spectrum
+            if real:
+                spectrum = rfft2(buffer)
+            else:
+                spectrum = fft2(buffer.astype(get_dtype(complex=True)), overwrite_x=True)
+            spectrum *= self.get_debye_waller_filter(
+                buffer_sigma2d, gpts, sampling, device, like=array
+            )[:, : spectrum.shape[-1]]
+            if smeared_spectrum is None:
+                smeared_spectrum = spectrum
+            else:
+                smeared_spectrum += spectrum
+
+        for number, sigma2d, mask in groups:
             table = self.get_integral_table(chemical_symbols[number], sampling)
 
-            positions = atoms.positions[atoms.numbers == number]
+            positions = atoms.positions[mask]
 
             shifted_a = a - positions[:, 2]
             shifted_b = b - positions[:, 2]
@@ -1561,15 +1820,24 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
                 xp.diff(radial_potential, axis=1) / xp.diff(radial_gpts_device)[None]
             )
 
-            # An element with a smoothing width is accumulated into its own
-            # buffer, smoothed, and then added; every other element goes
-            # straight into the slice.
-            symbol = chemical_symbols[number]
-            smoothed = symbol in self._parametrization.sigmas
-            if smoothed:
-                temp = xp.zeros(gpts, dtype=fp_dtype)
-            else:
+            # A group with an ADP is accumulated into its own buffer and smeared
+            # in Fourier space by the factor the infinite projection applies,
+            # which smears along any in-plane direction; every other group goes
+            # straight into the slice. For a width of a pixel or more this agrees
+            # with the real-space gaussian_filter used before to ~5e-5 of the
+            # maximum; a narrower width is not resolved by either.
+            if sigma2d is None:
                 temp = array
+            elif sigma2d == buffer_sigma2d:
+                temp = buffer
+            else:
+                if buffer is not None:
+                    flush()
+                    buffer[:] = 0.0
+                else:
+                    buffer = xp.zeros(gpts, dtype=fp_dtype)
+                buffer_sigma2d = sigma2d
+                temp = buffer
 
             if xp is cp:
                 # radial_gpts_device already has the correct dtype (computed
@@ -1658,11 +1926,11 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
                     radial_derivative=radial_potential_derivative,
                 )
 
-            if smoothed:
-                sigma = self._parametrization.sigmas[symbol] / np.array(sampling)
-                temp = get_ndimage_module(temp).gaussian_filter(
-                    temp, sigma=sigma, mode="wrap"
-                )
-                array += temp
+        if buffer is not None:
+            flush()
+            if real:
+                array += irfft2(smeared_spectrum, s=tuple(gpts))
+            else:
+                array += ifft2(smeared_spectrum, overwrite_x=True).real
 
         return array

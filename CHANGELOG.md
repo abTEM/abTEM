@@ -32,6 +32,45 @@ Features:
   electrostatic potential, vector potential and magnetic field from the same calculator(s) in one call,
   returning a `GPAWMagneticFields` bundle with `.tile()`, `.combined_potential()` and `.show()`
   ([PR #326](https://github.com/abTEM/abTEM/pull/326))
+- Anisotropic displacement parameters (ADPs), following the IUCr conventions (Trueblood et al. 1996).
+  `abtem.adp.set_adp` and `get_adp` take and return the crystallographic U^ij [Å²] relative to the cell of
+  the atoms, as in a CIF file or a paper (`cartesian=True` for Cartesian tensors, such as those of phonons),
+  and the atoms carry the Cartesian tensors. They are read from a CIF file through ASE
+  (`abtem.adp.read_cif_adp(path)`, or `abtem.adp.adp_from_cif_tags` for atoms from
+  `ase.io.read(path, store_tags=True)`): anisotropic `U`, `B` or `beta` matched by site label, isotropic
+  values only for sites without an aniso row (reported for `Uani`/`Bani` sites by `_atom_site_adp_type`),
+  non-positive-definite sites refused, and each site's tensor averaged over its site symmetry before the
+  space-group expansion. They are also computed from phonons (`abtem.adp.adp_from_phonopy`, for a phonopy
+  calculation or a file such as phonondb's `phonopy_params.yaml.xz`) or estimated with the Debye model
+  (`abtem.adp.debye_adp`); these are thermal displacements only. `cartesian_adp` and `crystallographic_adp`
+  convert between U^ij (or `B`, `beta`) and Cartesian tensors, checked against cctbx. The same tensors are
+  used by the simulation modes: the Bloch-wave Debye-Waller factor `exp(-2 pi^2 g^T U g)`, the averaged
+  multislice potential of all three projection integrators (the in-plane block of U, applied in Fourier
+  space), the averaged `MagneticField` and `VectorPotential`, and `FrozenPhonons(atoms)` without `sigmas`,
+  which draws the displacements from U, also for `CrystalPotential` with either `mixing`. `GPAWPotential`
+  and `ChargeDensityPotential` take the tensors through `FrozenPhonons` only, and raise an error otherwise,
+  since smearing the nuclei would leave the electrons unsmeared. Displaced snapshots of one structure that
+  also carry its tensors give a warning, as they include the thermal motion twice. An EMsoft master pattern
+  file records `8 pi^2 U_eq` of each site by default instead of 0.5 Å². The tensors
+  turn and strain with the atoms when abTEM rotates them to a `plane`, orthogonalizes their cell, or
+  applies `rotate_atoms`, `flip_atoms` or an EBSD slab, as anisotropic frozen-phonon displacements do; a
+  cell rotated with its atoms elsewhere, such as by `ase.Atoms.rotate(..., rotate_cell=True)`, also by a
+  rotation that maps the lattice onto itself, is detected and the tensors are rotated with it, and a cell
+  changed in a way that is neither that nor the same frame (a supercell, reordered axes, vacuum) keeps the
+  tensors with an `ADPFrameWarning`. The tensors are stored as rows of nine values, which ASE writes to
+  extended XYZ files. `cut_disk`, `cut_ball` and `rotated_atoms_ensemble` carry and turn them too, with the
+  magnetic moments. An atom on a CIF site shared by several species gets the ADPs of its own species. Giving
+  standard deviations as well (`sigmas` or `Parametrization(sigmas=...)`), an explicit zero included, raises an
+  error ([PR #646](https://github.com/abTEM/abTEM/pull/646))
+    - `StructureFactor`, `calculate_structure_factors`, `calculate_scattering_factors` and
+      `find_inversion_center` name the standard deviation of the displacements `sigmas`, as `FrozenPhonons`
+      and the parametrizations do; `thermal_sigma` is a deprecated alias (`FutureWarning`). Standard deviations along the Cartesian axes, (σx, σy, σz),
+      are deprecated for `StructureFactor`, where they have no crystallographic meaning in a skewed cell;
+      give ADP tensors instead. `FrozenPhonons` keeps them, as displacements along the axes of the atoms
+    - The finite projection smears with the same Fourier-space Debye-Waller factor as the infinite one
+      instead of a real-space `gaussian_filter` along the grid axes. For a width of a pixel or more the
+      potential changes by ~5e-5 of its maximum; for a sub-pixel width, which neither resolves, by a few
+      percent
 
 Bugfixes:
 
@@ -70,6 +109,12 @@ Bugfixes:
   beyond the width. A slit of width 0 stays a line cut, weighted as a strip `min(sampling)` wide (one pixel row
   for square pixels), a negative slit width raises a `ValueError`, and so does a negative `width` in
   `interpolate_line` and `interpolate_line_at_position`, where it was a line cut
+- `GaussianProjectionIntegrals` ignored the `sigmas` of its parametrization; it now smears like the other
+  integrators. `rotate_atoms` and the EBSD slabs now turn magnetic moments with the atoms, and
+  `merge_close_atoms` no longer fails for an element with a single atom. The automatic
+  lattice centering of `StructureFactor` requires the atoms a centering translation relates to share their
+  occupancy and displacements: per-atom occupancies that break the centering dropped reflections
+  that are not extinct ([PR #646](https://github.com/abTEM/abTEM/pull/646))
 
 Performance:
 
@@ -78,6 +123,11 @@ Performance:
   `(num_components, n_x, n_y)` array. For a 512 x 512 frame with 1000 components, peak allocation per axis
   drops from ~4 GB to ~26 MB; values agree to float64 rounding
   ([PR #731](https://github.com/abTEM/abTEM/pull/731))
+- Bloch-wave scattering factors are computed once per kind of atom (element, ADP and occupancy) instead of
+  once per atom, and the structure factors sum the phases of each kind before multiplying by its scattering
+  factor. For 216 to 512 Si atoms and 0.8 to 1.2 x 10^5 reflections the scattering factors take 4 to 5
+  times less time and the structure factors 2 to 2.5 times less, with the same values to float32 rounding
+  ([PR #646](https://github.com/abTEM/abTEM/pull/646))
 
 Documentation:
 

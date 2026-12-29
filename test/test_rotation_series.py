@@ -109,7 +109,7 @@ def test_rotation_series_ms_and_bw_agree(si_disk):
     # g_max=4 covers the stored g_max=2 beams' couplings: r1 0.0318 and
     # correlation 0.99982, as with g_max=6, at a quarter of the Bloch-wave cost
     structure_factor = StructureFactor(
-        atoms, g_max=4.0, parametrization="lobato", thermal_sigma=0.078, centering="F"
+        atoms, g_max=4.0, parametrization="lobato", sigmas=0.078, centering="F"
     )
     bloch_waves = BlochWaves(
         structure_factor=structure_factor, energy=energy, sg_max=0.2, use_wave_eq=True

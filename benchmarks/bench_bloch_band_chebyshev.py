@@ -127,7 +127,7 @@ else:
     atoms = read(structure)
 
 with abtem.config.set({"precision": precision}):
-    sf = StructureFactor(atoms, g_max=g_max, thermal_sigma=thermal_sigma, device=device)
+    sf = StructureFactor(atoms, g_max=g_max, sigmas=thermal_sigma, device=device)
     sf = sf.build(lazy=False)
     bw = BlochWaves(
         sf, energy=energy, sg_max=sg_max, use_wave_eq=use_wave_eq, device=device
@@ -198,7 +198,7 @@ with abtem.config.set({"precision": precision}):
             try:
                 with abtem.config.set({"precision": "float64"}):
                     sf64 = StructureFactor(
-                        atoms, g_max=g_max, thermal_sigma=thermal_sigma, device=where
+                        atoms, g_max=g_max, sigmas=thermal_sigma, device=where
                     ).build(lazy=False)
                     start = time.perf_counter()
                     amplitudes = calculate_dynamical_scattering(

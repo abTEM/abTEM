@@ -31,6 +31,7 @@ from scipy.interpolate import interp1d
 
 import abtem
 import abtem.potentials.gpaw as gpaw_module
+from abtem.adp import ADP_ARRAY, set_adp
 from abtem.inelastic.phonons import AtomsEnsemble, EnergyResolvedAtomsEnsemble
 from abtem.potentials.gpaw import GPAWPotential, _DummyGPAW
 from abtem.potentials.iam import CrystalPotential
@@ -344,6 +345,34 @@ _TRAJECTORIES = {
         energies=[0.0, 1.0],
     ),
 }
+
+
+def test_adp_tensors_need_frozen_phonons(fake_gpaw):
+    """Smearing the nuclei by ADP tensors would leave the valence potential as it
+    is; frozen phonons drawn from the tensors displace the nuclei."""
+    calculator = _loaded("a.gpw")
+    calculator.atoms = set_adp(calculator.atoms, 0.02 * np.eye(3), cartesian=True)
+
+    for calculators in (calculator, ["b.gpw", calculator]):
+        with pytest.raises(ValueError, match="valence potential would stay unsmeared"):
+            GPAWPotential(calculators, gpts=GPTS)
+
+    frozen_phonons = abtem.FrozenPhonons(calculator.atoms, num_configs=2, seed=1)
+    built = GPAWPotential(calculator, gpts=GPTS, frozen_phonons=frozen_phonons).build(
+        lazy=False
+    )
+    by_sigmas = GPAWPotential(
+        _loaded("a.gpw"),
+        gpts=GPTS,
+        frozen_phonons=abtem.FrozenPhonons(
+            _atoms(), num_configs=2, sigmas=np.sqrt(0.02), seed=1
+        ),
+    ).build(lazy=False)
+    np.testing.assert_allclose(built.array, by_sigmas.array, rtol=1e-5, atol=1e-3)
+
+    # as the error says
+    del calculator.atoms.arrays[ADP_ARRAY]
+    GPAWPotential(calculator, gpts=GPTS)
 
 
 @pytest.mark.parametrize("kind", ["path", "calculator"])

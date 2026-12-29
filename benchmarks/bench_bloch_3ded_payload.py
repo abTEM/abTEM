@@ -284,7 +284,7 @@ bloch_waves = stage(
             atoms,
             g_max=g_max,
             parametrization="lobato",
-            thermal_sigma=thermal_sigma,
+            sigmas=thermal_sigma,
             centering=centering,
             device=device,
         ),

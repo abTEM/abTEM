@@ -172,7 +172,7 @@ def timed(function, *args):
 
 def build_structure_factor():
     return StructureFactor(
-        atoms, g_max=g_max, thermal_sigma=thermal_sigma, device=device
+        atoms, g_max=g_max, sigmas=thermal_sigma, device=device
     ).build(lazy=False)
 
 

@@ -17,6 +17,7 @@ import numpy as np
 from ase import Atoms
 from ase.cell import Cell
 
+from abtem.adp import get_adp
 from abtem.ebsd.measurements import (
     SparseProjectionWarning,
     SphericalPattern,
@@ -26,6 +27,9 @@ from abtem.ebsd.orientations import _spglib_errors
 from abtem.ebsd.projections import SquareLambertProjection, validate_projection
 
 __all__ = ["write_emsoft_master_pattern"]
+
+#: The Debye-Waller factor of a site without ADPs [nm²].
+_DEFAULT_DEBYE_WALLER = 0.005
 
 #: EMsoft's integer code for each crystal system, by space group number.
 _CRYSTAL_SYSTEMS = [
@@ -82,7 +86,7 @@ def _emsoft_frame(lattice: np.ndarray) -> np.ndarray:
 
 def _conventional_cell(
     atoms: Atoms, space_group: Optional[int]
-) -> tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Space group, conventional lattice, and the symmetry-unique sites.
 
     EMsoft expects the lattice in the space group's conventional setting and
@@ -96,6 +100,8 @@ def _conventional_cell(
         The rotation taking a direction in the frame of `atoms` to EMsoft's
         frame of the written lattice. Standardizing the cell may rotate it, or
         change the setting of its axes.
+    site_of_atom : np.ndarray
+        The site that each atom of `atoms` is equivalent to.
     """
     if space_group is not None and not 1 <= int(space_group) <= 230:
         raise ValueError(f"space group must be between 1 and 230, got {space_group}")
@@ -120,6 +126,7 @@ def _conventional_cell(
             np.asarray(atoms.get_scaled_positions(), dtype=float),
             np.asarray(atoms.numbers, dtype=int),
             _emsoft_frame(lattice),
+            np.arange(len(atoms)),
         )
 
     def dataset_of(cell):
@@ -155,10 +162,28 @@ def _conventional_cell(
         )
         found = int(space_group)
 
-    unique = np.unique(_field(dataset, "equivalent_atoms"))
+    unique, site = np.unique(_field(dataset, "equivalent_atoms"), return_inverse=True)
     rotation = _emsoft_frame(lattice) @ idealization
 
-    return found, lattice, positions[unique], numbers[unique], rotation
+    # the given atoms and those of the standard cell are translates of the atoms of
+    # one primitive cell
+    site_of_primitive = np.empty(len(site), dtype=int)
+    site_of_primitive[np.asarray(_field(given, "std_mapping_to_primitive"))] = site
+    site_of_atom = site_of_primitive[np.asarray(_field(given, "mapping_to_primitive"))]
+
+    return found, lattice, positions[unique], numbers[unique], rotation, site_of_atom
+
+
+def _site_debye_waller(atoms: Atoms, site_of_atom: np.ndarray) -> float | list[float]:
+    """The Debye-Waller factor ``8 pi^2 U_eq`` [nm²] of each written site, the mean
+    over the atoms equivalent to it, or `_DEFAULT_DEBYE_WALLER` for atoms without
+    ADP tensors."""
+    adp = get_adp(atoms, cartesian=True)
+    if adp is None:
+        return _DEFAULT_DEBYE_WALLER
+    u_eq = np.trace(adp, axis1=1, axis2=2) / 3
+    mean = np.bincount(site_of_atom, weights=u_eq) / np.bincount(site_of_atom)
+    return (8 * np.pi**2 * mean / 100).tolist()  # Å² -> nm²
 
 
 def _atom_data(
@@ -198,7 +223,7 @@ def write_emsoft_master_pattern(
     energy: Optional[float] = None,
     space_group: Optional[int] = None,
     sample_tilt: float = 70.0,
-    debye_waller: float | Sequence[float] = 0.005,
+    debye_waller: Optional[float | Sequence[float]] = None,
     name: str = "abTEM reciprocity multislice",
     overwrite: bool = False,
 ) -> None:
@@ -230,8 +255,11 @@ def write_emsoft_master_pattern(
     sample_tilt : float, optional
         Sample tilt [degrees] recorded in the file (default 70.0).
     debye_waller : float or sequence of float, optional
-        Debye-Waller factor per atom [nm²] (default 0.005, i.e. 0.5 Å²),
-        recorded in the file. It does not change the pattern.
+        Debye-Waller factor B of the written sites [nm²], recorded in the file.
+        It does not change the pattern. By default ``8 pi^2 U_eq`` of the
+        ADP tensors `atoms` carry (see :mod:`abtem.adp`), the mean over the
+        equivalent atoms of each site, or 0.005 (0.5 Å²) if they carry none.
+        EMsoft holds an isotropic factor only.
     name : str, optional
         Phase name recorded in the file.
     overwrite : bool, optional
@@ -269,9 +297,11 @@ def write_emsoft_master_pattern(
     if npx is None:
         npx = _default_npx(pattern)
 
-    space_group, lattice, scaled, numbers, rotation = _conventional_cell(
+    space_group, lattice, scaled, numbers, rotation, site_of_atom = _conventional_cell(
         atoms, space_group
     )
+    if debye_waller is None:
+        debye_waller = _site_debye_waller(atoms, site_of_atom)
     # the pattern's directions are those of `atoms`; laid out in the frame
     # EMsoft builds from the written lattice, unless the two coincide
     if np.allclose(rotation, np.eye(3), atol=1e-12):

@@ -18,6 +18,7 @@ from ase import Atoms
 from ase.cell import Cell
 from ase.data import chemical_symbols
 
+from abtem.adp import ADP_ARRAY, _cartesian_adp, _resolve_adp_frame
 from abtem.antialias import AntialiasAperture
 from abtem.array import ArrayObject, validate_lazy
 from abtem.atoms import (
@@ -29,13 +30,13 @@ from abtem.atoms import (
     _stacklevel_outside_package,
     _warn_if_box_is_strained,
     _wrap_far_atoms,
-    wrap_and_snap_atoms,
     best_orthogonal_cell,
     cut_cell,
     is_cell_orthogonal,
     orthogonalize_cell,
     pad_atoms,
     plane_to_axes,
+    wrap_and_snap_atoms,
 )
 from abtem.core.axes import (
     AxisMetadata,
@@ -1305,6 +1306,8 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
         self._sliced_atoms: Optional[BaseSlicedAtoms] = None
         self._array_object = array_object
 
+        _check_adp_and_parametrization_sigmas(self._frozen_phonons, integrator)
+
         gpts, sampling, slice_thickness, gpts_is_default = _resolve_grid_and_slicing(
             self._frozen_phonons,
             gpts=gpts,
@@ -1340,6 +1343,8 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
         # a lazy build too. A builder rebuilt from this one (a lazy block) does
         # not repeat it. The members of a lazily read trajectory are not known
         # here; each block checks its own as it is made (_from_partitioned_args).
+        if not _box_strain_warning_suppressed.get():
+            _warn_if_displaced_snapshots_carry_adp(self._frozen_phonons)
         if not _box_strain_warning_suppressed.get() and self._reports_given_atoms():
             _warn_if_given_atoms_far_outside_along_z(
                 _given_configurations(self._frozen_phonons), self.plane
@@ -1876,14 +1881,115 @@ class _PotentialBuilder(_FieldBuilder, BasePotential):
     pass
 
 
+def _check_adp_and_parametrization_sigmas(frozen_phonons, integrator) -> None:
+    """Refuse atoms that reach the integrator with ADP tensors when its
+    parametrization also has `sigmas`: both would smear the atoms.
+
+    Frozen phonons that draw their displacements from the tensors remove them from
+    the atoms they displace, so a parametrization may smear those (as it may
+    smear atoms displaced by standard deviations)."""
+    if isinstance(frozen_phonons, FrozenPhonons) and frozen_phonons.sigmas is None:
+        return
+
+    # The first configuration; a lazily read trajectory is checked when it is built.
+    atoms = frozen_phonons.atoms
+    if not isinstance(atoms, Atoms) or _cartesian_adp(atoms) is None:
+        return
+
+    parametrization = getattr(integrator, "parametrization", None)
+    if parametrization is None:
+        parametrization = getattr(integrator, "correction_parametrization", None)
+
+    # a magnetic parametrization has no sigmas
+    if getattr(parametrization, "sigmas", None):
+        raise ValueError(
+            f"The atoms carry ADP tensors (the '{ADP_ARRAY}' array) and the "
+            "parametrization has `sigmas`. Give one of them: remove the tensors "
+            "with abtem.adp.set_adp(atoms, None), or the sigmas from the "
+            "parametrization."
+        )
+
+
+def _refuse_static_adp(
+    frozen_phonons, potential: str, unsmeared: str, remove: str
+) -> None:
+    """Refuse atoms whose ADP tensors would smear only part of a potential from a
+    DFT calculation: the nuclei, but not `unsmeared`. Frozen phonons drawn from the
+    tensors displace the nuclei and drop the tensors, as with sigmas."""
+    if isinstance(frozen_phonons, FrozenPhonons) and frozen_phonons.sigmas is None:
+        return
+
+    atoms = frozen_phonons.atoms
+    if isinstance(atoms, Atoms) and _cartesian_adp(atoms) is not None:
+        raise ValueError(
+            f"{potential} cannot smear its atoms by ADP tensors (the "
+            f"'{ADP_ARRAY}' array): {unsmeared} would stay unsmeared. Use "
+            "FrozenPhonons(atoms, num_configs) to displace the atoms by the "
+            f"tensors, or remove them with {remove}."
+        )
+
+
+def _warn_if_displaced_snapshots_carry_adp(frozen_phonons) -> None:
+    """Warn if the snapshots of an ensemble are displaced copies of one structure
+    that also carry its ADP tensors, which would smear every displaced atom again.
+
+    Snapshots of different structures (other elements, cells or tensors, such as
+    the members of a rotation series) may carry tensors, and so may rigidly shifted
+    ones. A trajectory that is read lazily is not inspected."""
+    if isinstance(frozen_phonons, AtomsEnsemble):
+        snapshots = frozen_phonons.trajectory
+    elif isinstance(frozen_phonons, EnergyResolvedAtomsEnsemble):
+        snapshots = frozen_phonons.snapshots
+    else:
+        return
+    if not isinstance(snapshots, np.ndarray) or snapshots.size < 2:
+        return
+
+    first, *others = (
+        atoms.item() if isinstance(atoms, np.ndarray) else atoms
+        for atoms in snapshots.ravel()
+    )
+    if not isinstance(first, Atoms) or not first.has(ADP_ARRAY):
+        return
+
+    for atoms in others:
+        if (
+            not isinstance(atoms, Atoms)
+            or not np.array_equal(atoms.numbers, first.numbers)
+            or not np.allclose(atoms.cell, first.cell)
+            or not atoms.has(ADP_ARRAY)
+            or not np.allclose(
+                atoms.get_array(ADP_ARRAY), first.get_array(ADP_ARRAY), atol=1e-12
+            )
+        ):
+            continue
+        displacements = atoms.positions - first.positions
+        if np.ptp(displacements, axis=0).max(initial=0.0) > 1e-6:
+            warnings.warn(
+                "The snapshots are displaced copies of one structure and also carry "
+                f"its ADP tensors (the '{ADP_ARRAY}' array), so the thermal motion "
+                "is included twice: in the displacements, and in the smearing of "
+                "every displaced atom. Remove the tensors from the snapshots with "
+                "abtem.adp.set_adp(atoms, None).",
+                stacklevel=4,
+            )
+            return
+
+
 def _validate_frozen_phonons(atoms):
     if isinstance(atoms, Atoms):
-        atoms = atoms.copy()
+        # ADP tensors follow a cell rotated since they were set
+        atoms = _resolve_adp_frame(atoms).copy()
         atoms.calc = None
 
     if not hasattr(atoms, "randomize"):
         if isinstance(atoms, (list, tuple)):
-            frozen_phonons = AtomsEnsemble(atoms)
+            frozen_phonons = AtomsEnsemble(
+                [
+                    _resolve_adp_frame(member) if isinstance(member, Atoms) else member
+                    for member in atoms
+                ]
+            )
         elif isinstance(atoms, Atoms):
             frozen_phonons = DummyFrozenPhonons(atoms)
         else:
@@ -1908,6 +2014,11 @@ class Potential(_FieldBuilderFromAtoms, BasePotential):
     atoms : ase.Atoms or abtem.FrozenPhonons
         Atoms or FrozenPhonons defining the atomic configuration(s) used in the
         independent atom model for calculating the electrostatic potential(s).
+        Atoms that carry anisotropic displacement parameters (see `abtem.adp`) give
+        the thermally averaged potential: each atom is smeared in the plane of the
+        slices by the in-plane block of its tensor, rotated with it to `plane`. As
+        for the `sigmas` of a parametrization, the smearing along the propagation
+        direction is not included in a finite projection.
     gpts : one or two int, optional
         Number of grid points in `x` and `y` describing each slice of the potential,
         used exactly as given. Provide either `sampling` or `gpts`.

@@ -9,7 +9,12 @@ import dask
 import numpy as np
 from ase import Atoms
 
-from abtem.atoms import _tilt_rotation_matrix, atoms_in_cell
+from abtem.adp import _resolve_adp_frame
+from abtem.atoms import (
+    _tilt_rotation_matrix,
+    _transform_per_atom_arrays,
+    atoms_in_cell,
+)
 from abtem.core.axes import NonLinearAxis
 from abtem.inelastic.phonons import AtomsEnsemble
 
@@ -25,13 +30,15 @@ def _rotation_matrix(angle: float, rotation_axis: float = 0.0) -> np.ndarray:
 def _rotate_and_crop_to_cell(
     atoms: Atoms, angle: float, rotation_axis: float = 0.0
 ) -> Atoms:
-    """Rotate `atoms`'s positions -- not its cell, which stays the fixed
-    simulation box -- about the center of its cell, then crop back to it."""
+    """Rotate `atoms`'s positions, with their ADP tensors and magnetic moments --
+    not its cell, which stays the fixed simulation box -- about the center of its
+    cell, then crop back to it."""
     center = np.asarray(atoms.cell).sum(0) / 2
     R = _rotation_matrix(angle, rotation_axis)
 
-    atoms = atoms.copy()
+    atoms = _resolve_adp_frame(atoms).copy()
     atoms.positions[:] = (atoms.positions - center) @ R.T + center
+    _transform_per_atom_arrays(atoms, R.T)
     return atoms_in_cell(atoms)
 
 
