@@ -375,8 +375,9 @@ def test_debye_adp_integrates_the_debye_density_of_states():
             np.testing.assert_allclose(u_iso[i], expected, rtol=1e-8)
 
 
-def _emt_phonopy(atoms, supercell):
-    """A phonopy calculation with the EMT potential of ASE."""
+def _emt_phonopy(atoms, supercell, primitive_matrix):
+    """A phonopy calculation with the EMT potential of ASE. The primitive cell is
+    named, because phonopy 4 warns when it is found with "auto"."""
     phonopy = pytest.importorskip("phonopy")
     from ase.calculators.emt import EMT
     from phonopy.structure.atoms import PhonopyAtoms
@@ -388,7 +389,7 @@ def _emt_phonopy(atoms, supercell):
             scaled_positions=atoms.get_scaled_positions(),
         ),
         supercell_matrix=np.diag(supercell),
-        primitive_matrix="auto",
+        primitive_matrix=primitive_matrix,
     )
     phonon.generate_displacements(distance=0.01)
     forces = []
@@ -412,7 +413,7 @@ def test_adp_from_phonopy_is_the_thermal_displacement_sum(tmp_path):
     # in Å² and assigned to the right atoms of the conventional cell.
     from scipy.constants import atomic_mass, hbar, k
 
-    phonon = _emt_phonopy(bulk("Cu", cubic=True), (2, 2, 2))
+    phonon = _emt_phonopy(bulk("Cu", cubic=True), (2, 2, 2), "F")
     temperature, mesh = 300.0, (8, 8, 8)
     atoms = adp_from_phonopy(phonon, temperature, mesh=mesh)
     adp = get_adp(atoms, cartesian=True)
@@ -462,11 +463,11 @@ def test_adp_from_phonopy_turns_with_the_crystal():
     rotated = rotate_atoms(hcp, angles=(0.3, 0.5, 0.0))
 
     adp = get_adp(
-        adp_from_phonopy(_emt_phonopy(hcp, (3, 3, 2)), 300.0, mesh=(6, 6, 4)),
+        adp_from_phonopy(_emt_phonopy(hcp, (3, 3, 2), "P"), 300.0, mesh=(6, 6, 4)),
         cartesian=True,
     )
     adp_rotated = get_adp(
-        adp_from_phonopy(_emt_phonopy(rotated, (3, 3, 2)), 300.0, mesh=(6, 6, 4)),
+        adp_from_phonopy(_emt_phonopy(rotated, (3, 3, 2), "P"), 300.0, mesh=(6, 6, 4)),
         cartesian=True,
     )
     assert abs(adp[0, 2, 2] - adp[0, 0, 0]) > 0.02 * adp[0, 0, 0]
