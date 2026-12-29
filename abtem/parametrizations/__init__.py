@@ -353,7 +353,7 @@ class Parametrization(EqualityMixin, metaclass=ABCMeta):
 
         if name in self._real_space_funcs:
             r = np.arange(sampling, cutoff, sampling)
-            metadata = {"label": "potential", "units": "eV/e"}
+            metadata = {"label": "potential", "units": "V"}
             return RealSpaceLineProfiles(
                 func(r)[None],
                 sampling=sampling,
