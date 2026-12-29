@@ -1,4 +1,5 @@
-"""GPAW's radial atom solvers, as abTEM runs them, never touch sys.stdout."""
+"""GPAW's radial atom solvers, as abTEM runs them: the shell they return, and that
+they never touch sys.stdout."""
 
 import io
 import sys
@@ -97,3 +98,13 @@ def test_concurrent_atom_solves():
         assert restored
         for got, expected in zip(results, serial):
             np.testing.assert_array_equal(got, expected)
+
+
+@pytest.mark.parametrize("n, l", [(4, 3), (5, 0), (5, 1)], ids=["4f", "5s", "5p"])
+def test_bound_wavefunction_is_the_requested_shell(n, l):
+    # GPAW lists the 4f, 5s and 5p shells of tungsten in another order than
+    # abTEM's electron configurations. The number of radial nodes, n - l - 1,
+    # tells the three apart without reference to either list.
+    values = _bound(74, n, l)
+    values = values[np.abs(values) > 1e-3 * np.abs(values).max()]
+    assert np.count_nonzero(np.diff(np.sign(values))) == n - l - 1

@@ -116,6 +116,12 @@ Bugfixes:
   GPU 1 and `0` on GPU 0; `1` raised a `TypeError` and `0` was ignored, spanning every GPU. `false` no longer spans
   every GPU either: it reaches dask-cuda's own error about `CUDA_VISIBLE_DEVICES`
   ([PR #734](https://github.com/abTEM/abTEM/pull/734))
+- `SubshellTransitions` calculates the bound state of the requested shell for the elements whose shells GPAW lists in
+  another order than abTEM. For Hf, Ta, W and Hg the 4f, 5s and 5p states were interchanged, for Re, Os, Ir and Pt the
+  4f and 5p states, and the 7s state of Pu, Am and Bk to No was the 6d state: the 4f edge of tungsten was calculated
+  from its 5p orbital, at -43 eV where the 4f state is at -33 eV. Core-loss results for these edges change; the
+  deeper shells, such as the W M edges, and all other elements are unaffected
+- `SubshellTransitions.excited_configuration` keeps occupancies of ten and more, where it read `3d10` as `3d1`
 
 ## 1.1.0
 
