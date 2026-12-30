@@ -19,6 +19,9 @@ Features:
   configuration), on the CPU and on CUDA devices, with or without absorption (`absorption`, the imaginary part as a fraction of
   the potential, `absorptive_potential`, and `MeanFreePathAbsorber`, an absorbing layer of a given inelastic mean free
   path, `V_i = 1 / (2 sigma lambda)`, that follows the energy of each member of an ensemble)
+  The potential needs the finite projection; the infinite one is refused, as are potentials with exit planes and normalized
+  waves. The averages of the potential over the slices are converted to its values at the slice centres, so that the error
+  falls with the fourth power of the slice thickness
   ([PR #633](https://github.com/abTEM/abTEM/pull/633), [PR #634](https://github.com/abTEM/abTEM/pull/634), [PR #636](https://github.com/abTEM/abTEM/pull/636), [PR #637](https://github.com/abTEM/abTEM/pull/637), [PR #638](https://github.com/abTEM/abTEM/pull/638))
 - `CrystalPotential(..., correct_surfaces=...)` calculates the slices at the entrance and exit surfaces of the crystal
   as they are in a slab, by default for a unit with a finite projection. Without it the crystal is a periodic stack,
