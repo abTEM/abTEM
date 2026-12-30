@@ -97,6 +97,15 @@ def _check_potential(potential) -> None:
         )
 
 
+def _is_uniform_in_plane(potential) -> bool:
+    """Whether the potential is a built array with one value in every slice, which has
+    the symmetry of any structure."""
+    if not isinstance(potential, PotentialArray):
+        return False
+    array = potential.array
+    return bool((array == array[:, :1, :1]).all())
+
+
 def _at_slice_centres(averages):
     """The values at the slice centres of a quantity given by its averages over the
     slices (the first axis), to fourth order in the thickness: the average exceeds the
@@ -650,7 +659,7 @@ def _with_absorber(coupling, absorber, energy, h, nz, size, xp, dtype):
     damping = np.where(
         absorber.slices(nz, h), 1j * wave_number / absorber._mean_free_path(energy), 0.0
     ).astype(dtype)
-    damping = xp.asarray(damping)
+    damping = _at_slice_centres(xp.asarray(damping))
     identity = xp.eye(size, dtype=dtype)
     return lambda n: coupling(n) + damping[n] * identity
 
@@ -774,7 +783,9 @@ class TwoWaySolver:
         absorptive_potential : BasePotential, optional
             The imaginary part of the potential, of the same atoms, grid and slices as
             ``potential`` and nowhere negative: the potential of the solver is
-            ``V (1 + i absorption) + i V_absorptive``. See also ``absorption``.
+            ``V (1 + i absorption) + i V_absorptive``. See also ``absorption``. Its
+            symmetry is known from its atoms: with an array that varies in the plane,
+            which carries none, the wave is solved in the full basis.
 
         Returns
         -------
@@ -788,6 +799,8 @@ class TwoWaySolver:
         from abtem.waves import Waves
 
         _check_potential(potential)
+        if absorptive_potential is not None:
+            _check_potential(absorptive_potential)
         if plane_wave.normalize:
             raise NotImplementedError(
                 "TwoWaySolver solves for an incident wave of unit amplitude; use a "
@@ -905,6 +918,12 @@ class TwoWaySolver:
                     "the absorptive potential must be of the same atoms as the "
                     "potential"
                 )
+            if (
+                absorptive_potential is not None
+                and other is None
+                and not _is_uniform_in_plane(absorptive_potential)
+            ):
+                atoms = None  # its symmetry is unknown: solve in the full basis
             if atoms is not None and len(atoms) > 0:
                 origin, point_operations, translations = structure_symmetry(
                     atoms, self.symmetry_tolerance

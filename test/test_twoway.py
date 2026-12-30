@@ -649,6 +649,10 @@ def test_a_flat_absorbing_slab_follows_the_airy_formulas(absorption):
 def test_absorption_is_the_imaginary_potential_that_scatter_can_also_be_given():
     # Oracle: absorption mu is an imaginary potential mu V, so the same result follows
     # from an absorptive potential of mu V (built as an array), and the two add up.
+    # The array has no atoms and is solved in the full basis, so all of them are.
+    def solver(**kwargs):
+        return TwoWaySolver(cutoff=1.5, symmetry=False, **kwargs)
+
     potential = coarse_graphene()
     wave = abtem.PlaneWave(energy=COARSE_ENERGY)
     with abtem.config.set({"precision": "float64"}):
@@ -658,9 +662,9 @@ def test_absorption_is_the_imaginary_potential_that_scatter_can_also_be_given():
             slice_thickness=built.slice_thickness,
             extent=built.extent,
         )
-        proportional = TwoWaySolver(cutoff=1.5, absorption=0.1).scatter(wave, potential)
-        separate = TwoWaySolver(cutoff=1.5).scatter(wave, potential, scaled)
-        both = TwoWaySolver(cutoff=1.5, absorption=0.05).scatter(
+        proportional = solver(absorption=0.1).scatter(wave, potential)
+        separate = solver().scatter(wave, potential, scaled)
+        both = solver(absorption=0.05).scatter(
             wave,
             potential,
             abtem.PotentialArray(
@@ -669,11 +673,33 @@ def test_absorption_is_the_imaginary_potential_that_scatter_can_also_be_given():
                 extent=built.extent,
             ),
         )
-        lossless = TwoWaySolver(cutoff=1.5).scatter(wave, potential)
+        lossless = solver().scatter(wave, potential)
     for a, b, c, d in zip(proportional, separate, both, lossless):
         np.testing.assert_allclose(a.array, b.array, atol=1e-9)
         np.testing.assert_allclose(a.array, c.array, atol=1e-9)
         assert np.abs(a.array - d.array).max() > 1e-4
+
+
+@pytest.mark.float64
+def test_an_absorptive_array_without_the_symmetry_of_the_atoms():
+    # Oracle: the full basis. The array absorbs in half of the cell only, and the solver
+    # gave it the symmetry of graphene, which was wrong by 0.1.
+    potential = coarse_graphene()
+    array = np.zeros((len(potential),) + tuple(potential.gpts))
+    array[:, :12] = 1.0
+    absorptive = abtem.PotentialArray(
+        array, slice_thickness=potential.slice_thickness, extent=potential.extent
+    )
+    wave = abtem.PlaneWave(energy=COARSE_ENERGY)
+    with abtem.config.set({"precision": "float64"}):
+        default = TwoWaySolver(cutoff=1.5).scatter(wave, potential, absorptive)
+        full = TwoWaySolver(cutoff=1.5, symmetry=False).scatter(
+            wave, potential, absorptive
+        )
+    for a, b in zip(default, full):
+        np.testing.assert_allclose(a.array, b.array, atol=1e-10)
+    amplitudes = np.abs(np.fft.fft2(full[0].array)) / full[0].array.size
+    assert amplitudes[1, 0] > 0.01  # a beam that the symmetry of graphene forbids
 
 
 @pytest.mark.float64
