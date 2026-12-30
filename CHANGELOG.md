@@ -17,6 +17,9 @@ Features:
   returns the transmitted and the reflected wave. The basis is reduced by the translation and point symmetry of the structure.
   A plane wave of any direction, in single or double precision (the `precision` of the configuration), on the CPU and on CUDA
   devices, without absorption
+  The potential needs the finite projection; the infinite one is refused, as are potentials with exit planes and normalized
+  waves. The averages of the potential over the slices are converted to its values at the slice centres, so that the error
+  falls with the fourth power of the slice thickness
   ([PR #633](https://github.com/abTEM/abTEM/pull/633), [PR #634](https://github.com/abTEM/abTEM/pull/634))
 - `CrystalPotential(..., correct_surfaces=...)` calculates the slices at the entrance and exit surfaces of the crystal
   as they are in a slab, by default for a unit with a finite projection. Without it the crystal is a periodic stack,
