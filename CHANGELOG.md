@@ -11,6 +11,82 @@ Features:
 - EBSD patterns by multislice reciprocity in the new `abtem.ebsd` package: `EBSD`, `EBSDReferencePattern`,
   `BackscatterDetector`, `EBSDPatternImages` and `ReferencePatternImages`, with a new `ebsd` extra (`h5py`,
   `spglib`) that `all` includes ([PR #612](https://github.com/abTEM/abTEM/pull/612))
+- Parity projection separates one-phonon from multi-phonon scattering in energy-resolved phonon-loss
+  simulations: `EnergyResolvedAtomsEnsemble(..., parity_projection=True)` also propagates each snapshot's
+  displacement-reversed twin `2*R_eq - R`, and `phonon_loss_diffraction_patterns` then returns a leading
+  `"Phonon order"` axis with the channels `("all", "one", "multi")`. The odd part of the exit wave,
+  `(psi_real - psi_twin)/2`, carries only odd powers of the displacement, so the one-phonon channel needs no
+  coherent subtraction and avoids the catastrophic-cancellation floor of `I_incoherent - I_coherent`: in
+  single precision it reproduces its own double-precision result to ~3e-5, where the ordinary estimator is
+  off by a few percent. Multi-phonon contributions no longer leak into the wrong energy bin, which showed in
+  S(q, E) as a spurious dispersion repeated where no mode of that energy exists. The multi-phonon channel is
+  the variance of the even part across configurations and is evaluated in complex128 whatever precision is
+  configured, since it is an O(u^4) quantity sitting on O(1) Bragg intensities; `all == one + multi` holds
+  exactly. `unfold_loss_gain(measurement, temperature)` splits a bin's combined intensity into signed loss
+  and gain sides by Bose-Einstein detailed balance, taking a whole channel stack and selecting the
+  one-phonon channel itself, and `snapshot_statistics="classical"` gives the weights for
+  equipartition-sampled snapshots such as molecular dynamics, applying the quantum correction `x coth x`
+  ([issue #373](https://github.com/abTEM/abTEM/issues/373),
+  [PR #374](https://github.com/abTEM/abTEM/pull/374))
+- Double precision on Apple Metal: the device `mps` with `precision: float64` (it was refused before) keeps
+  the data as float64 on the host and runs the Fourier multislice (also the core-loss one), the
+  infinite-projection potential and the large host FFTs on the GPU in double-float arithmetic (pairs of
+  float32, ~1e-14 relative accuracy), up to ~16x faster than float64 on the CPU. What the GPU cannot do
+  (real-space multislice, a grid side with a prime factor above 7) runs on the host in the same float64,
+  with a `SlowFFTSizeWarning`; `torch.emulate-float64` asks for the same with the device `cpu`. A
+  `SlowFFTSizeWarning` also says when a grid is markedly slow on Metal, whose FFT runs powers of two 2-4x
+  faster per pixel, and which grid would be faster; the automatic grids stay the same on every device.
+  The test suite now runs its double-precision tests on Metal at the same tolerances as elsewhere
+  ([PR #620](https://github.com/abTEM/abTEM/pull/620))
+- Bloch waves on a Mac in double precision: `bloch.solver: auto` takes the band solver (see `solver='band'`) over the
+  eigendecomposition of the structure matrix from 500 beams for float64 matrices on macOS (other platforms keep the
+  eigendecomposition). On the host the band reduction now runs on the lower triangle only, through the Hermitian
+  matrix product and rank-2k update of the BLAS that SciPy is built with (called with a leading dimension, so nothing is
+  copied), and the Chebyshev recurrence is a compiled kernel, with a bandwidth of 32 instead of 128. A quartz rotation
+  series of 1000 Å took 0.23 s a frame at 1299 beams instead of 0.69 s, 0.79 s instead of 3.5 s at 2195 beams and
+  2.1 s instead of 11.3 s at 3233 beams on an Apple M2 (against `zheevr`, see the fix above), with intensities
+  within 1e-12 of the eigendecomposition. With
+  `device: mps` and `precision: float64` (or `torch.emulate-float64`) the matrix of 3000 beams or more is reduced on the
+  GPU instead, by double-float matrix products (a lean multiply-add, 160 GFLOP/s on the M2, with the panels and block
+  reflectors in float64 on the host) and the recurrence runs on the GPU for 1600 beams or more: 1.1 to 1.3x faster than
+  the host band solver from 3000 to 9000 beams (33 against 42 s at 9009), with intensities within 3e-12 (100 Å) to
+  4e-11 (2000 Å) of the eigendecomposition at 1299 beams, against 5e-14 to 6e-13 on the host
+  ([PR #700](https://github.com/abTEM/abTEM/pull/700), [PR #702](https://github.com/abTEM/abTEM/pull/702))
+- `CrystalPotential(..., correct_surfaces=...)` calculates the slices at the entrance and exit surfaces of the crystal
+  as they are in a slab, by default for a unit with a finite projection. Without it the crystal is a periodic stack,
+  whose first and last slices hold the finite-projection potential of the images of the unit beyond the surfaces
+  (atoms a slab does not have; with an atomic plane on the slice boundary the last slice differed from a slab's by as
+  much as its largest slice potential) and miss the tails of the potential of the surface atoms beyond them. With it,
+  the slices within the integration cutoff of a surface are calculated without the images, and the tails beyond the
+  surface are added to the slice next to it, which conserves the projected potential of the slab; the slices equal
+  those of a slab with vacuum, with the vacuum slices added to the adjacent ones. The crystal itself is unchanged: its
+  slices, `box`, `thickness` and `exit_planes` are as without, so nothing shifts and the exit wave is not propagated
+  further. The tails are at the depth of the outermost slice rather than their own, so the error falls with thinner
+  slices and with the distance of the atoms from the entrance and exit plane of the unit. For Si at 100 kV, the
+  diffraction intensity of a plane wave is closer to that of the slab than that of the periodic stack by a factor 2.9
+  for atoms on the plane and 7 at 0.3 Å from it on four slices per unit (5.6 and 14 on eight), and the ADF at the
+  columns of a 20 mrad probe (50-100 mrad) is within 0.4 % of the slab's from 0.3 Å on. For atoms on the plane the
+  correction is poor: the ADF at their columns is too high by 12 % for Si on four slices per unit (5 % on eight) and
+  by 10 % and 38 % for Au on quarter-lattice and half-lattice slices, against 28-37 % too low for the periodic stack
+  of Si, so a warning is given for atoms of the unit within 0.3 Å of the plane, which suggests centering them in the
+  cell with `atoms.center(axis=2)`. **Behaviour change:** the first and last slices of a `CrystalPotential` of a
+  finite-projection unit differ from those of the periodic stack; pass `correct_surfaces=False` for the previous
+  ones. A `CrystalPotential` that stacks a unit along z raises if a `CrystalPotential` at any depth of its units
+  corrects its surfaces (pass `correct_surfaces=False` to it); a built
+  crystal (a `PotentialArray` from `build()`) is a slab with no flag to check, and must not be stacked along z. An
+  infinite projection has no surfaces to correct, and a unit that is not a `Potential` is left as it is
+  ([PR #648](https://github.com/abTEM/abTEM/pull/648))
+- Energy ensemble support across the codebase: `PlaneWave`, `Probe`, `SMatrix`, `BlochWaves` and `CTF`
+  accept a list of energies, and the resulting `EnergyAxis` propagates through indexing, angular sampling,
+  unit conversion and diffraction-spot indexing ([PR #257](https://github.com/abTEM/abTEM/pull/257))
+    - Bloch-wave rotation ensembles: `BlochWaves(..., energy=[...]).rotate(axis, angles)` with a
+      distribution of angles computes every energy. Diffraction patterns and exit waves get an `EnergyAxis`
+      after the rotation axes, the axis order of a multislice rotation series, and each energy and
+      orientation keeps its own beams within the union beam set
+      ([PR #521](https://github.com/abTEM/abTEM/pull/521))
+- C-PRISM: `SMatrix(upsample=True)` reduces every probe from the complete plane-wave expansion of the
+  aperture, so the interpolation factor only sets the number of multislice runs. Adds
+  `CompressedSMatrixArray` and `GridScan.commensurate` ([PR #318](https://github.com/abTEM/abTEM/pull/318))
 - Phonon-loss (thermal diffuse scattering) energy-loss workflow: `EnergyResolvedAtomsEnsemble`,
   `phonon_loss_diffraction_patterns`, `momentum_resolved_spectrum` and `MomentumResolvedSpectrum`,
   the `SpectralAnnularDetector` and `SpectralSlitDetector`, and detailed-balance thermal weighting that
