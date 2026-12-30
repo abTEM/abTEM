@@ -1562,9 +1562,11 @@ class TwoWaySolver:
         if workers == 1:
             results = [solve(member) for member in members]
         else:
-            # the members are independent: one thread each (NumPy's solve and matmul
-            # release the GIL)
-            with ThreadPoolExecutor(workers) as pool:
+            # The members are independent: one thread each (NumPy's solve and matmul
+            # release the GIL). For a BLAS whose limit belongs to the process, such as
+            # OpenBLAS, the threads would restore each other's limit: the outer one
+            # restores that of the caller when they are done.
+            with threadpool_limits(limits=threads), ThreadPoolExecutor(workers) as pool:
                 results = list(pool.map(solve, members))
         module = get_array_module(waves.device)
 

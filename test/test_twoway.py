@@ -1,3 +1,5 @@
+import threading
+import time
 import warnings
 
 import ase
@@ -5,9 +7,11 @@ import ase.build
 import numpy as np
 import pytest
 from scipy.special import erf
+from threadpoolctl import threadpool_info, threadpool_limits
 from utils import _ACCELERATOR, to_host_array
 
 import abtem
+from abtem import twoway
 from abtem.core.energy import energy2sigma, energy2wavelength
 from abtem.multislice import FourierMultislice
 from abtem.potentials.iam import PotentialArray
@@ -1431,6 +1435,43 @@ def test_members_in_parallel_are_the_members_in_sequence():
     assert sequential[0].shape[:-2] == (2, 2)
     for a, b in zip(sequential, parallel):
         np.testing.assert_allclose(a.array, b.array, atol=1e-10)
+
+
+def test_parallel_members_leave_the_blas_threads_as_they_were(monkeypatch):
+    # The limit of OpenBLAS belongs to the process: a member that starts after another
+    # and ends after it restored the share of the other, so everything after the solve
+    # ran on fewer threads. The members are made to overlap in that way.
+    def blas_threads():
+        return [i["num_threads"] for i in threadpool_info() if i["user_api"] == "blas"]
+
+    both_started = threading.Barrier(2)
+    first_done = threading.Event()
+    lock = threading.Lock()
+    solve_blocks = twoway._solve_blocks
+
+    def one_at_a_time(**kwargs):
+        with lock:
+            return threadpool_limits(**kwargs)
+
+    def overlapping(coupling, kz2, *args, **kwargs):
+        both_started.wait(timeout=60)
+        if len(kz2) > 10:  # the second member, tilted, has the larger basis
+            first_done.wait(timeout=60)
+            time.sleep(0.2)  # the first one leaves its limit
+        else:
+            first_done.set()
+        return solve_blocks(coupling, kz2, *args, **kwargs)
+
+    monkeypatch.setattr(twoway, "threadpool_limits", one_at_a_time)
+    monkeypatch.setattr(twoway, "_solve_blocks", overlapping)
+    potential = coarse_graphene()
+    wave = abtem.PlaneWave(energy=COARSE_ENERGY, tilt=(np.array([0.0, 13.0]), 0.0))
+    # a limit set here would hide the error: the BLAS then belongs to this thread
+    before = blas_threads()
+    if max(before, default=1) == 1:
+        pytest.skip("the BLAS runs on a single thread")
+    TwoWaySolver(cutoff=1.5, workers=2).scatter(wave, potential)
+    assert blas_threads() == before
 
 
 @pytest.mark.float64
