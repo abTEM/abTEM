@@ -29,6 +29,7 @@ import scipy.linalg as sla
 
 from abtem.core.backend import asnumpy
 from abtem.core.energy import energy2sigma, energy2wavelength
+from abtem.integrals import ScatteringFactorProjectionIntegrals
 from abtem.potentials.iam import PotentialArray
 from abtem.tilt import _get_tilt_axes
 
@@ -47,6 +48,48 @@ _CHECKPOINT_BYTES = 4e9  # store every elimination block below this size
 _MINIMUM_CUTOFF = 4.5  # the default cutoff [1/Å] is at least this ...
 _CUTOFF_WAVENUMBERS = 2.0  # ... and this many times 1 / wavelength
 _COUPLING_CACHE_BYTES = 2e9  # precompute every slice's coupling matrix below this size
+
+
+def _transformed_atoms(potential) -> Atoms | None:
+    """The atoms of the potential in the frame of its grid, after its ``plane``,
+    ``origin`` and ``box``; None for a potential that cannot give them (a built array,
+    or one that is not made from atoms alone), which is solved in the full basis."""
+    get_atoms = getattr(potential, "get_transformed_atoms", None)
+    return None if get_atoms is None else get_atoms()
+
+
+def _check_potential(potential) -> None:
+    """Raise for a potential that the solver would silently get wrong."""
+    unit = potential
+    while unit is not None:
+        atoms = getattr(getattr(unit, "frozen_phonons", None), "atoms", ())
+        infinite = isinstance(
+            getattr(unit, "integrator", None), ScatteringFactorProjectionIntegrals
+        )
+        if infinite and len(atoms) > 0:
+            raise ValueError(
+                "TwoWaySolver needs the potential per unit thickness, but the infinite "
+                "projection (the default of Potential) puts the whole potential of an "
+                "atom in one slice. Use projection='finite'."
+            )
+        unit = getattr(unit, "potential_unit", None)
+    if tuple(potential.exit_planes) != (len(potential) - 1,):
+        raise NotImplementedError(
+            "TwoWaySolver gives the waves outside the slab only; use a potential "
+            "without exit_planes."
+        )
+
+
+def _at_slice_centres(averages):
+    """The values at the slice centres of a quantity given by its averages over the
+    slices (the first axis), to fourth order in the thickness: the average exceeds the
+    value at the centre by 1/24 of the second difference. The ends continue with their
+    own value, which leaves a uniform slab unchanged."""
+    correction = (averages[1:] - averages[:-1]) / 24
+    values = averages.copy()
+    values[:-1] -= correction
+    values[1:] += correction
+    return values
 
 
 def _candidate_operations():
@@ -381,13 +424,13 @@ class TwoWaySolver:
     supported, on the CPU, without absorption.
 
     The potential must be given on slices of equal thickness and consist of finite
-    projections, the slices thin enough to resolve the cores (about 0.01 to 0.02 Å;
-    check by halving) and sampled finely enough for the cutoff: 1 / (2 sampling) at
-    least 2 cutoff (a sampling of at most wavelength / 8 for the default cutoff). The
-    slab must start and end in vacuum. The phases of the beams carry
-    the dispersion error of the Numerov step inside the material (the part in vacuum is
-    corrected), which falls with the fourth power of the step; intensities converge
-    faster.
+    projections (the infinite projection is refused), the slices thin enough to resolve
+    the cores (about 0.01 to 0.02 Å; check by halving) and sampled finely enough for the
+    cutoff: 1 / (2 sampling) at least 2 cutoff (a sampling of at most wavelength / 8 for
+    the default cutoff). The slab must start and end in vacuum. The phases of the beams
+    carry the dispersion error of the Numerov step inside the material (the part in
+    vacuum is corrected), which falls with the fourth power of the step; intensities
+    converge faster.
 
     Parameters
     ----------
@@ -408,7 +451,7 @@ class TwoWaySolver:
         from the atoms of the potential (default True). The results agree with the full
         basis to the asymmetry of the sampled potential; a distorted structure is not
         symmetrised. A built :class:`.PotentialArray` carries no atoms and is solved in
-        the full basis.
+        the full basis, like the potentials from a charge density.
     symmetry_tolerance : float, optional
         Largest displacement [Å] by which a symmetry operation may miss an atom (default
         1e-4).
@@ -454,6 +497,12 @@ class TwoWaySolver:
         """
         from abtem.waves import Waves
 
+        _check_potential(potential)
+        if plane_wave.normalize:
+            raise NotImplementedError(
+                "TwoWaySolver solves for an incident wave of unit amplitude; use a "
+                "plane wave with normalize=False."
+            )
         waves = plane_wave.match_grid(potential).build(lazy=False)
         if waves.base_tilt != (0.0, 0.0) or _get_tilt_axes(waves):
             raise NotImplementedError("TwoWaySolver supports normal incidence only.")
@@ -487,10 +536,7 @@ class TwoWaySolver:
 
         origin, operations, translations = (0.0, 0.0), [("rot0", np.eye(2))], []
         if self.symmetry:
-            try:
-                atoms = potential.frozen_phonons.atoms  # type: ignore[attr-defined]
-            except AttributeError:
-                atoms = None
+            atoms = _transformed_atoms(potential)
             if atoms is not None and len(atoms) > 0:
                 origin, operations, translations = structure_symmetry(
                     atoms, self.symmetry_tolerance
@@ -506,7 +552,8 @@ class TwoWaySolver:
         fx = np.fft.fftfreq(nx, sampling[0])[:, None]
         fy = np.fft.fftfreq(ny, sampling[1])[None, :]
         shift = np.exp(2j * np.pi * (fx * origin[0] + fy * origin[1]))
-        fourier = np.fft.fft2(projected / h, axes=(1, 2)) / (nx * ny) * shift[None]
+        point_values = _at_slice_centres(projected / h)
+        fourier = np.fft.fft2(point_values, axes=(1, 2)) / (nx * ny) * shift[None]
         coupling = basis.coupling_function(fourier, wave_number, sigma)
         if nz * basis.number_of_orbits**2 * 16 < _COUPLING_CACHE_BYTES:
             cache = np.stack([coupling(n) for n in range(nz)])

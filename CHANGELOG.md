@@ -18,6 +18,9 @@ Features:
   The beam cutoff follows the energy by default (twice 1 / wavelength, at least 4.5 1/Å), which converges the propagating
   beams to about a percent; that is expensive, and `cutoff` takes a smaller value for a cheaper solution
   Normal incidence, on the CPU, without absorption
+  The potential needs the finite projection; the infinite one is refused, as are potentials with exit planes and normalized
+  waves. The averages of the potential over the slices are converted to its values at the slice centres, so that the error
+  falls with the fourth power of the slice thickness
   ([PR #633](https://github.com/abTEM/abTEM/pull/633))
 - `CrystalPotential(..., correct_surfaces=...)` calculates the slices at the entrance and exit surfaces of the crystal
   as they are in a slab, by default for a unit with a finite projection. Without it the crystal is a periodic stack,
