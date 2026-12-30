@@ -671,6 +671,54 @@ def _translate_along_z(atoms: Atoms, shift: float) -> None:
     atoms.positions[:, 2] = (atoms.positions[:, 2] + shift) % float(atoms.cell[2, 2])
 
 
+def _cut_box_keeps_its_atoms(
+    atoms: Atoms, placed: Atoms, box, plane, origin, z_shift: float
+) -> bool:
+    """Whether the box that `cut_cell` cuts out of the repeated `atoms` still holds
+    its atoms, `placed`, when they are translated along z by `z_shift`. An atom that
+    leaves the box is not wrapped: it is replaced by the plane beyond the other face
+    when the height is a whole number of periods, and otherwise lost."""
+    if z_shift == 0.0:
+        return True
+
+    # Only a plane on a face may change places with its image on the other face.
+    height, tolerance = float(box[2]), 1e-6
+    z = placed.positions[:, 2]
+    inner = z[(z > tolerance) & (z < height - tolerance)] + z_shift
+    if np.any((inner < 0.0) | (inner >= height)):
+        return False
+
+    frame = _plane_frame(atoms, plane)
+    translated = cut_cell(
+        atoms,
+        cell=box,
+        plane=plane,
+        origin=tuple(np.asarray(origin, dtype=float) - z_shift * frame[:, 2]),
+    )
+    return len(translated) == len(placed)
+
+
+def _warn_if_slicing_of_translated_atoms(atoms: Atoms, slice_thickness) -> None:
+    """Warn when the given slice thicknesses are the ones `commensurate_slicing`
+    chooses for the atoms translated along z: another potential's `slice_thickness`,
+    given without its `z_shift`."""
+    given = np.asarray(slice_thickness, dtype=float)
+    if given.ndim != 1 or not len(given) or not np.all(given > 0.0):
+        return  # refused where the thicknesses are validated
+    chosen, z_shift = commensurate_slicing(atoms, target_thickness=float(given.max()))
+    if z_shift == 0.0 or len(chosen) != len(given):
+        return
+    if not np.allclose(chosen, given, rtol=0.0, atol=1e-6):
+        return
+    warnings.warn(
+        "The given slice_thickness fits these atoms translated along z by "
+        f"{z_shift:.4g} Å, but no z_shift is given, so slice limits can cut through "
+        "atomic planes. If the thicknesses are those of another potential, give its "
+        "`z_shift` too; give `z_shift=0.0` to use them as they are.",
+        stacklevel=_stacklevel_outside_package(),
+    )
+
+
 def _resolve_grid_and_slicing(
     frozen_phonons: BaseFrozenPhonons,
     gpts,
@@ -683,6 +731,7 @@ def _resolve_grid_and_slicing(
     origin,
     periodic: bool,
     z_shift: Optional[float] = None,
+    splits_planes: bool = False,
 ):
     """
     The `gpts`, `sampling` and `slice_thickness` a field built from atoms is given,
@@ -700,8 +749,13 @@ def _resolve_grid_and_slicing(
     `z_shift` of `commensurate_slicing`, which describes the rule; the translation
     is returned, and the field applies it to its placed atoms. It is zero for atoms
     that are not periodic along z, for atoms that are not plain `Atoms` or frozen
-    phonons of one structure, and for a slicing that is given. A `z_shift` that is
-    given is used as it is, and the slicing is that of the atoms translated by it.
+    phonons of one structure, for a box cut out of the structure that would lose atoms
+    by it, and for a slicing that is given. A `z_shift` that is given is used as it
+    is, and the slicing is that of the atoms translated by it.
+
+    `splits_planes` says that a slice limit on an atomic plane splits it between two
+    slices (a finite projection, or frozen phonons). Slice thicknesses that are given
+    without a `z_shift`, but are those of the translated atoms, then raise a warning.
     """
     if num_slices is not None:
         if slice_thickness is not None:
@@ -744,7 +798,8 @@ def _resolve_grid_and_slicing(
         and np.prod(frozen_phonons.ensemble_shape) > 1
     )
     atoms = frozen_phonons.atoms
-    search = commensurate and not has_multiple_configs and isinstance(atoms, Atoms)
+    is_atoms = not has_multiple_configs and isinstance(atoms, Atoms)
+    search = commensurate and is_atoms
     # Atoms that are not periodic along an axis of the potential (e.g. a
     # nanoparticle, or a slab along its vacuum) are not translationally repeated
     # along it, so commensurability has no meaning there.
@@ -842,17 +897,28 @@ def _resolve_grid_and_slicing(
                 slice_thickness = commensurate_slice_thickness(
                     translated, target_thickness=target_thickness
                 )
-            elif periodic or needs_transform:
+            else:
                 # A non-periodic potential of atoms it does not transform takes the
                 # atoms as they are, and never wraps them; one it cuts out of the
-                # repeated structure moves the box instead.
-                slice_thickness, resolved_shift = commensurate_slicing(
-                    placed_atoms, target_thickness=target_thickness
-                )
-            else:
-                slice_thickness = commensurate_slice_thickness(
-                    placed_atoms, target_thickness=target_thickness
-                )
+                # repeated structure moves the box instead, which must not lose atoms.
+                translate = periodic or needs_transform
+                if translate:
+                    slice_thickness, resolved_shift = commensurate_slicing(
+                        placed_atoms, target_thickness=target_thickness
+                    )
+                    translate = periodic or _cut_box_keeps_its_atoms(
+                        atoms, placed_atoms, placed_box, plane, origin, resolved_shift
+                    )
+                if not translate:
+                    resolved_shift = 0.0
+                    slice_thickness = commensurate_slice_thickness(
+                        placed_atoms, target_thickness=target_thickness
+                    )
+        elif splits_planes and z_shift is None and periodic:
+            pbc_z = _pbc_in_plane_frame(atoms.pbc, plane)[2] if is_atoms else False
+            placed_atoms = get_placed_atoms() if pbc_z else None
+            if placed_atoms is not None:
+                _warn_if_slicing_of_translated_atoms(placed_atoms, slice_thickness)
 
     return gpts, sampling, slice_thickness, gpts_is_default, resolved_shift
 
@@ -1401,6 +1467,10 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
             origin=origin,
             periodic=periodic,
             z_shift=z_shift,
+            splits_planes=(
+                integrator.finite
+                or not isinstance(self._frozen_phonons, DummyFrozenPhonons)
+            ),
         )
         self._z_shift = float(z_shift)
 
@@ -1524,7 +1594,10 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
         they are placed in its box and before they are sliced, wrapping them (the
         atoms are periodic along z). By default the commensurate slicing chooses it,
         by the rule of `abtem.slicing.commensurate_slicing`. It is zero when the
-        slicing is given, or the atoms are not periodic along z.
+        slicing is given, the atoms are not periodic along z, or a non-periodic
+        potential would lose atoms of its box by it.
+        Another potential made with this one's `slice_thickness` needs its `z_shift`
+        too.
 
         The potential slices its atoms, `get_transformed_atoms(translate=True)` and
         the configurations of `to_atoms_ensemble`, translated by it. The atoms of
@@ -2084,7 +2157,8 @@ class Potential(_FieldBuilderFromAtoms, BasePotential):
         slices that are no thicker than the thickness.
         The slice thickness may also be given as a sequence of values for each slice,
         which is used exactly as given; an error is raised if the sum of slice
-        thicknesses is not equal to the height of the potential.
+        thicknesses is not equal to the height of the potential. The
+        `slice_thickness` of another potential goes with its `z_shift`: give both.
     parametrization : 'lobato' or 'kirkland', optional
         The potential parametrization describes the radial dependence of the potential
         for each element. Two of the most accurate parametrizations are available
@@ -2181,7 +2255,8 @@ class Potential(_FieldBuilderFromAtoms, BasePotential):
         (`get_transformed_atoms(translate=True)`, `to_atoms_ensemble`); the atoms
         given and `get_transformed_atoms()` are not translated. A given
         `slice_thickness` sequence, `num_slices` and `commensurate=False` leave it at
-        zero, and `z_shift=0.0` gives the slicing of abTEM 1.1.
+        zero, as does a box cut out of the atoms with `periodic=False` that would lose
+        atoms by it, and `z_shift=0.0` gives the slicing of abTEM 1.1.
     """
 
     _exclude_from_copy = ("parametrization", "projection")
@@ -3976,6 +4051,7 @@ class CrystalPotential(_PotentialBuilder):
                 atoms,
                 gpts=pool_unit._valid_gpts,
                 slice_thickness=slice_thickness,
+                z_shift=0.0,  # the configurations are in the frame of the slices
                 integrator=pool_unit.integrator,
                 device=pool_unit.device,
             )

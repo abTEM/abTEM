@@ -2579,6 +2579,7 @@ def test_non_periodic_default_grid_follows_the_atoms_cut_out_of_the_default_box(
     )
     reference = abtem.Potential(
         cut_cell(atoms, cell=potential.box, origin=origin),
+        z_shift=potential.z_shift,
     )
     assert (potential.gpts, len(potential.slice_thickness)) == (
         reference.gpts,

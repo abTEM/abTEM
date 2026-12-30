@@ -55,7 +55,13 @@ def _slab(atoms, repetitions, vacuum, slice_thickness, gpts):
     n_unit = len(slice_thickness) // repetitions
     thickness = tuple(slice_thickness[:n_unit]) * (repetitions + 2 * vacuum)
     array = (
-        Potential(slab, gpts=gpts, slice_thickness=thickness, projection="finite")
+        Potential(
+            slab,
+            gpts=gpts,
+            slice_thickness=thickness,
+            projection="finite",
+            z_shift=0.0,  # the slab is in the frame of these slices
+        )
         .build(lazy=False)
         .array
     )

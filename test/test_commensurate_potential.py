@@ -1364,6 +1364,71 @@ def test_atoms_are_translated_only_by_the_commensurate_slicing_of_a_periodic_cel
     assert potential.z_shift == 0.0
 
 
+@pytest.mark.parametrize("projection", ["infinite", "finite"])
+@pytest.mark.parametrize("height", [8.22, 12.29, 13.77])
+def test_a_box_cut_from_a_crystal_keeps_its_first_plane(height, projection):
+    """The last plane is just below the exit face, closer than the tolerance to the
+    image of the plane at z = 0. Atoms cut out of the crystal are not wrapped, so a
+    translation chosen for that merged plane moved the first one out of the box."""
+    kwargs = dict(
+        gpts=32, box=(5.43, 5.43, height), periodic=False, projection=projection
+    )
+    potential = abtem.Potential(bulk("Si", cubic=True), **kwargs)
+    plain = abtem.Potential(bulk("Si", cubic=True), commensurate=False, **kwargs)
+
+    assert potential.z_shift == 0.0
+    z = potential.get_transformed_atoms(translate=True).positions[:, 2]
+    # a finite projection also holds the atoms around the box
+    assert np.abs(z).min() == pytest.approx(0.0, abs=1e-9)
+    total = potential.build(lazy=False).array.sum()
+    assert total == pytest.approx(plain.build(lazy=False).array.sum(), rel=1e-4)
+
+
+@pytest.mark.parametrize("case", ["finite", "frozen-phonons", "vacancy", "vacuum"])
+def test_slices_of_another_potential_without_its_z_shift_warn(case):
+    """`slice_thickness` of a translated potential puts slice limits on the planes of
+    the atoms as given; with its `z_shift` the slices are the same."""
+    atoms = bulk("Si", cubic=True) * (1, 1, 3)
+    if case == "vacuum":
+        atoms.cell[2, 2] += 7.3
+    kwargs = dict(gpts=32, projection="finite")
+    if case == "frozen-phonons":
+        kwargs["projection"] = "infinite"
+    potential = abtem.Potential(atoms, slice_thickness=1.0, **kwargs)
+    other = atoms.copy()
+    if case == "vacancy":
+        del other[5]
+    if case == "frozen-phonons":
+        other = abtem.FrozenPhonons(atoms, 2, sigmas=0.05, seed=1)
+    kwargs["slice_thickness"] = potential.slice_thickness
+
+    with pytest.warns(UserWarning, match="z_shift"):
+        abtem.Potential(other, **kwargs)
+
+    # the tests turn warnings into errors: none of these warns
+    abtem.Potential(other, z_shift=0.0, **kwargs)
+    same = abtem.Potential(other, z_shift=potential.z_shift, **kwargs)
+    same.copy()
+    if case in ("finite", "vacuum"):
+        np.testing.assert_array_equal(
+            same.build(lazy=True).compute().array, potential.build(lazy=False).array
+        )
+
+
+def test_given_slices_that_do_not_split_a_plane_do_not_warn():
+    atoms = bulk("Si", cubic=True) * (1, 1, 3)
+    potential = abtem.Potential(atoms, gpts=32, slice_thickness=2.0)
+    # a static infinite projection puts each plane in one slice either way
+    abtem.Potential(atoms, gpts=32, slice_thickness=potential.slice_thickness)
+    # the slices of the atoms as they are
+    plain = abtem.Potential(atoms, gpts=32, slice_thickness=2.0, z_shift=0.0)
+    kwargs = dict(gpts=32, projection="finite")
+    abtem.Potential(atoms, slice_thickness=plain.slice_thickness, **kwargs)
+    # and of atoms that need no translation
+    placed = potential.get_transformed_atoms(translate=True)
+    abtem.Potential(placed, slice_thickness=potential.slice_thickness, **kwargs)
+
+
 def test_a_plane_and_a_hand_rotated_crystal_are_translated_alike():
     atoms = bulk("Si", cubic=True) * (2, 2, 2)
     rotated = atoms.copy()
