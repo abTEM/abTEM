@@ -70,6 +70,9 @@ Bugfixes:
   beyond the width. A slit of width 0 stays a line cut, weighted as a strip `min(sampling)` wide (one pixel row
   for square pixels), a negative slit width raises a `ValueError`, and so does a negative `width` in
   `interpolate_line` and `interpolate_line_at_position`, where it was a line cut
+- `GPAWPotential` with `FrozenPhonons` can be built in chunks of several configurations: its partition had one entry
+  per configuration instead of one per chunk, so `chunks` greater than 1 failed, lazy and eager alike (the default of
+  one configuration per chunk was not affected) ([PR #679](https://github.com/abTEM/abTEM/pull/679))
 
 Performance:
 
@@ -153,9 +156,6 @@ Bugfixes:
   GPU 1 and `0` on GPU 0; `1` raised a `TypeError` and `0` was ignored, spanning every GPU. `false` no longer spans
   every GPU either: it reaches dask-cuda's own error about `CUDA_VISIBLE_DEVICES`
   ([PR #734](https://github.com/abTEM/abTEM/pull/734))
-- `GPAWPotential` with `FrozenPhonons` can be built in chunks of several configurations: its partition had one entry
-  per configuration instead of one per chunk, so `chunks` greater than 1 failed, lazy and eager alike (the default of
-  one configuration per chunk was not affected) ([PR #679](https://github.com/abTEM/abTEM/pull/679))
 
 ## 1.1.0
 
