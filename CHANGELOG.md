@@ -85,12 +85,6 @@ Documentation:
   and diffuse intensity, the momentum-resolved spectrum $S(q, E)$, the spectral detectors and detailed-balance
   thermal weighting
 
-Tests:
-
-- The test suite runs about a sixth faster and its slow tests (`--runslow`) in a fifth of the time, with the same
-  coverage: idle OpenMP threads no longer take cores from the other pytest-xdist workers, one expensive set-up runs
-  once, and overlapping tests are merged
-
 Planned for this release (not yet merged):
 
 - Support for skewed pixels (non-orthogonal x,y,z cell axes) ([PR #282](https://github.com/abTEM/abTEM/pull/282))
@@ -122,6 +116,13 @@ Bugfixes:
   GPU 1 and `0` on GPU 0; `1` raised a `TypeError` and `0` was ignored, spanning every GPU. `false` no longer spans
   every GPU either: it reaches dask-cuda's own error about `CUDA_VISIBLE_DEVICES`
   ([PR #734](https://github.com/abTEM/abTEM/pull/734))
+
+Tests:
+
+- The test suite runs about a sixth faster and its slow tests (`--runslow`) in a fifth of the time, with the same
+  coverage: idle OpenMP threads no longer take cores from the other pytest-xdist workers, one expensive set-up runs
+  once, and overlapping tests are merged
+  ([PR #755](https://github.com/abTEM/abTEM/pull/755))
 
 ## 1.1.0
 
