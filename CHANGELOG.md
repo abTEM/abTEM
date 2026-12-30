@@ -106,6 +106,17 @@ Bugfixes:
   GPU 1 and `0` on GPU 0; `1` raised a `TypeError` and `0` was ignored, spanning every GPU. `false` no longer spans
   every GPU either: it reaches dask-cuda's own error about `CUDA_VISIBLE_DEVICES`
   ([PR #734](https://github.com/abTEM/abTEM/pull/734))
+- `max_batch` of a lazy `Potential.build()` (and of the builds of `CrystalPotential`, `ChargeDensityPotential`,
+  `GPAWPotential`, `MagneticField` and `VectorPotential`) sets the size of a dask chunk along the slice axis; it
+  had no effect, and the whole slice range was always one chunk. An integer gives at most that many slices per
+  chunk, and `"auto"` as many as the memory budget or `potential.slice-chunk-size` allows for the members of one
+  chunk. The default `None` keeps one chunk, as before. Each chunk repeats the setup of the potential for its
+  members, so small chunks cost build time, and a lazy multislice joins the chunks of a lazily built potential into
+  one array, as it does a single chunk, so chunking saves no memory there. A `max_batch` of any build (an eager one
+  too), a `chunk_size` of any `generate_chunked_slices` and a `potential_chunk_size` of a multislice (that of a
+  phase-scrambled crystal too, which does not read it) that is not a positive integer or `"auto"` raises a
+  `ValueError` naming it at the call, not at the first slice or at `compute()`, where these failed with a `ZeroDivisionError`, `AssertionError` or `TypeError`, a bool was taken as 1, and a
+  build ignored them; `max_batch` also accepts `None` ([PR #745](https://github.com/abTEM/abTEM/pull/745))
 
 ## 1.1.0
 
