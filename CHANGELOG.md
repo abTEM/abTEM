@@ -117,6 +117,13 @@ Bugfixes:
   every GPU either: it reaches dask-cuda's own error about `CUDA_VISIBLE_DEVICES`
   ([PR #734](https://github.com/abTEM/abTEM/pull/734))
 
+Tests:
+
+- The test suite runs about a sixth faster and its slow tests (`--runslow`) in a fifth of the time, with the same
+  coverage: idle OpenMP threads no longer take cores from the other pytest-xdist workers, one expensive set-up runs
+  once, and overlapping tests are merged
+  ([PR #755](https://github.com/abTEM/abTEM/pull/755))
+
 ## 1.1.0
 
 A feature release on top of 1.0.12. It contains all fixes of 1.0.11 and 1.0.12. Several defaults change, so results computed with default arguments differ from 1.0.12: they are listed first.

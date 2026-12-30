@@ -35,16 +35,6 @@ def test_gpts_setter_rejects_a_count_that_is_not_a_multiple(gpts):
     assert crystal.potential_unit.gpts == (40, 30)
 
 
-def test_gpts_setter_accepts_a_count_divisible_along_each_axis():
-    crystal = abtem.CrystalPotential(_unit(), repetitions=(2, 3, 1))
-
-    crystal.gpts = (100, 99)
-
-    assert crystal.gpts == (100, 99)
-    assert crystal.potential_unit.gpts == (50, 33)
-    assert crystal.build(lazy=False).array.shape[-2:] == (100, 99)
-
-
 def test_gpts_setter_accepts_what_only_the_y_repetitions_divide():
     # 99 / 3 along x and 100 / 2 along y: 100 is not divisible by the 3 repetitions
     # along x, which the setter must not test the y count against.

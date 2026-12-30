@@ -368,6 +368,19 @@ class TestChunkedSlicesCorrectness:
             reconstructed = np.concatenate([c.array for c in chunks], axis=0)
             assert reconstructed.shape == built.array.shape, chunk_size
             assert np.allclose(reconstructed, built.array), chunk_size
+            thicknesses = sum((tuple(c.slice_thickness) for c in chunks), ())
+            assert thicknesses == si_potential.slice_thickness, chunk_size
+
+    def test_chunks_of_a_potential_array_keep_their_own_slice_thicknesses(self):
+        thicknesses = (0.5, 1.0, 1.5, 2.0, 2.5)
+        array = np.arange(5 * 4 * 4, dtype=np.float32).reshape(5, 4, 4)
+        potential = PotentialArray(array, slice_thickness=thicknesses, extent=4.0)
+
+        for chunk_size in (1, 2, 3):
+            chunks = list(potential.generate_chunked_slices(chunk_size=chunk_size))
+
+            assert sum((tuple(c.slice_thickness) for c in chunks), ()) == thicknesses
+            np.testing.assert_array_equal(np.concatenate([c.array for c in chunks]), array)
 
     def test_exit_planes_preserved_across_chunks(self, si_potential_with_exit_planes):
         """Exit planes must be correctly assigned regardless of chunk boundaries."""
@@ -385,16 +398,6 @@ class TestChunkedSlicesCorrectness:
                 )
                 offset += n
             assert offset == len(potential)
-
-    def test_slice_thicknesses_preserved(self, si_potential):
-        """Slice thicknesses must match the original across all chunks."""
-        ref_thickness = si_potential.slice_thickness
-        for chunk_size in [2, 4]:
-            thicknesses = []
-            for chunk in si_potential.generate_chunked_slices(chunk_size=chunk_size):
-                thicknesses.extend(chunk.slice_thickness)
-            assert tuple(thicknesses) == ref_thickness
-
 
 class TestPotentialArrayChunkedSlices:
     """Verify chunked slices on pre-built PotentialArray."""

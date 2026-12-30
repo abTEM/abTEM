@@ -374,6 +374,9 @@ def _scenario(name, runs):
     return runs[name]
 
 
+# One pytest-xdist worker, or each worker that gets one of these tests starts the
+# interpreters of `runs` again.
+@pytest.mark.xdist_group("numba_import_orders")
 @pytest.mark.parametrize("name", _SCENARIOS)
 class TestEveryImportOrder:
     """``OMP_NUM_THREADS`` reaches the ``parallel=True`` kernels, the

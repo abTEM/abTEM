@@ -168,6 +168,9 @@ def _cap_threads_per_worker(config):
         "VECLIB_MAXIMUM_THREADS",
     ):
         os.environ.setdefault(name, "1")
+    # An OpenMP thread that has finished its share of a Numba kernel by default
+    # spins while it waits for the next one, on a core that another worker needs.
+    os.environ.setdefault("OMP_WAIT_POLICY", "passive")
     threads = max((os.cpu_count() or 1) // workers, 2)
     for name in ("NUMBA_NUM_THREADS", "DASK_NUM_WORKERS"):
         os.environ.setdefault(name, str(threads))

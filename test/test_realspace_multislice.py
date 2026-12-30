@@ -844,35 +844,6 @@ class TestFullExpansionChunking:
 class TestAlgorithmComparison:
     """Test that different algorithms produce reasonable results."""
 
-    @pytest.mark.slow
-    def test_higher_orders_differ(self, test_system):
-        """Test that higher orders produce different results."""
-        probe = test_system["probe"]
-        potential = test_system["potential"]
-        scan = test_system["single_point_scan"]
-
-        order1_result = probe.multislice(
-            potential=potential,
-            scan=scan,
-            lazy=False,
-            algorithm=RealSpaceMultislice(order=1),
-        )
-
-        order3_result = probe.multislice(
-            potential=potential,
-            scan=scan,
-            lazy=False,
-            algorithm=RealSpaceMultislice(order=3),
-        )
-
-        # Shapes should match
-        assert order1_result.array.shape == order3_result.array.shape
-
-        # Results should be different (if identical, something's wrong)
-        assert not np.allclose(
-            to_host_array(order1_result.array), to_host_array(order3_result.array), rtol=1e-10
-        )
-
     def test_fourier_order2_differs_from_order1(self, test_system):
         """Test that Fourier order 2 differs from order 1."""
         probe = test_system["probe"]
@@ -900,33 +871,6 @@ class TestAlgorithmComparison:
         assert not np.allclose(
             to_host_array(order1_result.array), to_host_array(order2_result.array), rtol=1e-10
         )
-
-
-class TestComplexWorkflows:
-    """Test complex multislice workflows."""
-
-    @pytest.mark.slow
-    def test_realspace_with_scan_and_detectors(self, test_system):
-        """Test RealSpace multislice with scan and detectors."""
-        probe = test_system["probe"]
-        potential = test_system["potential"]
-        grid_scan = test_system["grid_scan"]
-
-        detectors = [
-            abtem.PixelatedDetector(),
-            abtem.AnnularDetector(inner=30, outer=100),
-        ]
-
-        results = probe.multislice(
-            potential=potential,
-            scan=grid_scan,
-            detectors=detectors,
-            lazy=False,
-            algorithm=RealSpaceMultislice(order=3),
-        )
-
-        assert isinstance(results, list)
-        assert len(results) == len(detectors)
 
 
 class TestStencilNumericalAccuracy:

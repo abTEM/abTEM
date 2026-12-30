@@ -2337,6 +2337,9 @@ def test_bloch_diffraction_patterns_do_not_depend_on_the_eigh_solver(monkeypatch
 
 
 @pytest.mark.slow
+@pytest.mark.skipif(
+    not _COMPLEX_EIGH_NEEDS_EVR, reason="only Accelerate refuses these matrices"
+)
 def test_eigh_of_a_complex_matrix_of_an_even_size_above_3000():
     """Accelerate's ZHEEVD refused these (see `_COMPLEX_EIGH_NEEDS_EVR`): the
     workspace it asks for, 1 + 5n + 2n^2, is odd for an even n and rounded down in

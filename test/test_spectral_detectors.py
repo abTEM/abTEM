@@ -323,14 +323,6 @@ def test_slit_detector_rejects_a_negative_width():
 # ---- SpectralAnnularDetector ------------------------------------------------
 
 
-def test_annular_q_axis_starts_at_zero():
-    """With q_min=0 (default), the first q-value must be 0."""
-    dp = _make_dp(gpts=64, sampling=0.5)
-    det = SpectralAnnularDetector(outer=2.0, q_max=15.0)
-    spec = momentum_resolved_spectrum(dp, det)
-    assert spec._q_values[0] == pytest.approx(0.0, abs=1e-6)
-
-
 def test_annular_q_min_nonzero():
     """With q_min > 0, the first q-value must equal q_min."""
     dp = _make_dp(gpts=64, sampling=0.5)

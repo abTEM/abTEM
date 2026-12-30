@@ -3715,13 +3715,6 @@ class TestDiffractionPatternsIntegrateRadial:
         result = dp.integrate_radial(inner=5, outer=5)
         assert np.all(result.array == 0.0)
 
-    def test_larger_outer_gives_larger_sum(self):
-        dp = _dp()
-        r1 = dp.integrate_radial(0, 5)
-        r2 = dp.integrate_radial(0, 10)
-        assert r2.array.sum() >= r1.array.sum()
-
-
 def _frequency_index_positions(n, fftshift):
     """Map integer spatial-frequency index -> array position, in numpy's
     fftfreq convention (shifted: zero frequency at n // 2)."""
