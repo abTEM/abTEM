@@ -1,8 +1,8 @@
+import copy
 import itertools
 import math
 from collections import defaultdict
 from dataclasses import dataclass
-from functools import partial
 from typing import TYPE_CHECKING, List, Tuple, Union
 
 import dask.array as da
@@ -18,7 +18,7 @@ from abtem.core.axes import (
 from abtem.core.backend import get_array_module
 from abtem.core.blockwise import array_namespace
 from abtem.core.chunks import validate_chunks
-from abtem.core.ensemble import partition_blocks
+from abtem.core.ensemble import block_rebuilder, partition_blocks
 from abtem.transform import ArrayObjectTransform
 
 if TYPE_CHECKING:
@@ -220,12 +220,13 @@ def reduce_plasmon_axes(measurement):
 
     array = da.concatenate(new_array, axis=plasmon_axis_index)
 
-    kwargs = measurement._copy_kwargs(exclude=("array",))
-    kwargs["ensemble_axes_metadata"][plasmon_axis_index] = OrdinalAxis(
+    ensemble_axes_metadata = copy.deepcopy(measurement.ensemble_axes_metadata)
+    ensemble_axes_metadata[plasmon_axis_index] = OrdinalAxis(
         label="", values=axis_values
     )
-
-    return measurement.__class__(array, **kwargs)
+    return measurement._with_array(
+        array, ensemble_axes_metadata=ensemble_axes_metadata
+    )
 
 
 class PlasmonScatteringEvents(ArrayObjectTransform):
@@ -385,22 +386,16 @@ class PlasmonScatteringEvents(ArrayObjectTransform):
         ]
 
     @classmethod
-    def _from_partitioned_args_func(cls, *args, **kwargs):
-        args = args[0]
-        if hasattr(args, "item"):
-            args = args.item()
-
-        kwargs["depths"] = args["depths"]
-        kwargs["radial_angles"] = args["radial_angles"]
-        kwargs["azimuthal_angles"] = args["azimuthal_angles"]
-        kwargs["weights"] = args["weights"]
-        return cls(**kwargs)
+    def _from_block_entry(cls, events, **kwargs):
+        return cls(**events, **kwargs)
 
     def _from_partitioned_args(self):
         kwargs = self._copy_kwargs(
-            exclude=("depths", "radial_angles", "azimuthal_angles")
+            exclude=("depths", "radial_angles", "azimuthal_angles", "weights")
         )
-        return partial(self._from_partitioned_args_func, **kwargs)
+        return block_rebuilder(
+            self._from_block_entry, len(self.ensemble_shape), **kwargs
+        )
 
     def _partition_args(self, chunks: int = 1, lazy: bool = True):
         chunks = validate_chunks(self.ensemble_shape, chunks)
@@ -426,12 +421,11 @@ class PlasmonScatteringEvents(ArrayObjectTransform):
             array, self.ensemble_shape + (1,) * len(waves.shape)
         )
 
-        kwargs = waves._copy_kwargs(exclude=("array",))
-        kwargs["array"] = array
-        kwargs["ensemble_axes_metadata"] = (
-            self.ensemble_axes_metadata + kwargs["ensemble_axes_metadata"]
+        return waves._with_array(
+            array,
+            ensemble_axes_metadata=self.ensemble_axes_metadata
+            + copy.deepcopy(waves.ensemble_axes_metadata),
         )
-        return waves.__class__(**kwargs)
 
 
 class MonteCarloPlasmons:

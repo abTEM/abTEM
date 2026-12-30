@@ -2631,10 +2631,7 @@ class CompressedSMatrixArray(BaseSMatrix, CopyMixin, EqualityMixin):
         # which a diffraction pattern at the reference depth keeps
         exit_waves = waves
         if self._detects_the_wave(detectors):
-            exit_waves = Waves(
-                self._to_exit_reference(waves_array),
-                **waves._copy_kwargs(exclude=("array",)),
-            )
+            exit_waves = waves._with_array(self._to_exit_reference(waves_array))
 
         indices = ctf_slics + slics
 
@@ -5238,6 +5235,9 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
             :class:`WavesDetector` is given.
         """
 
+        # warned here, not in `reduce`, so that the warning points at the caller
+        _warn_reduction_scheme_deprecated("reduction_scheme", reduction_scheme)
+
         if scan is None:
             # the whole extent at the probe's Nyquist sampling, as for any scan
             scan = GridScan()
@@ -5250,7 +5250,6 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
             max_batch_reduction=max_batch_reduction,
             max_batch_multislice=max_batch_multislice,
             ctf=ctf,
-            reduction_scheme=reduction_scheme,
             disable_s_matrix_chunks=disable_s_matrix_chunks,
             lazy=lazy,
         )

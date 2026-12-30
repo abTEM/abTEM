@@ -770,16 +770,6 @@ complex_labels = {
     unit: category for category, units in categories.items() for unit in units
 }
 
-# labels = {"phase"}
-#
-# class ComplexScaleAxis:
-#     label: str = ""
-#     units: str = None
-#     _tex_label: str | None = None
-#
-#     def format_label(self):
-#         return format_label(self)
-
 
 def _normalized_axis_weights(axis: AxisMetadata, n: int) -> Optional[np.ndarray]:
     """Return the probability weights of an ensemble axis normalized to sum to one,

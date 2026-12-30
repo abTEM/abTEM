@@ -1207,7 +1207,8 @@ class TestCrystalPotentialChunking:
         and draws no fresh one."""
         unit = _frozen_phonon_crystal(6, (1, 1, 1)).potential_unit.build(lazy=False)
         crystal = CrystalPotential(unit, (2, 3, 2))
-        args = crystal._partition_args(lazy=False)
+        # the crystal's only block, indexed out of the partition as generate_blocks does
+        args = tuple(blocks[()] for blocks in crystal._partition_args(lazy=False))
 
         drawn = []
         seed_sequence = np.random.SeedSequence

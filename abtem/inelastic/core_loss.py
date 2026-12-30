@@ -9,7 +9,6 @@ from abc import ABCMeta, abstractmethod
 from bisect import bisect_left
 from typing import TYPE_CHECKING, Self
 
-import dask
 import numpy as np
 from ase import Atom, Atoms, units
 from ase.data import chemical_symbols
@@ -1464,15 +1463,11 @@ class TransitionPotentialArray(ArrayObject, BaseTransitionPotential):
 
             array = array.reshape((-1,) + array.shape[2:])
 
-        d = waves._copy_kwargs(exclude=("array",))
-        d["array"] = array
-
-        ensemble_axes_metadata = [AxisMetadata(label="sites")]
-
-        d["ensemble_axes_metadata"] = (
-            ensemble_axes_metadata + d["ensemble_axes_metadata"]
+        return waves._with_array(
+            array,
+            ensemble_axes_metadata=[AxisMetadata(label="sites")]
+            + copy.deepcopy(waves.ensemble_axes_metadata),
         )
-        return waves.__class__(**d)
 
     def _get_site_ceiling(self, max_batch, waves: Waves, limit) -> int:
         """The real per-chunk site ceiling max_batch/the VRAM budget allows,
@@ -1711,8 +1706,7 @@ class _SitesPerConfiguration:
         than with its own.
         """
         from abtem.core.chunks import iterate_chunk_ranges
-        from abtem.core.ensemble import _wrap_with_array
-        from abtem.core.utils import itemset
+        from abtem.core.ensemble import partition_entries
 
         if len(potential_args) != 1:
             raise NotImplementedError(
@@ -1728,54 +1722,18 @@ class _SitesPerConfiguration:
                 f"{tuple(potential_blocks.shape)}, its sites into {numblocks}"
             )
 
-        site_blocks = np.empty(numblocks, dtype=object)
-        for block_indices, chunk_range in iterate_chunk_ranges(chunks):
-            itemset(
-                site_blocks,
-                block_indices,
+        if lazy:
+            # as delayed objects, which partition_entries evaluates in the graph
+            potential_blocks = potential_blocks.to_delayed()
+
+        # An entry holds the sites of its own configurations only.
+        entries = np.empty(numblocks, dtype=object)
+        for index, chunk_range in iterate_chunk_ranges(chunks):
+            entries[index] = (
+                potential_blocks[index],
                 _SitesPerConfiguration(self._sites[chunk_range]),
             )
-
-        if not lazy:
-            paired = np.empty(numblocks, dtype=object)
-            for index in np.ndindex(numblocks):
-                itemset(paired, index, (potential_blocks[index], site_blocks[index]))
-            return (paired,)
-
-        import dask.array as da
-
-        ndims = len(numblocks)
-
-        # One graph node per block of sites, so a task receives the sites of
-        # its own configurations only.
-        def _nested(prefix):
-            if len(prefix) == ndims:
-                return da.from_delayed(
-                    dask.delayed(_wrap_with_array)(site_blocks[prefix], ndims),
-                    shape=(1,) * ndims,
-                    dtype=object,
-                )
-            return [_nested(prefix + (i,)) for i in range(numblocks[len(prefix)])]
-
-        lazy_site_blocks = da.block(_nested(()))
-
-        def _pair(potential_block, sites_block):
-            return _wrap_with_array((potential_block, sites_block.item()), ndims)
-
-        index = tuple(range(ndims))
-        paired = da.blockwise(
-            _pair,
-            index,
-            potential_blocks,
-            index,
-            lazy_site_blocks,
-            index,
-            align_arrays=False,
-            concatenate=True,
-            dtype=object,
-            meta=np.array((), dtype=object),
-        )
-        return (paired,)
+        return (partition_entries(entries, lazy),)
 
 
 def _sites_differ_per_configuration(potential) -> bool:

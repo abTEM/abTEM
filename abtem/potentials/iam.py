@@ -45,10 +45,22 @@ from abtem.core.axes import (
     _find_axes_type,
 )
 from abtem.core.backend import get_array_module, validate_device
-from abtem.core.chunks import Chunks, chunk_ranges, generate_chunks, validate_chunks
+from abtem.core.blockwise import map_kernel
+from abtem.core.chunks import (
+    Chunks,
+    generate_chunks,
+    iterate_chunk_ranges,
+    validate_chunks,
+)
 from abtem.core.complex import complex_exponential, complex_exponential_scaled
 from abtem.core.energy import Accelerator, HasAcceleratorMixin, energy2sigma
-from abtem.core.ensemble import Ensemble, _wrap_with_array, unpack_blockwise_args
+from abtem.core.ensemble import (
+    Ensemble,
+    _wrap_with_array,
+    block_rebuilder,
+    partition_entries,
+    unpack_blockwise_args,
+)
 from abtem.core import config
 from abtem.core.grid import Grid, HasGrid2DMixin, round_auto_derived_gpts
 from abtem.core.utils import (
@@ -2303,11 +2315,6 @@ class FieldArray(BaseField, ArrayObject):
             ]
             slice_thickness = slice_thickness[None]
 
-        kwargs = potential_array._copy_kwargs(exclude=("array", "slice_thickness"))
-        kwargs["array"] = array
-        kwargs["slice_thickness"] = slice_thickness
-        kwargs["sampling"] = None
-
         # the exit planes index the slices, hence they have to be mapped into the
         # sliced potential; those falling outside it are dropped, and if none
         # remain the exit plane defaults to the last slice of the new potential
@@ -2319,9 +2326,13 @@ class FieldArray(BaseField, ArrayObject):
             for plane in potential_array.exit_planes
             if plane in selected
         )
-        kwargs["exit_planes"] = exit_planes if exit_planes else None
 
-        return potential_array.__class__(**kwargs)
+        return potential_array._with_array(
+            array,
+            slice_thickness=slice_thickness,
+            sampling=None,
+            exit_planes=exit_planes if exit_planes else None,
+        )
 
     def tile(self, repetitions: tuple[int, int] | tuple[int, int, int]):
         """
@@ -2586,19 +2597,14 @@ class PotentialArray(BasePotential, FieldArray):
         transmissionfunction : TransmissionFunction
             Transmission functions for each slice.
         """
-        xp = get_array_module(self.array)
-
-        if self.is_lazy:
-            array = da.map_blocks(
-                self._transmission_function,
-                self.array,
-                energy=energy,
-                meta=xp.array(
-                    (), dtype=np.result_type(self.array.dtype, np.complex64)
-                ),
-            )
-        else:
-            array = self._transmission_function(self.array, energy=energy)
+        # element by element, so the array keeps its chunks along every axis
+        array = map_kernel(
+            self.array,
+            self._transmission_function,
+            base_ndim=0,
+            dtype=np.result_type(self.array.dtype, np.complex64),
+            energy=energy,
+        )
 
         t = TransmissionFunction(
             array,
@@ -3485,12 +3491,8 @@ class CrystalPotential(_PotentialBuilder):
         return displaced
 
     @classmethod
-    def _from_partitioned_args_func(cls, *args, **kwargs):
-        args = unpack_blockwise_args(args)
-        potential, seed, shared_pool, member_pools = args[0]
-        if hasattr(potential, "item"):
-            potential = potential.item()
-
+    def _from_block_entry(cls, entry, **kwargs):
+        potential, seed, shared_pool, member_pools = entry
         if seed is not None:
             num_frozen_phonons = len(seed)
         else:
@@ -3506,26 +3508,19 @@ class CrystalPotential(_PotentialBuilder):
             )
         new._shared_pool = shared_pool
         new._member_pools = member_pools
-        return _wrap_with_array(new)
+        return new
 
     def _from_partitioned_args(self):
         kwargs = self._copy_kwargs(
             exclude=("potential_unit", "seeds", "num_frozen_phonons")
         )
-        output = partial(self._from_partitioned_args_func, **kwargs)
-        return output
+        return block_rebuilder(self._from_block_entry, **kwargs)
 
     def _partition_args(self, chunks: Optional[Chunks] = None, lazy: bool = True):
         if chunks is None:
             chunks = 1
 
-        chunks = validate_chunks(self.ensemble_shape, chunks)
-
-        if chunks == ():
-            old_chunks = ()
-            chunks = ((1,),)
-        else:
-            old_chunks = chunks
+        ensemble_chunks = validate_chunks(self.ensemble_shape, chunks)
 
         potential_unit = self.potential_unit
         # A lazily built PotentialArray unit is computed once, here, for all
@@ -3585,31 +3580,7 @@ class CrystalPotential(_PotentialBuilder):
                     lazy_unit, dask.delayed(self._build_member_pool)
                 )
 
-            arrays = []
-
-            for i, (start, stop) in enumerate(chunk_ranges(chunks)[0]):
-                if self.seeds is not None:
-                    seeds = self.seeds[start:stop]
-                else:
-                    seeds = None
-
-                lazy_args = dask.delayed(_wrap_with_array)(
-                    (
-                        lazy_unit,
-                        seeds,
-                        shared_pool,
-                        None if member_pools is None else member_pools[start:stop],
-                    ),
-                    ndims=1,
-                )
-                lazy_array = da.from_delayed(lazy_args, shape=(1,), dtype=object)
-                arrays.append(lazy_array)
-
-            array = da.concatenate(arrays)
-
-            if old_chunks == ():
-                array = array[0]
-
+            potential_unit = lazy_unit
         else:
             if unit_is_lazy:
                 potential_unit = potential_unit.ensure_computed(progress_bar=False)
@@ -3622,33 +3593,25 @@ class CrystalPotential(_PotentialBuilder):
                     potential_unit, self._build_member_pool
                 )
 
-            array = np.zeros((len(chunks[0]),), dtype=object)
-            for i, (start, stop) in enumerate(chunk_ranges(chunks)[0]):
-                if self.seeds is not None:
-                    seeds = self.seeds[start:stop]
-                else:
-                    seeds = None
+            # An eager ensemble runs its members one after another. A member that
+            # reseeds its pool builds it for each multislice it runs, unless it was
+            # given its pool as a member of a lazy block, or runs them inside
+            # _holding_build_state, which keeps the pools built here.
 
-                # An eager ensemble runs its members one after another. A member
-                # that reseeds its pool builds it for each multislice it runs,
-                # unless it was given its pool as a member of a lazy block, or
-                # runs them inside _holding_build_state, which keeps the pool
-                # built above.
-                itemset(
-                    array,
-                    i,
-                    (
-                        potential_unit,
-                        seeds,
-                        shared_pool,
-                        None if member_pools is None else member_pools[start:stop],
-                    ),
-                )
+        def member(slices):
+            return (
+                potential_unit,
+                None if self.seeds is None else self.seeds[slices],
+                shared_pool,
+                None if member_pools is None else member_pools[slices],
+            )
 
-            if old_chunks == ():
-                array = _wrap_with_array(array[0], ndims=0)
+        # one entry per block, or a single one for a crystal without an ensemble axis
+        entries = np.empty(tuple(len(c) for c in ensemble_chunks), dtype=object)
+        for index, slices in iterate_chunk_ranges(ensemble_chunks):
+            entries[index] = member(slices[0] if slices else slice(0, 1))
 
-        return (array,)
+        return (partition_entries(entries, lazy),)
 
     def _build_member_pools(self, unit, build) -> tuple:
         """The pools of the members of this crystal, one for each seed, made by

@@ -93,13 +93,6 @@ def validate_cell(
     return Cell(validated_cell)
 
 
-# def prefix_indices(shape):
-#     return tuple(
-#         np.arange(n)[(slice(None),) + (None,) * (len(shape) - i)]
-#         for i, n in enumerate(shape)
-#     )
-
-
 def overlapping_spots_mask(nm: np.ndarray, sg: np.ndarray) -> np.ndarray:
     """
     Create a mask for overlapping diffraction spots. Spots with the same h and k indices

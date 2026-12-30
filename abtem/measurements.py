@@ -6233,7 +6233,7 @@ class PolarMeasurements(BaseMeasurements):
         direction_1: tuple[int | tuple[int, ...], int | tuple[int, ...]],
         direction_2: tuple[int | tuple[int, ...], int | tuple[int, ...]],
         return_complex: bool = True,
-    ) -> Images:
+    ) -> Images | RealSpaceLineProfiles:
         """
         Calculate the differential signal by subtracting the intensity of specified
         detector regions.
@@ -6257,8 +6257,8 @@ class PolarMeasurements(BaseMeasurements):
 
         Returns
         -------
-        differential_image : Images
-            The (complex) differential image(s).
+        differential_image : Images or RealSpaceLineProfiles
+            The (complex) differential image(s), or line profile(s) for a line scan.
         """
         differential_1 = self.integrate(
             detector_regions=direction_1[1]
@@ -6290,7 +6290,7 @@ class PolarMeasurements(BaseMeasurements):
                 differential_1.array, differential_2.array
             )
 
-        return Images(array, **differential_1._copy_kwargs(exclude=("array",)))
+        return differential_1._with_array(array)
 
     def to_image_ensemble(self):
         """
@@ -6862,8 +6862,7 @@ class IndexedDiffractionPatterns(BaseMeasurements):
         else:
             c = intensities_dict[spot]
 
-        kwargs = self._copy_kwargs(exclude=("array",))
-        return self.__class__(array=self.intensities / c, **kwargs)
+        return self._with_array(self.intensities / c)
 
     def to_data_array(self):
         """
@@ -7349,11 +7348,7 @@ class MomentumResolvedSpectrum(BaseMeasurements):
 
         array = self.array[..., q_mask, :][..., :, e_mask]
 
-        kwargs = self._copy_kwargs(exclude=("array", "q_values", "e_values"))
-        kwargs["array"] = array
-        kwargs["q_values"] = q[q_mask]
-        kwargs["e_values"] = e[e_mask]
-        return self.__class__(**kwargs)
+        return self._with_array(array, q_values=q[q_mask], e_values=e[e_mask])
 
     def show(
         self,

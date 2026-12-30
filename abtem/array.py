@@ -59,6 +59,7 @@ from abtem.core.backend import (
     is_gpu_dask_client,
     push_config_to_workers,
 )
+from abtem.core.blockwise import merge_base_chunks, require_known_chunks
 from abtem.core.chunks import Chunks, iterate_chunk_ranges, validate_chunks
 from abtem.core.ensemble import Ensemble, _wrap_with_array, unpack_blockwise_args
 from abtem.core.utils import (
@@ -1825,10 +1826,6 @@ class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
                 if axis not in axes
             ]
 
-        default_kwargs = self._copy_kwargs(exclude=("array",))
-
-        kwargs = {**default_kwargs, **kwargs}
-
         if self.is_lazy:
             if reduction_func in ("std", "var") and self.device == "mps":
                 # dask's moment_combine step casts to float64, which the
@@ -1838,16 +1835,14 @@ class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
                 split_every = {
                     axis: max(self.array.numblocks[axis], 2) for axis in axes
                 }
-            kwargs["array"] = getattr(da, reduction_func)(
+            array = getattr(da, reduction_func)(
                 self.array, axes, split_every=split_every, keepdims=keepdims
             )
         else:
-            kwargs["array"] = getattr(xp, reduction_func)(
-                self.array, axes, keepdims=keepdims
-            )
+            array = getattr(xp, reduction_func)(self.array, axes, keepdims=keepdims)
 
         kwargs["ensemble_axes_metadata"] = ensemble_axes_metadata
-        return self.__class__(**kwargs)
+        return self._with_array(array, **kwargs)
 
     def _arithmetic(
         self, other: Self | np.ndarray | da.core.Array | Number, func: str
@@ -2084,10 +2079,10 @@ class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
         for a, am in zip(axis, axis_metadata):
             ensemble_axes_metadata.insert(a, am)
 
-        kwargs = self._copy_kwargs(exclude=("array", "ensemble_axes_metadata"))
-        kwargs["array"] = _expand_dims(self.array, axis=axis)
-        kwargs["ensemble_axes_metadata"] = ensemble_axes_metadata
-        return self.__class__(**kwargs)
+        return self._with_array(
+            _expand_dims(self.array, axis=axis),
+            ensemble_axes_metadata=ensemble_axes_metadata,
+        )
 
     def squeeze(self, axis: Optional[tuple[int, ...]] = None) -> Self:
         """Remove axes of length one from array object.
@@ -2123,17 +2118,14 @@ class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
 
         xp = get_array_module(self.array)
 
-        kwargs = self._copy_kwargs(exclude=("array", "ensemble_axes_metadata"))
-
-        kwargs["array"] = xp.squeeze(self.array, axis=squeezed)
-
-        kwargs["ensemble_axes_metadata"] = [
-            element
-            for i, element in enumerate(self.ensemble_axes_metadata)
-            if i not in squeezed
-        ]
-
-        result = self.__class__(**kwargs)
+        result = self._with_array(
+            xp.squeeze(self.array, axis=squeezed),
+            ensemble_axes_metadata=[
+                element
+                for i, element in enumerate(self.ensemble_axes_metadata)
+                if i not in squeezed
+            ],
+        )
         if hasattr(self, "_device"):
             result._device = self._device
         return result
@@ -2379,12 +2371,13 @@ class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
         An array whose base dimensions are in one chunk is returned as it is.
         Otherwise dask chooses the chunks of the ensemble dimensions again, so that
         a block holds the whole base array of as many members as fit dask's
-        `array.chunk-size`.
+        `array.chunk-size`. Ensemble dimensions of unknown (``nan``) chunk size, e.g.
+        after boolean indexing, keep their chunks.
         """
         if not self._has_base_chunks:
             return self
-        return self.rechunk(
-            _auto_ensemble_chunks(len(self.ensemble_shape), len(self.base_shape))
+        return self._with_array(
+            merge_base_chunks(self._lazy_array, len(self.base_shape))
         )
 
     @staticmethod
@@ -2487,6 +2480,8 @@ class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
             | tuple[np.ndarray, ...]
         )
         if self.is_lazy:
+            require_known_chunks(self._lazy_array)
+
             if isinstance(max_batch, numbers.Integral):
                 max_batch = int(max_batch * np.prod(self.base_shape))
             elif max_batch == "auto" and self.device == "gpu":
