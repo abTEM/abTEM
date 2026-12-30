@@ -54,10 +54,14 @@ def _run(equilibrium, snapshots, energies, lazy=False, **ensemble_kwargs):
 
 def test_branches_match_independent_direct_multislice(equilibrium):
     snapshots = _make_snapshots(equilibrium, n_energies=1, n_configs=1)
-    potential_kwargs = dict(sampling=0.1, slice_thickness=equilibrium.cell[2, 2])
     exit_waves = _run(
         equilibrium, snapshots, [0.02],
         equilibrium_atoms=equilibrium, parity_projection=True,
+    )
+
+    # On the grid of the ensemble: a single configuration would get a commensurate one.
+    potential_kwargs = dict(
+        gpts=exit_waves.gpts, slice_thickness=equilibrium.cell[2, 2]
     )
 
     # real branch must equal an independent multislice run on the same
