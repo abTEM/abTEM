@@ -1,4 +1,3 @@
-import warnings
 
 import numpy as np
 import pytest
@@ -314,13 +313,17 @@ def test_charge_density_potential_repetitions_tile_the_one_cell_potential(case):
     name, make_atoms, repetitions, unit_gpts = case
     atoms, rho = make_atoms(), _charge_density()
 
-    unit = ChargeDensityPotential(atoms, rho, gpts=unit_gpts, slice_thickness=1.0)
+    # two slices per cell: more add time and no other kind of slice
+    slice_thickness = atoms.cell[2, 2] / 2
+    unit = ChargeDensityPotential(
+        atoms, rho, gpts=unit_gpts, slice_thickness=slice_thickness
+    )
     unit_array = asnumpy(unit.build(lazy=False).array)
     repeated = ChargeDensityPotential(
         atoms,
         rho,
         sampling=unit.sampling,
-        slice_thickness=1.0,
+        slice_thickness=slice_thickness,
         repetitions=repetitions,
     )
 
@@ -334,34 +337,6 @@ def test_charge_density_potential_repetitions_tile_the_one_cell_potential(case):
     actual = asnumpy(repeated.build(lazy=False).array)
     assert actual.shape == tiled.shape
     np.testing.assert_allclose(actual, tiled, rtol=0, atol=1e-4 * np.abs(tiled).max())
-
-
-@float64_devices
-def test_charge_density_potential_repetitions_lazy_equals_eager_on_bn():
-    atoms, rho = _bn(), _charge_density()
-    potential = ChargeDensityPotential(
-        atoms, rho, gpts=(50, 135), slice_thickness=1.0, repetitions=(2, 3, 2)
-    )
-    eager = asnumpy(potential.build(lazy=False).array)
-    lazy = asnumpy(potential.build(lazy=True).compute().array)
-    np.testing.assert_allclose(lazy, eager, rtol=0, atol=1e-10 * np.abs(eager).max())
-
-
-@float64_devices
-def test_charge_density_potential_with_an_approximate_default_box_reports_it_once():
-    # The default box of BN x (3, 1, 1) is reached by a strain of about 1 %. The
-    # potential reports it when it is constructed; the Ewald potential it builds
-    # from its own box does not repeat it.
-    atoms, rho = _bn(), _charge_density()
-    with warnings.catch_warnings(record=True) as records:
-        warnings.simplefilter("always")
-        potential = ChargeDensityPotential(
-            atoms, rho, sampling=0.2, slice_thickness=1.0, repetitions=(3, 1, 1)
-        )
-        eager = asnumpy(potential.build(lazy=False).array)
-        lazy = asnumpy(potential.build(lazy=True).compute().array)
-    assert len([r for r in records if "abTEM chose" in str(r.message)]) == 1
-    np.testing.assert_allclose(lazy, eager, rtol=0, atol=1e-10 * np.abs(eager).max())
 
 
 def test_interpolated_slices_of_a_repeated_cell_tile_those_of_the_one_cell():

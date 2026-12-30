@@ -85,6 +85,12 @@ Documentation:
   and diffuse intensity, the momentum-resolved spectrum $S(q, E)$, the spectral detectors and detailed-balance
   thermal weighting
 
+Tests:
+
+- The test suite runs about a sixth faster and its slow tests (`--runslow`) in a fifth of the time, with the same
+  coverage: idle OpenMP threads no longer take cores from the other pytest-xdist workers, one expensive set-up runs
+  once, and overlapping tests are merged
+
 Planned for this release (not yet merged):
 
 - Support for skewed pixels (non-orthogonal x,y,z cell axes) ([PR #282](https://github.com/abTEM/abTEM/pull/282))

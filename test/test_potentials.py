@@ -2915,9 +2915,10 @@ def test_charge_density_potential_reports_its_default_box_once():
                 slice_thickness=1.0,
                 repetitions=repetitions,
             )
-            potential.build(lazy=False)
-            potential.build(lazy=True).compute()
+            eager = potential.build(lazy=False).array
+            lazy = potential.build(lazy=True).compute().array
         assert len(_strain_warnings(records)) == reported, repetitions
+        _assert_same(lazy, eager, err_msg=str(repetitions))
 
 
 # The box that abTEM picks itself is reported when it strains the atoms.

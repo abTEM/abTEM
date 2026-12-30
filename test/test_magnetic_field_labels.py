@@ -49,10 +49,9 @@ def _iron_atoms(depth=3.0):
 )
 @float64_devices
 @lazy_params
-@pytest.mark.parametrize("projection_axis", ["y", "x"])
 @pytest.mark.parametrize("frozen_phonons", [False, True], ids=["static", "phonons"])
 def test_depth_profile_of_a_vector_field_keeps_its_components(
-    cls, labels, projection_axis, frozen_phonons, lazy, device
+    cls, labels, frozen_phonons, lazy, device
 ):
     # the component axis between depth and space was swapped with the spatial axis,
     # and the profile then had too few axes metadata. The cell holds 5 slices against
@@ -68,23 +67,24 @@ def test_depth_profile_of_a_vector_field_keeps_its_components(
     # the eager one, summed here from the array
     array = to_host_array(built.array.compute() if lazy else built.array)
 
-    profile = built.depth_profile(projection_axis=projection_axis)
-    assert profile.is_lazy == lazy
-    profile = profile.compute() if lazy else profile
+    for projection_axis in ("y", "x"):
+        profile = built.depth_profile(projection_axis=projection_axis)
+        assert profile.is_lazy == lazy
+        profile = profile.compute() if lazy else profile
 
-    summed = array.sum(axis=-1 if projection_axis == "y" else -2)  # (.., z, c, space)
-    # an integral along the axis: the sum times the sampling along it
-    integrated = summed * built.sampling[1 if projection_axis == "y" else 0]
-    expected = np.moveaxis(integrated, -3, -1)
-    assert expected.shape[-1] == 5 and expected.shape[-3] == 3
-    np.testing.assert_allclose(
-        to_host_array(profile.array),
-        expected,
-        rtol=0,
-        atol=1e-10 * np.abs(expected).max(),
-    )
-    assert profile.ensemble_axes_metadata[-1].values == labels
-    assert profile.base_shape == (summed.shape[-1], array.shape[-4])
+        summed = array.sum(axis=-1 if projection_axis == "y" else -2)  # (.., z, c, space)
+        # an integral along the axis: the sum times the sampling along it
+        integrated = summed * built.sampling[1 if projection_axis == "y" else 0]
+        expected = np.moveaxis(integrated, -3, -1)
+        assert expected.shape[-1] == 5 and expected.shape[-3] == 3
+        np.testing.assert_allclose(
+            to_host_array(profile.array),
+            expected,
+            rtol=0,
+            atol=1e-10 * np.abs(expected).max(),
+        )
+        assert profile.ensemble_axes_metadata[-1].values == labels
+        assert profile.base_shape == (summed.shape[-1], array.shape[-4])
 
 
 @pytest.mark.parametrize("cls", ["GPAWMagneticField", "GPAWVectorPotential"])

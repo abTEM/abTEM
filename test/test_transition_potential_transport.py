@@ -248,33 +248,18 @@ def test_scan_refuses_a_mismatch_rather_than_rematching_in_place():
     potential, _, probe, scan, sites = _setup()
     tp = _synthetic_tp(gpts=potential.gpts, extent=potential.extent, energy=80e3)
     assert tp.energy == 80e3  # fixture precondition: a genuine mismatch
+    extent, array = tp.extent, tp.array
 
     with pytest.raises(RuntimeError, match="Inconsistent energies"):
         _scan(probe, potential, tp, scan, sites).compute(
             progress_bar=False, scheduler="threads", num_workers=8
         )
 
+    # stronger than the energy alone: the task's private view shares the payload
+    # and only privatises grid and accelerator
     assert tp.energy == 80e3, "the refused scan still mutated the caller's object"
-
-
-def test_scan_leaves_the_users_object_unmutated_even_when_refused():
-    """End to end: a refused scan raises before touching anything, so the
-    user's transition potential keeps exactly the state it was built with --
-    stronger than just its energy, since _task_local's private view shares
-    the payload and only privatises grid and accelerator."""
-    potential, _, probe, scan, sites = _setup()
-    tp = _synthetic_tp(gpts=potential.gpts, extent=potential.extent, energy=80e3)
-    energy_before = tp.energy
-    extent_before = tp.extent
-    array_before = tp.array
-    assert energy_before == 80e3  # the guard has to actually have something to refuse
-
-    with pytest.raises(RuntimeError, match="Inconsistent energies"):
-        _scan(probe, potential, tp, scan, sites).compute(progress_bar=False)
-
-    assert tp.energy == energy_before
-    assert tp.extent == extent_before
-    assert tp.array is array_before
+    assert tp.extent == extent
+    assert tp.array is array
 
 
 def test_prism_threaded_and_synchronous_schedulers_refuse_a_mismatch_alike():

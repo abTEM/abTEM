@@ -508,56 +508,24 @@ def _scanned_images(device, lazy, x_offset=0.25, y_offset=-0.2, n=(8, 9)):
 @lazy_params
 @devices
 @pytest.mark.parametrize(
-    "other_kwargs, differing_axis",
+    "other_kwargs, differing_axis, field",
     [
-        ({"x_offset": 2.25}, 0),
-        ({"y_offset": 0.2}, 1),
+        ({"x_offset": 2.25}, 0, "offset 0.25 vs 2.25"),
+        ({"y_offset": 0.2}, 1, "offset -0.2 vs 0.2"),
     ],
 )
 def test_stack_raises_for_members_with_different_axes(
-    other_kwargs, differing_axis, lazy, device
+    other_kwargs, differing_axis, field, lazy, device
 ):
     first = _scanned_images(device, lazy)
     second = _scanned_images(device, lazy, **other_kwargs)
 
-    with pytest.raises(ValueError, match=f"axis {differing_axis}"):
+    with pytest.raises(ValueError, match=f"axis {differing_axis}") as error:
         stack((first, second), ("a", "b"))
 
-
-@lazy_params
-@devices
-@pytest.mark.parametrize(
-    "other_kwargs, fields",
-    [
-        ({"x_offset": 2.25}, ["offset 0.25 vs 2.25"]),
-        ({"y_offset": 0.2}, ["offset -0.2 vs 0.2"]),
-    ],
-)
-def test_the_error_of_a_stack_names_the_differing_field_and_both_values(
-    other_kwargs, fields, lazy, device
-):
-    first = _scanned_images(device, lazy)
-    second = _scanned_images(device, lazy, **other_kwargs)
-
-    with pytest.raises(ValueError) as error:
-        stack((first, second), ("a", "b"))
-
-    for field in fields:
-        assert field in str(error.value)
+    # the message names the field that differs, with both values, and no other
+    assert field in str(error.value)
     assert "sampling" not in str(error.value)
-
-
-@lazy_params
-@devices
-def test_the_error_of_a_stack_names_the_sampling_of_a_reversed_scan(lazy, device):
-    images = _scanned_images(device, lazy)
-
-    with pytest.raises(ValueError) as error:
-        stack((images[::-1], images), ("a", "b"))
-
-    message = str(error.value)
-    assert "sampling -0.5 vs 0.5" in message
-    assert "offset 3.75 vs 0.25" in message
 
 
 def test_the_error_of_a_stack_names_the_types_of_axes_of_different_classes():
@@ -678,8 +646,12 @@ def test_stack_raises_for_the_two_halves_of_a_scan(lazy, device):
 def test_stack_raises_for_a_reversed_scan_and_its_original(lazy, device):
     images = _scanned_images(device, lazy)
 
-    with pytest.raises(ValueError, match="axis 0 'x'"):
+    with pytest.raises(ValueError, match="axis 0 'x'") as error:
         stack((images[::-1], images), ("a", "b"))
+
+    message = str(error.value)
+    assert "sampling -0.5 vs 0.5" in message
+    assert "offset 3.75 vs 0.25" in message
 
 
 @lazy_params
