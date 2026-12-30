@@ -702,3 +702,73 @@ def test_charge_density_neutral_atom_matches_screened_coulomb_per_slice(z0, devi
     )
     # Far from the atom a neutral atom's potential is ~0 in every slice.
     assert np.abs(numeric[:, -1]).max() < tolerance
+
+
+def test_projected_potential_units_carry_the_length():
+    """A built potential holds the potential integrated along z, so its unit is
+    that of a potential times a length (V·Å = eV·Å / e), the unit that sigma
+    [rad / (V·Å)] turns into a phase. The radial line profile of a
+    parametrization is a plain potential, V, with no length."""
+    from abtem.bloch import StructureFactor
+
+    atoms = Atoms("C", positions=[(1.0, 1.0, 1.0)], cell=(2.0, 2.0, 2.0), pbc=True)
+    built = Potential(atoms, sampling=0.1, slice_thickness=1.0).build().compute()
+    assert built.metadata["units"] == "V·Å"
+
+    projected = StructureFactor(atoms, g_max=4.0).get_projected_potential(
+        slice_thickness=1.0
+    )
+    assert projected.metadata["units"] == "V·Å"
+
+    profile = LobatoParametrization().line_profiles("C", cutoff=1.0, sampling=0.1)
+    assert profile.metadata["units"] == "V"
+
+
+def _depth_profile_atoms():
+    return Atoms("C", positions=[(1.0, 1.4, 1.0)], cell=(2.0, 2.8, 2.0), pbc=True)
+
+
+def test_depth_profile_is_the_integral_along_the_axis():
+    """The depth profile integrates each slice along the projected axis: the sum
+    of the pixels times their size, in V·Å² rather than a count of pixels."""
+    atoms = _depth_profile_atoms()
+    built = Potential(atoms, sampling=0.05, slice_thickness=0.5).build().compute()
+    array = asnumpy(built.array)  # (z, x, y)
+    sx, sy = built.sampling
+
+    along_y = built.depth_profile()  # x-z section: the y axis is integrated
+    np.testing.assert_allclose(
+        asnumpy(along_y.array), array.sum(axis=-1).T * sy, rtol=1e-6
+    )
+    along_x = built.depth_profile(projection_axis="x")
+    np.testing.assert_allclose(
+        asnumpy(along_x.array), array.sum(axis=-2).T * sx, rtol=1e-6
+    )
+    assert along_y.metadata["units"] == "V·Å²"
+    assert built.metadata["units"] == "V·Å"
+
+    # a slab integrates the pixels within it only
+    depth = 1.0
+    n = round(depth / sy)
+    start = (array.shape[-1] - n) // 2
+    slab = built.depth_profile(depth=depth)
+    np.testing.assert_allclose(
+        asnumpy(slab.array),
+        array[..., start : start + n].sum(axis=-1).T * sy,
+        rtol=1e-6,
+    )
+
+
+def test_depth_profile_does_not_depend_on_the_sampling():
+    """The integral over the cross-section, ``int int P(x, z) dx dz``, is the
+    integral of the potential over the cell: it is the same on a finer grid, where
+    a sum of pixels would double."""
+    atoms = _depth_profile_atoms()
+
+    def total(sampling):
+        built = Potential(atoms, sampling=sampling, slice_thickness=0.5)
+        profile = built.depth_profile().compute()
+        return float(asnumpy(profile.array).sum() * profile.sampling[0])
+
+    coarse, fine = total(0.1), total(0.05)
+    assert fine == pytest.approx(coarse, rel=1e-5)

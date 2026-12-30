@@ -12,7 +12,7 @@ import ase
 import ase.build
 import numpy as np
 import pytest
-from utils import plane_rotation_by_hand
+from utils import jittered_snapshots, plane_rotation_by_hand
 
 import abtem
 from abtem.core.axes import EnergyLossAxis, FrozenPhononsAxis
@@ -572,23 +572,12 @@ def test_potential_to_atoms_ensemble_keeps_an_energy_resolved_ensemble():
     )
 
 
-def _energy_resolved_snapshots(shape):
-    base = ase.build.mx2("WSe2", vacuum=2)
-    rng = np.random.default_rng(0)
-    snapshots = np.empty(shape, dtype=object)
-    for index in np.ndindex(shape):
-        snapshot = base.copy()
-        snapshot.positions += rng.normal(scale=0.05, size=snapshot.positions.shape)
-        snapshots[index] = snapshot
-    return snapshots
-
-
 @pytest.mark.parametrize("ensemble_mean", [True, False])
 def test_potential_to_atoms_ensemble_keeps_the_ensemble_mean_of_energy_resolved(
     ensemble_mean,
 ):
     ensemble = EnergyResolvedAtomsEnsemble(
-        _energy_resolved_snapshots((2, 3)),
+        jittered_snapshots((2, 3)),
         energies=[0.0, 0.02],
         ensemble_mean=ensemble_mean,
     )
@@ -606,7 +595,7 @@ def test_potential_to_atoms_ensemble_keeps_the_axes_of_an_energy_resolved_ensemb
         FrozenPhononsAxis(label="Snapshot", _ensemble_mean=True),
     ]
     ensemble = EnergyResolvedAtomsEnsemble(
-        _energy_resolved_snapshots((2, 3)),
+        jittered_snapshots((2, 3)),
         energies=[0.0, 0.02],
         ensemble_axes_metadata=axes,
     )

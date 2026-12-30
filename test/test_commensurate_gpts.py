@@ -279,16 +279,34 @@ def test_ensemble_default_sampling_respects_the_fast_fft_config():
     )
 
 
-def test_invalid_fast_fft_config_raises():
+@pytest.mark.parametrize("value", ["sometimes", None, -1, "yes", "true"], ids=repr)
+def test_invalid_fast_fft_config_raises(value):
     # 'auto' is truthy, so a bare truthiness test on the config value would
     # silently treat any string as "on"; every read goes through the mode
     # helper instead.
     from abtem.core import config
     from abtem.core.grid import _fast_fft_rounding_mode
 
-    with config.set({"grid.round-to-fast-fft": "sometimes"}):
+    with config.set({"grid.round-to-fast-fft": value}):
         with pytest.raises(ValueError, match="must be True, False or 'auto'"):
             _fast_fft_rounding_mode()
+
+
+@pytest.mark.parametrize("value, as_bool", [(1, True), (0, False)])
+def test_fast_fft_config_takes_the_integer_forms_of_true_and_false(value, as_bool):
+    """Device-independent: only the grid of a Potential is built, no array computed."""
+    from abtem.core import config
+
+    def gpts(setting):
+        with config.set({"grid.round-to-fast-fft": setting}):
+            return Potential(bulk("Si", cubic=True), sampling=0.13).gpts
+
+    # what ABTEM_GRID__ROUND_TO_FAST_FFT=1 (or =0) delivers
+    from_environment = config.collect_env(
+        {"ABTEM_GRID__ROUND_TO_FAST_FFT": str(value)}
+    )["grid"]["round_to_fast_fft"]
+    assert gpts(True) != gpts(False)  # the premise: rounding changes this grid
+    assert gpts(from_environment) == gpts(as_bool)
 
 
 def test_already_fast_commensurate_grids_are_not_enlarged():

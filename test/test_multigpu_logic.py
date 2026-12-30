@@ -180,6 +180,25 @@ def test_ensure_cuda_cluster_forwards_rmm_pool_and_devices(monkeypatch, no_gpu):
     assert captured.get("CUDA_VISIBLE_DEVICES") == "0,2"
 
 
+@pytest.mark.parametrize(
+    "devices, expected", [(1, "1"), (0, "0"), ("", None), ([], None)], ids=repr
+)
+def test_ensure_cuda_cluster_takes_a_single_device_index(
+    monkeypatch, no_gpu, devices, expected
+):
+    """``ABTEM_DASK__MULTI_GPU_DEVICES=1`` delivers the integer 1, and ``=0`` the
+    integer 0; an empty value still spans every GPU."""
+    monkeypatch.setattr(backend, "_cuda_cluster_client", None)
+    captured = {}
+    monkeypatch.setitem(sys.modules, "dask_cuda", _fake_dask_cuda_capturing(captured))
+    monkeypatch.setattr(
+        "distributed.Client", lambda cluster: mock.Mock(status="running")
+    )
+    with abtem.config.set({"dask.multi-gpu-devices": devices}):
+        backend.ensure_cuda_cluster()
+    assert captured.get("CUDA_VISIBLE_DEVICES") == expected
+
+
 def test_ensure_cuda_cluster_defaults_omit_optional_kwargs(monkeypatch, no_gpu):
     monkeypatch.setattr(backend, "_cuda_cluster_client", None)
     captured = {}
@@ -235,7 +254,9 @@ def test_ensure_cuda_cluster_gives_each_worker_a_share_of_the_memory(
 
 
 @pytest.mark.parametrize(
-    "devices, n_workers", [([0, 1], 2), ("0,2,3", 3), ((1,), 1)], ids=str
+    "devices, n_workers",
+    [([0, 1], 2), ("0,2,3", 3), ((1,), 1), (1, 1), (0, 1)],
+    ids=str,
 )
 def test_ensure_cuda_cluster_divides_the_memory_among_the_listed_devices(
     monkeypatch, devices, n_workers

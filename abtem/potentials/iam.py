@@ -296,12 +296,16 @@ class BaseField(Ensemble, HasGrid2DMixin, EqualityMixin, CopyMixin, metaclass=AB
         projection_axis: str = "y",
         depth: Optional[float] = None,
     ) -> Images:
-        """Create a depth profile by projecting the potential along a spatial axis.
+        """Create a depth profile by integrating the potential along a spatial axis.
+
+        The values of each slice are summed along the axis and multiplied by its
+        sampling, so they do not depend on the sampling. The units of the profile are
+        those of the potential times Å, e.g. V·Å² for a projected potential.
 
         Parameters
         ----------
         projection_axis : str
-            Spatial axis to project (sum) along. ``"y"`` (default) produces an
+            Spatial axis to integrate along. ``"y"`` (default) produces an
             x–z cross-section; ``"x"`` produces a y–z cross-section.
         depth : float, optional
             If given, project only over a finite slab of this thickness [Å],
@@ -344,7 +348,7 @@ class BaseField(Ensemble, HasGrid2DMixin, EqualityMixin, CopyMixin, metaclass=AB
         Parameters
         ----------
         projection_axis : str
-            Spatial axis to project (sum) along. ``"y"`` (default) produces an
+            Spatial axis to integrate along. ``"y"`` (default) produces an
             x–z cross-section; ``"x"`` produces a y–z cross-section.
         depth : float, optional
             If given, project only over a finite slab of this thickness [Å],
@@ -488,6 +492,19 @@ class BasePotential(BaseField, metaclass=ABCMeta):
                 label="y", sampling=self.sampling[1], units="Å", endpoint=False
             ),
         ]
+
+
+def _units_times_length(units: Optional[str]) -> Optional[str]:
+    """The unit `units` multiplied by a length in Å: the unit of the integral of a
+    quantity in `units` along a spatial axis. ``"V·Å"`` becomes ``"V·Å²"``, ``"ÅT"``
+    ``"Å²T"`` and ``"Å²T"`` ``"Å³T"``. No units stay none."""
+    if units is None:
+        return None
+    if "Å²" in units:
+        return units.replace("Å²", "Å³", 1)
+    if "Å" in units:
+        return units.replace("Å", "Å²", 1)
+    return f"{units}·Å" if units else "Å"
 
 
 def validate_potential(
@@ -709,14 +726,17 @@ def _resolve_grid_and_slicing(
         default_box = tuple(float(length) for length in np.diag(cell))
     placed_box = box if box is not None else default_box
 
-    # A multi-configuration `AtomsEnsemble` (e.g. an MD trajectory) has no shared
-    # reference lattice: each configuration is an independent, generally
-    # non-commensurate snapshot, and `atoms` here is only the first frame, so
-    # commensurability is not searched for. A single configuration is the
-    # structure itself, just as it would be if passed as plain `Atoms`.
+    # An ensemble of several independent snapshots has no shared reference lattice:
+    # an `AtomsEnsemble` (e.g. an MD trajectory) or an `EnergyResolvedAtomsEnsemble`,
+    # counted over all its snapshots (energies times configurations). Each snapshot
+    # is a generally non-commensurate structure of its own, and `atoms` here is only
+    # the first one, so commensurability is not searched for. A single snapshot is
+    # the structure itself, just as it would be if passed as plain `Atoms`.
     # The members of a lazily read trajectory are not known here either.
+    # (`FrozenPhonons` displaces one reference structure, so it is searched.)
     has_multiple_configs = (
-        isinstance(frozen_phonons, AtomsEnsemble) and frozen_phonons.num_configs > 1
+        isinstance(frozen_phonons, (AtomsEnsemble, EnergyResolvedAtomsEnsemble))
+        and np.prod(frozen_phonons.ensemble_shape) > 1
     )
     atoms = frozen_phonons.atoms
     search = commensurate and not has_multiple_configs and isinstance(atoms, Atoms)
@@ -1903,10 +1923,10 @@ class Potential(_FieldBuilderFromAtoms, BasePotential):
         plain commensurate grid). The realized sampling is never coarser than
         requested. Where the commensurate grid would need more than 15 % more grid
         points than the plain grid, or along an axis on which the atoms are not
-        periodic (`pbc`), or for an `AtomsEnsemble` of several independent
-        configurations (e.g. an MD trajectory), the plain grid is used, rounded up to
-        a fast FFT size. With `commensurate=False` the sampling gives the plain grid,
-        as for the waves.
+        periodic (`pbc`), or for an `AtomsEnsemble` or `EnergyResolvedAtomsEnsemble`
+        of several independent snapshots (e.g. an MD trajectory), the plain grid is
+        used, rounded up to a fast FFT size. With `commensurate=False` the sampling
+        gives the plain grid, as for the waves.
         If neither `sampling` nor `gpts` is given, the configured default
         ('potential.sampling', 0.05 Å) is used, but only as a default: waves that
         are matched to the potential adopt it, unless they have a `gpts` or
@@ -1922,7 +1942,8 @@ class Potential(_FieldBuilderFromAtoms, BasePotential):
         positions agree within 0.2 Å, so with a thickness below that a slice limit
         can fall inside a buckled plane. For
         atoms that are not periodic along the propagation direction, an
-        `AtomsEnsemble` of several configurations, or with `commensurate=False`,
+        `AtomsEnsemble` or `EnergyResolvedAtomsEnsemble` of several snapshots, or
+        with `commensurate=False`,
         the height of the potential is instead divided into the fewest equal
         slices that are no thicker than the thickness.
         The slice thickness may also be given as a sequence of values for each slice,
@@ -2377,12 +2398,16 @@ class FieldArray(BaseField, ArrayObject):
         projection_axis: str = "y",
         depth: Optional[float] = None,
     ) -> Images:
-        """Create a depth profile by projecting the potential along a spatial axis.
+        """Create a depth profile by integrating the potential along a spatial axis.
+
+        The values of each slice are summed along the axis and multiplied by its
+        sampling, so they do not depend on the sampling. The units of the profile are
+        those of the potential times Å, e.g. V·Å² for a projected potential.
 
         Parameters
         ----------
         projection_axis : str
-            Spatial axis to project (sum) along. ``"y"`` (default) produces an
+            Spatial axis to integrate along. ``"y"`` (default) produces an
             x–z cross-section; ``"x"`` produces a y–z cross-section.
         depth : float, optional
             If given, project only over a finite slab of this thickness [Å],
@@ -2422,7 +2447,12 @@ class FieldArray(BaseField, ArrayObject):
             slices[sum_axis] = slice(start, start + n)
             array = array[tuple(slices)]
 
-        array = array.sum(axis=sum_axis)
+        # an integral along the axis, in the units of the field times Å, not a sum of
+        # pixels, which grows as the sampling gets finer
+        integrated_sampling = (
+            self.sampling[1] if projection_axis == "y" else self.sampling[0]
+        )
+        array = array.sum(axis=sum_axis) * float(integrated_sampling)
 
         # the depth axis, the first base axis, goes last (the vector components of a
         # magnetic field or vector potential, between the depth and the spatial axis,
@@ -2439,6 +2469,8 @@ class FieldArray(BaseField, ArrayObject):
         z_sampling = z_extent / n_z if n_z > 0 else 1.0
 
         metadata = copy(self.metadata)
+        if "units" in metadata:
+            metadata["units"] = _units_times_length(metadata["units"])
 
         return Images(
             array,
@@ -2523,7 +2555,10 @@ class PotentialArray(BasePotential, FieldArray):
     ):
         if metadata is None:
             metadata = {}
-        metadata = {"label": "potential", "units": "eV / e", **metadata}
+        # Each slice holds the potential integrated along z over its thickness, so its
+        # unit is that of a potential times a length, the unit that multiplies the
+        # interaction parameter sigma [rad / (V·Å)] to give a phase.
+        metadata = {"label": "projected potential", "units": "V·Å", **metadata}
 
         super().__init__(
             array=array,

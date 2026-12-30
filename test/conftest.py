@@ -134,10 +134,14 @@ def float64_config(device):
         yield
 
 
-def pytest_addoption(parser):
+def pytest_addoption(parser, pluginmanager):
     parser.addoption(
         "--runslow", action="store_true", default=False, help="run slow tests"
     )
+    if not pluginmanager.has_plugin("xdist"):
+        # pyproject.toml's addopts pass --dist=loadgroup, which only pytest-xdist
+        # defines; without it the option and the xdist_group marks are ignored.
+        parser.addoption("--dist", help="ignored: pytest-xdist is not installed")
 
 
 def _cap_threads_per_worker(config):
@@ -182,6 +186,8 @@ def pytest_collection_finish(session):
 def pytest_configure(config):
     _cap_threads_per_worker(config)
     config.addinivalue_line("markers", "slow: mark test as slow to run")
+    if not config.pluginmanager.has_plugin("xdist"):
+        config.addinivalue_line("markers", "xdist_group(name): needs pytest-xdist")
     config.addinivalue_line(
         "markers",
         "multigpu: requires >=2 GPUs and dask-cuda; skipped otherwise",
