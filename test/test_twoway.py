@@ -4,11 +4,13 @@ import ase
 import ase.build
 import numpy as np
 import pytest
+from scipy.special import erf
 from utils import _ACCELERATOR, to_host_array
 
 import abtem
 from abtem.core.energy import energy2wavelength
 from abtem.multislice import FourierMultislice
+from abtem.potentials.iam import PotentialArray
 from abtem.twoway import TwoWaySolver, structure_glides, structure_symmetry
 
 pytestmark = pytest.mark.filterwarnings("ignore::UserWarning")
@@ -426,6 +428,41 @@ def test_the_symmetry_of_a_tilted_wave_gives_the_waves_of_the_full_basis(tilt):
 
 
 @pytest.mark.float64
+@pytest.mark.parametrize("energy", [200.0, 1000.0])
+def test_the_incident_beam_at_a_bragg_tilt(energy):
+    # Oracle: an empty slab transmits the incident beam, which is g = 0 of the stored
+    # wave. At the Bragg tilt k_t = -g / 2 the beam g has the same longitudinal wave
+    # number, and at some of these tilts, by rounding, it was taken for the incident
+    # one.
+    extent = np.diag(graphene_atoms().cell)[:2]
+    potential = PotentialArray(
+        np.zeros((4, 24, 42)), slice_thickness=[0.005] * 4, extent=tuple(extent)
+    )
+    with abtem.config.set({"precision": "float64"}):
+        for g in np.ndindex(9, 9):
+            direction = -0.5 * (np.array(g) - 4) / extent * energy2wavelength(energy)
+            if np.linalg.norm(direction) > 0.6:
+                continue
+            tangent = direction / np.sqrt(1.0 - direction @ direction)
+            transmitted, reflected = TwoWaySolver(cutoff=1.6).scatter(
+                abtem.PlaneWave(energy=energy, tilt=tuple(np.arctan(tangent) * 1e3)),
+                potential,
+            )
+            np.testing.assert_allclose(transmitted.array, 1.0, atol=1e-8)
+            np.testing.assert_allclose(reflected.array, 0.0, atol=1e-8)
+
+
+def test_the_solver_refuses_a_tilt_beyond_the_cutoff():
+    potential = PotentialArray(
+        np.zeros((4, 24, 42)), slice_thickness=[0.005] * 4, extent=(2.46, 4.26)
+    )
+    with pytest.raises(ValueError, match="outside the cutoff"):
+        TwoWaySolver(cutoff=1.0).scatter(
+            abtem.PlaneWave(energy=1000.0, tilt=(500.0, 0.0)), potential
+        )
+
+
+@pytest.mark.float64
 def test_an_ensemble_of_tilts_is_the_tilts_one_by_one():
     # Oracle: each member of the ensemble is the solution of that tilt alone; the
     # axes of the ensemble keep their order and their metadata.
@@ -563,6 +600,113 @@ def test_a_built_potential_gives_the_same_waves_as_the_potential():
     )
     for a, b in zip(from_potential, from_built):
         np.testing.assert_allclose(a.array, b.array, atol=1e-4)
+
+
+def assert_reduced_basis_gives_the_full_solution(potential, cutoff, tolerance):
+    wave = abtem.PlaneWave(energy=1000.0)
+    reduced = TwoWaySolver(cutoff=cutoff).scatter(wave, potential)
+    full = TwoWaySolver(cutoff=cutoff, symmetry=False).scatter(wave, potential)
+    for a, b in zip(reduced, full):
+        np.testing.assert_allclose(a.array, b.array, atol=tolerance)
+    assert np.abs(full[0].array - full[0].array.mean()).max() > 0.05
+
+
+@pytest.mark.float64
+@pytest.mark.parametrize(
+    "transform",
+    [{"plane": "xz"}, {"plane": "yz"}, {"origin": (0.3, 0.5, 0.0)}],
+    ids=["xz", "yz", "origin"],
+)
+def test_the_symmetry_is_that_of_the_transformed_atoms(transform):
+    # Oracle: the full basis. The potential rotates and shifts the atoms, so their
+    # symmetry has to be found after that: the one of the atoms as they were given
+    # gave waves that were wrong by 0.5 to 1.
+    atoms = ase.Atoms(
+        "CCO",
+        positions=[(0.6, 1.5, 1.0), (2.4, 1.5, 1.0), (1.5, 1.5, 2.2)],
+        cell=(3.0, 3.0, 3.0),
+        pbc=True,
+    )
+    with abtem.config.set({"precision": "float64"}):
+        potential = abtem.Potential(
+            atoms, gpts=30, slice_thickness=0.02, projection="finite", **transform
+        )
+        assert_reduced_basis_gives_the_full_solution(potential, 1.5, 1e-9)
+
+
+@pytest.mark.float64
+@pytest.mark.parametrize(
+    "repetitions, gpts, tolerance",
+    [((1, 2, 1), (48, 84), 1e-4), ((3, 1, 1), (72, 120), 1e-2)],
+)
+def test_the_symmetry_of_a_hexagonal_supercell(repetitions, gpts, tolerance):
+    # Oracle: the full basis. The potential makes the hexagonal cell orthogonal, and the
+    # translations are fractions of that cell, not of the hexagonal one (which gave an
+    # error of 0.5). The tolerance is the asymmetry of the sampled potential.
+    atoms = ase.build.graphene(a=2.46, vacuum=1.5) * repetitions
+    atoms.pbc = True
+    with abtem.config.set({"precision": "float64"}):
+        potential = abtem.Potential(
+            atoms, gpts=gpts, slice_thickness=0.02, projection="finite"
+        )
+        assert_reduced_basis_gives_the_full_solution(potential, 1.2, tolerance)
+
+
+@pytest.mark.float64
+def test_the_reflection_converges_with_the_fourth_power_of_the_step():
+    # The slices hold the averages of a smooth potential, as those of abTEM do. The
+    # error of the reflected wave falls 16-fold when the step is halved; it fell 4-fold
+    # when the averages were taken for the values at the slice centres.
+    length, width, gpts = 4.0, 0.25, 16
+    x = np.arange(gpts) * 3.0 / gpts
+    profile = np.exp(-((x[:, None] - 1.5) ** 2 + (x[None] - 1.5) ** 2) / 2 / width**2)
+
+    def reflected(count):
+        edges = np.linspace(0.0, length, count + 1) - length / 2
+        cumulative = [erf(edge / width / np.sqrt(2)) for edge in edges]
+        integrals = 900.0 * width * np.sqrt(np.pi / 2) * np.diff(cumulative)
+        potential = PotentialArray(
+            integrals[:, None, None] * profile,
+            slice_thickness=[length / count] * count,
+            extent=3.0,
+        )
+        return TwoWaySolver(cutoff=1.0).scatter(
+            abtem.PlaneWave(energy=200.0), potential
+        )[1]
+
+    with abtem.config.set({"precision": "float64"}):
+        coarse, fine, reference = (reflected(n).array for n in (100, 200, 800))
+    ratio = np.abs(coarse - reference).max() / np.abs(fine - reference).max()
+    assert 12 < ratio < 20
+
+
+@pytest.mark.parametrize(
+    "arguments, error, match",
+    [
+        ({"projection": "infinite"}, ValueError, "projection='finite'"),
+        ({"exit_planes": 10}, NotImplementedError, "exit_planes"),
+    ],
+)
+def test_the_solver_refuses_potentials_it_would_get_wrong(arguments, error, match):
+    arguments = {"projection": "finite", **arguments}
+    potential = abtem.Potential(
+        graphene_atoms(vacuum=1.5), gpts=(24, 42), slice_thickness=0.02, **arguments
+    )
+    with pytest.raises(error, match=match):
+        TwoWaySolver(cutoff=1.5).scatter(abtem.PlaneWave(energy=1000.0), potential)
+
+
+def test_the_solver_refuses_a_normalized_wave():
+    potential = abtem.Potential(
+        graphene_atoms(vacuum=1.5),
+        gpts=(24, 42),
+        slice_thickness=0.02,
+        projection="finite",
+    )
+    with pytest.raises(NotImplementedError, match="normalize"):
+        TwoWaySolver(cutoff=1.5).scatter(
+            abtem.PlaneWave(energy=1000.0, normalize=True), potential
+        )
 
 
 def test_the_default_cutoff_follows_the_energy():
