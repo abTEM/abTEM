@@ -70,6 +70,23 @@ Bugfixes:
   beyond the width. A slit of width 0 stays a line cut, weighted as a strip `min(sampling)` wide (one pixel row
   for square pixels), a negative slit width raises a `ValueError`, and so does a negative `width` in
   `interpolate_line` and `interpolate_line_at_position`, where it was a line cut
+- `GPAWPotential` with `FrozenPhonons` can be built in chunks of several configurations: its partition had one entry
+  per configuration instead of one per chunk, so `chunks` greater than 1 failed, lazy and eager alike (the default of
+  one configuration per chunk was not affected) ([PR #679](https://github.com/abTEM/abTEM/pull/679))
+- `AtomsEnsemble` with a multi-dimensional trajectory partitions along every axis, so each block holds its own part
+  of the trajectory. Its blocks were built along the first axis only: `generate_blocks` raised an `AssertionError`,
+  and `ensemble_blocks` gave every block of a row the whole row
+  ([PR #692](https://github.com/abTEM/abTEM/pull/692))
+- Lazy arrays with ensemble chunks of unknown size, e.g. after indexing with a lazy mask: `bandlimit`,
+  `interpolate`, `DiffractionPatterns.crop`, `Waves.downsample` and the diffraction patterns of waves work when the base axes are split into
+  chunks, and the filters of images work, where dask raised an error. Operations that need the sizes
+  (`poisson_noise`, `scan_noise`, the source-size filters, transfer functions, multislice) raise a `ValueError` that
+  says to call `compute_chunk_sizes` ([PR #692](https://github.com/abTEM/abTEM/pull/692))
+- `PolarMeasurements.differentials` of a line scan returns complex `RealSpaceLineProfiles`; it raised a `RuntimeError`,
+  as the result was always made into `Images` ([PR #692](https://github.com/abTEM/abTEM/pull/692))
+- `PlasmonScatteringEvents` can be applied to lazy waves with `Waves.apply_transform`, which raised an
+  `AttributeError`, and its `ensemble_blocks` hold each block once, not once per member
+  ([PR #692](https://github.com/abTEM/abTEM/pull/692))
 
 Performance:
 
@@ -157,23 +174,6 @@ Bugfixes:
   GPU 1 and `0` on GPU 0; `1` raised a `TypeError` and `0` was ignored, spanning every GPU. `false` no longer spans
   every GPU either: it reaches dask-cuda's own error about `CUDA_VISIBLE_DEVICES`
   ([PR #734](https://github.com/abTEM/abTEM/pull/734))
-- `GPAWPotential` with `FrozenPhonons` can be built in chunks of several configurations: its partition had one entry
-  per configuration instead of one per chunk, so `chunks` greater than 1 failed, lazy and eager alike (the default of
-  one configuration per chunk was not affected) ([PR #679](https://github.com/abTEM/abTEM/pull/679))
-- `AtomsEnsemble` with a multi-dimensional trajectory partitions along every axis, so each block holds its own part
-  of the trajectory. Its blocks were built along the first axis only: `generate_blocks` raised an `AssertionError`,
-  and `ensemble_blocks` gave every block of a row the whole row
-  ([PR #692](https://github.com/abTEM/abTEM/pull/692))
-- Lazy arrays with ensemble chunks of unknown size, e.g. after indexing with a lazy mask: `bandlimit`,
-  `interpolate`, `DiffractionPatterns.crop`, `Waves.downsample` and the diffraction patterns of waves work when the base axes are split into
-  chunks, and the filters of images work, where dask raised an error. Operations that need the sizes
-  (`poisson_noise`, `scan_noise`, the source-size filters, transfer functions, multislice) raise a `ValueError` that
-  says to call `compute_chunk_sizes` ([PR #692](https://github.com/abTEM/abTEM/pull/692))
-- `PolarMeasurements.differentials` of a line scan returns complex `RealSpaceLineProfiles`; it raised a `RuntimeError`,
-  as the result was always made into `Images` ([PR #692](https://github.com/abTEM/abTEM/pull/692))
-- `PlasmonScatteringEvents` can be applied to lazy waves with `Waves.apply_transform`, which raised an
-  `AttributeError`, and its `ensemble_blocks` hold each block once, not once per member
-  ([PR #692](https://github.com/abTEM/abTEM/pull/692))
 
 ## 1.1.0
 
