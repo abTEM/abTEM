@@ -428,6 +428,41 @@ def test_the_symmetry_of_a_tilted_wave_gives_the_waves_of_the_full_basis(tilt):
 
 
 @pytest.mark.float64
+@pytest.mark.parametrize("energy", [200.0, 1000.0])
+def test_the_incident_beam_at_a_bragg_tilt(energy):
+    # Oracle: an empty slab transmits the incident beam, which is g = 0 of the stored
+    # wave. At the Bragg tilt k_t = -g / 2 the beam g has the same longitudinal wave
+    # number, and at some of these tilts, by rounding, it was taken for the incident
+    # one.
+    extent = np.diag(graphene_atoms().cell)[:2]
+    potential = PotentialArray(
+        np.zeros((4, 24, 42)), slice_thickness=[0.005] * 4, extent=tuple(extent)
+    )
+    with abtem.config.set({"precision": "float64"}):
+        for g in np.ndindex(9, 9):
+            direction = -0.5 * (np.array(g) - 4) / extent * energy2wavelength(energy)
+            if np.linalg.norm(direction) > 0.6:
+                continue
+            tangent = direction / np.sqrt(1.0 - direction @ direction)
+            transmitted, reflected = TwoWaySolver(cutoff=1.6).scatter(
+                abtem.PlaneWave(energy=energy, tilt=tuple(np.arctan(tangent) * 1e3)),
+                potential,
+            )
+            np.testing.assert_allclose(transmitted.array, 1.0, atol=1e-8)
+            np.testing.assert_allclose(reflected.array, 0.0, atol=1e-8)
+
+
+def test_the_solver_refuses_a_tilt_beyond_the_cutoff():
+    potential = PotentialArray(
+        np.zeros((4, 24, 42)), slice_thickness=[0.005] * 4, extent=(2.46, 4.26)
+    )
+    with pytest.raises(ValueError, match="outside the cutoff"):
+        TwoWaySolver(cutoff=1.0).scatter(
+            abtem.PlaneWave(energy=1000.0, tilt=(500.0, 0.0)), potential
+        )
+
+
+@pytest.mark.float64
 def test_an_ensemble_of_tilts_is_the_tilts_one_by_one():
     # Oracle: each member of the ensemble is the solution of that tilt alone; the
     # axes of the ensemble keep their order and their metadata.

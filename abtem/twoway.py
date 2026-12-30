@@ -294,6 +294,17 @@ class _BeamBasis:
         self.sizes = np.array([len(m) for m in members], dtype=float)
         self.reduced = len(usable) > 1 and self.number_of_orbits < len(self.indices)
 
+    def incident_index(self) -> int:
+        """The position in the basis of the incident beam, g = 0. It cannot be found by
+        its wave number, which other beams share at a Bragg tilt."""
+        zero = np.flatnonzero((self.indices == 0).all(axis=1))
+        if len(zero) == 0:
+            raise ValueError(
+                "the incident beam is outside the cutoff: the in-plane wave vector of "
+                "the tilt must be smaller than the cutoff."
+            )
+        return int(self.orbit[zero[0]] if self.reduced else zero[0])
+
     def coupling_function(self, fourier_coefficients, wave_number, sigma, xp=np):
         """The coupling matrix U_{g - h}(z_n) in the basis of orbits, for slice n,
         an array of the module ``xp``."""
@@ -697,7 +708,7 @@ class TwoWaySolver:
             exact = np.sqrt(kz2.astype(np.complex128))
             kappa = _numerov_wave_numbers(kz2, h)
             incident = np.zeros(len(kz2), np.complex128)
-            incident[int(np.argmin(np.abs(exact - incident_kz)))] = 1.0
+            incident[basis.incident_index()] = 1.0
 
             phi = asnumpy(
                 _solve_blocks(coupling, kz2, kappa, h, nz, incident, xp, complex_dtype)
