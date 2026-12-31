@@ -1118,6 +1118,35 @@ class TestEmission:
         cross_section = backscatter_cross_section(np.array([14, 6, 14]), 30e3)
         assert cross_section[0] == cross_section[2] > cross_section[1]
 
+    def test_reads_the_waves_at_the_nuclei(self):
+        # Waves within half the grid's band have |psi|^2 the grid holds, so
+        # the overlap is the cross-section times |psi|^2 at each atom exactly.
+        # Band-limited to the waves' antialias aperture, the emission dropped
+        # the upper part of |psi|^2.
+        rng = np.random.default_rng(4)
+        extent, n = 8.0, 64
+        atoms = ase.Atoms(
+            "CuSiCu",
+            positions=np.c_[rng.uniform(0, extent, (3, 2)), np.full(3, 0.5)],
+            cell=(extent, extent, 1.0),
+        )
+        emitted = EmissionSlices(atoms, [1.0], (n, n), (extent, extent), 30e3)[0][0]
+
+        k = np.fft.fftfreq(n, extent / n)
+        kx, ky = np.meshgrid(k, k, indexing="ij")
+        held = np.hypot(kx, ky) < 0.45 * np.abs(k).max()
+        spectrum = rng.normal(size=(2, n, n)) + 1j * rng.normal(size=(2, n, n))
+        waves = np.fft.ifft2(spectrum * held)
+
+        x, y = atoms.positions[:, None, None, 0], atoms.positions[:, None, None, 1]
+        phases = np.exp(2j * np.pi * (x * kx + y * ky))
+        at_atoms = (np.fft.fft2(waves)[:, None] * phases).sum((-2, -1)) / n**2
+        cross_section = backscatter_cross_section(atoms.numbers, 30e3)
+        expected = np.abs(at_atoms) ** 2 @ cross_section
+
+        overlap = (np.abs(waves) ** 2 * emitted).sum((-2, -1)) * (extent / n) ** 2
+        assert np.allclose(overlap, expected, rtol=1e-4)
+
     def test_every_atom_emits_once_in_its_own_slice(self):
         slab = silicon_slab()
         slices = self.emission(slab)

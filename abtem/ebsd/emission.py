@@ -7,10 +7,12 @@ master patterns use the same source.
 
 The emitting atoms are placed on the multislice grid the way abTEM places them
 for an infinite projection: each in its own slice
-(:class:`~abtem.slicing.SliceIndexedAtoms`), as a sub-pixel delta
-(:func:`~abtem.integrals.superpose_deltas`) with the sinc correction, weighted
-atom by atom by how the incident beam lights them. Thermal smearing of the
-emitters comes from building the specimen as :class:`~abtem.FrozenPhonons`.
+(:class:`~abtem.slicing.SliceIndexedAtoms`), weighted atom by atom by how the
+incident beam lights them. Each is a delta with exact phases over the whole
+grid, not the waves' antialias aperture: ``|ψ|²`` holds frequencies up to twice
+the waves' band, and cutting them reads it at the nuclei too low on a
+channelling axis and can make it negative. Thermal smearing of the emitters
+comes from building the specimen as :class:`~abtem.FrozenPhonons`.
 """
 
 from __future__ import annotations
@@ -20,13 +22,11 @@ from typing import Optional
 import numpy as np
 from ase import Atoms
 
-from abtem.antialias import antialias_aperture
 from abtem.core.backend import get_array_module
 from abtem.core.energy import energy2wavelength
-from abtem.core.fft import fft2, ifft2
+from abtem.core.fft import ifft2
 from abtem.core.utils import get_dtype
 from abtem.inelastic.phonons import SOURCE_INDEX
-from abtem.integrals import sinc, superpose_deltas
 from abtem.parametrizations import validate_parametrization
 from abtem.slicing import SliceIndexedAtoms
 
@@ -146,11 +146,8 @@ class EmissionSlices:
         self._gpts = (int(gpts[0]), int(gpts[1]))
         self._sampling = (extent[0] / self._gpts[0], extent[1] / self._gpts[1])
         self._device = device
-
-        # abTEM's infinite-projection kernel, band-limited like the waves
-        xp = get_array_module(device)
-        self._kernel = antialias_aperture(self._gpts, self._sampling, xp=xp) / sinc(
-            self._gpts, self._sampling, device
+        self._frequencies = tuple(
+            np.fft.fftfreq(n, d) for n, d in zip(self._gpts, self._sampling)
         )
 
     @property
@@ -182,16 +179,16 @@ class EmissionSlices:
             return None
 
         xp = get_array_module(self._device)
-        positions = atoms.positions[:, :2] / np.array(self._sampling)
-        weights = atoms.arrays["emission"].reshape(len(atoms), -1)
-
         real, complex_ = get_dtype(complex=False), get_dtype(complex=True)
-        maps = []
-        for source in range(self._n_sources):
-            array = xp.zeros(self._gpts, dtype=real)
-            array = superpose_deltas(
-                positions, array, weights=xp.asarray(weights[:, source], real)
-            )
-            maps.append(ifft2(fft2(array.astype(complex_)) * self._kernel).real)
 
-        return xp.stack(maps).astype(real)
+        # sum_a w_a exp(-2 pi i k . r_a), separable in x and y: (sources, x, y)
+        kx, ky = self._frequencies
+        ex = np.exp(-2j * np.pi * np.outer(kx, atoms.positions[:, 0]))
+        ey = np.exp(-2j * np.pi * np.outer(ky, atoms.positions[:, 1]))
+        weights = atoms.arrays["emission"].reshape(len(atoms), -1).T
+        spectrum = xp.asarray((ex[None] * weights[:, None, :]).astype(complex_)) @ (
+            xp.asarray(ey.T.astype(complex_))
+        )
+
+        area = self._sampling[0] * self._sampling[1]
+        return (ifft2(spectrum).real / area).astype(real)
