@@ -362,6 +362,15 @@ class TestOrientations:
         assert np.all((slab.positions >= 0.0) & (slab.positions <= np.array(cell)))
         assert np.allclose(rotation @ zone_axis / np.linalg.norm(zone_axis), [0, 0, 1])
 
+    def test_warns_of_a_block_too_small_for_the_slab(self):
+        zone_axis, cell = np.array([1.0, 2.0, 3.0]), (10.0, 10.0, 20.0)
+        with pytest.warns(UserWarning, match="beyond the block .* vacuum"):
+            rotated_slab(SILICON, zone_axis, cell, repetitions=(2, 2, 2))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            rotated_slab(SILICON, zone_axis, cell)
+        assert not any("beyond the block" in str(w.message) for w in caught)
+
     def test_a_commensurate_slab_keeps_one_of_two_opposite_faces(self):
         # Cut through an atom, 4 cells of fcc Cu fit the box exactly, with atoms
         # on both of each pair of faces: one face keeps them, 4^3 cells of 4.

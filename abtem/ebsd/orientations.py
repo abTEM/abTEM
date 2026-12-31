@@ -225,6 +225,28 @@ def bulk_block(
     return atoms * repetitions
 
 
+def _warn_if_beyond_block(
+    block_cell: np.ndarray, anchor: np.ndarray, rotation: np.ndarray, cell: np.ndarray
+) -> None:
+    """Warn if a slab of `cell` about `anchor` reaches beyond the block's cell,
+    where it holds no atoms."""
+    if abs(np.linalg.det(block_cell)) < 1e-12:
+        return
+
+    signs = np.array(np.meshgrid(*[[-0.5, 0.5]] * 3, indexing="ij")).reshape(3, -1)
+    corners = (rotation.T @ (signs * cell[:, None])).T + anchor
+    fractional = corners @ np.linalg.inv(block_cell)
+    beyond = np.maximum(fractional - 1.0, -fractional).max(axis=0)
+    overshoot = float((beyond * np.linalg.norm(block_cell, axis=1)).max())
+    if overshoot > 0.01:
+        warnings.warn(
+            f"the slab reaches up to {overshoot:.1f} Å beyond the block of atoms it "
+            f"is cut from, so part of it is vacuum; give more repetitions "
+            f"(estimate_repetitions gives enough)",
+            stacklevel=3,
+        )
+
+
 def rotated_slab(
     atoms: Atoms,
     zone_axis: np.ndarray,
@@ -293,6 +315,7 @@ def rotated_slab(
             origin = central_origin(atoms, repetitions, origin)
 
     anchor = np.mean(block.positions, axis=0) if origin is None else origin
+    _warn_if_beyond_block(block.cell.array, anchor, rotation, cell_array)
 
     # the same rotation as `rotation`, about the anchor
     block.rotate(
