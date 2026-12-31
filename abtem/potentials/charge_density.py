@@ -378,6 +378,59 @@ def _add_core_density_correction_fourier(charge, atoms, core_density_correction)
     return charge
 
 
+def _fourier_slice_integrals(
+    array: np.ndarray, slice_limits: list[tuple[float, float]], depth: float
+) -> np.ndarray:
+    """
+    The integrals of `array` along its last axis between each pair of
+    `slice_limits` [Å], stacked along a new first axis.
+
+    The last axis holds evenly spaced samples of a field that is periodic over
+    `depth`, the first at height 0. The field between the samples is their
+    band-limited (trigonometric) interpolant, whose integral over a slice is exact
+    in Fourier space for any slice limits. The Nyquist term of an even number of
+    samples is taken as a cosine, as for a real field.
+    """
+    n = array.shape[-1]
+    q = (2 * np.pi * np.arange(n // 2 + 1) / depth)[:, None]
+    a, b = (np.array(limits, dtype=float) for limits in zip(*slice_limits))
+
+    # The field is real, so the half spectrum of `rfft` holds it: the term of each
+    # positive frequency stands for itself and its conjugate at the negative one,
+    # twice its real part. The zero frequency and the Nyquist term of an even
+    # number of samples stand for themselves.
+    weights = np.empty((len(q), len(a)), dtype=complex)
+    weights[0] = b - a
+    weights[1:] = (np.exp(1j * q[1:] * b) - np.exp(1j * q[1:] * a)) / (1j * q[1:])
+    weights[1:] *= 2
+    if n % 2 == 0:
+        q_nyquist = q[-1]
+        weights[-1] = (np.sin(q_nyquist * b) - np.sin(q_nyquist * a)) / q_nyquist
+    weights /= n
+
+    # One component at a time, so that only one of their spectra is held at once.
+    integrals = np.empty(array.shape[:-1] + (len(a),))
+    for component in np.ndindex(array.shape[:-3]):
+        spectrum = np.fft.rfft(array[component], axis=-1)
+        # One slice at a time: its rounding does not depend on the other slices.
+        for i in range(len(a)):
+            integrals[component][..., i] = (spectrum @ weights[:, i]).real
+    return np.moveaxis(integrals, -1, 0)
+
+
+def _slice_integrals(array, cell, gpts, sampling, slice_limits) -> np.ndarray:
+    """The integrals along z of a field sampled on `gpts` in the plane, between each
+    pair of `slice_limits`: exact for a cell whose third vector is along z and the
+    others in the plane, by interpolation for another."""
+    cell = np.asarray(cell, dtype=float)
+    if np.allclose(cell[2, :2], 0.0) and np.allclose(cell[:2, 2], 0.0):
+        return _fourier_slice_integrals(array, slice_limits, cell[2, 2])
+
+    return np.stack(
+        [_interpolate_slice(array, cell, gpts, sampling, a, b) for a, b in slice_limits]
+    )
+
+
 _REFERENCES = ("mean", "vacuum", "slice_min")
 
 # The largest planar-average electron density, relative to the cell average, that
@@ -427,8 +480,12 @@ def _vacuum_level(density, potential, atoms, ewald_potential) -> float:
 
     a, b = ewald_potential.slice_limits[j]
     short_range = next(ewald_potential.generate_slices(j, j + 1))
-    long_range = _interpolate_slice(
-        potential, atoms.cell, ewald_potential.gpts, ewald_potential.sampling, a, b
+    long_range = _slice_integrals(
+        potential,
+        atoms.cell,
+        ewald_potential.gpts,
+        ewald_potential.sampling,
+        [(a, b)],
     )
     return (float(short_range.array.mean()) + float(long_range.mean())) / (b - a)
 
@@ -497,16 +554,20 @@ def _generate_slices(
     else:
         offset = None
 
-    for i, ((a, b), slic) in enumerate(
-        zip(
-            ewald_potential.slice_limits[first_slice:last_slice],
-            ewald_potential.generate_slices(first_slice, last_slice),
-        )
-    ):
-        slice_array = _interpolate_slice(
-            potential, atoms.cell, ewald_potential.gpts, ewald_potential.sampling, a, b
-        )
+    slice_limits = ewald_potential.slice_limits[first_slice:last_slice]
+    slice_arrays = _slice_integrals(
+        potential,
+        atoms.cell,
+        ewald_potential.gpts,
+        ewald_potential.sampling,
+        slice_limits,
+    )
 
+    for (a, b), slice_array, slic in zip(
+        slice_limits,
+        slice_arrays,
+        ewald_potential.generate_slices(first_slice, last_slice),
+    ):
         slic._array = slic._array + copy_to_device(slice_array[None], slic.array)
 
         if reference == "slice_min":

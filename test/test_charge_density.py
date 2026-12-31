@@ -115,7 +115,7 @@ def test_a_thick_slice_is_the_sum_of_thin_ones():
         thick = build(slice_thickness)
         summed = thin.reshape(len(thick), -1, *thick.shape[1:]).sum(axis=1)
         np.testing.assert_allclose(
-            thick, summed, rtol=0, atol=5e-4 * np.abs(summed).max()
+            thick, summed, rtol=0, atol=1e-5 * np.abs(summed).max()
         )
 
 
