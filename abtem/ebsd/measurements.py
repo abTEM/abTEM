@@ -10,7 +10,12 @@ import numpy as np
 import zarr
 
 from abtem.array import _compute
-from abtem.core.axes import AxisMetadata, OrdinalAxis, RealSpaceAxis
+from abtem.core.axes import (
+    AxisMetadata,
+    BackscatterEnergyAxis,
+    OrdinalAxis,
+    RealSpaceAxis,
+)
 from abtem.core.utils import CopyMixin, EqualityMixin
 from abtem.ebsd.projections import (
     HemisphereProjection,
@@ -340,6 +345,82 @@ class SphericalPattern(CopyMixin, EqualityMixin):
 
     def __len__(self) -> int:
         return len(self._directions)
+
+    def __getitem__(self, items) -> "SphericalPattern":
+        """Index the ensemble axes, keeping the directions.
+
+        An integer removes its axis and records its item's metadata, as for
+        abTEM's measurements: a backscattered energy as
+        ``metadata["backscatter_energy"]``.
+        """
+        items = items if isinstance(items, tuple) else (items,)
+        if len(items) > len(self.ensemble_shape):
+            raise IndexError(
+                f"too many indices for a pattern of ensemble shape "
+                f"{self.ensemble_shape}"
+            )
+
+        axes, metadata = [], dict(self._metadata)
+        for i, axis in enumerate(self._ensemble_axes_metadata):
+            item = items[i] if i < len(items) else slice(None)
+            if isinstance(item, (int, np.integer)):
+                metadata.update(axis.item_metadata(item, metadata))
+            else:
+                axes.append(axis[item])
+
+        return self.__class__(
+            self._array[items],
+            self._directions,
+            ensemble_axes_metadata=axes,
+            metadata=metadata,
+        )
+
+    def reduce_ensemble(
+        self, axis: Optional[int | tuple[int, ...]] = None
+    ) -> "SphericalPattern":
+        """The probability-weighted mean over ensemble axes.
+
+        As :meth:`abtem.measurements.BaseMeasurements.reduce_ensemble`: each
+        axis is weighted by its metadata's weights, or evenly without, and an
+        averaged backscattered energy is recorded as their weighted mean.
+
+        Parameters
+        ----------
+        axis : int or tuple of int, optional
+            The ensemble axes to reduce. By default, those flagged for averaging
+            (``ensemble_mean=True``); pass an axis kept apart to reduce it.
+        """
+        n = len(self.ensemble_shape)
+        if axis is None:
+            axis = tuple(
+                i
+                for i, metadata in enumerate(self._ensemble_axes_metadata)
+                if getattr(metadata, "_ensemble_mean", False)
+            )
+        axis = tuple(sorted({int(i) % n for i in np.atleast_1d(axis)})) if n else ()
+        if not axis:
+            return self
+
+        array, metadata = self._array, dict(self._metadata)
+        for i in reversed(axis):
+            axis_metadata = self._ensemble_axes_metadata[i]
+            weights = getattr(axis_metadata, "weights", None)
+            if weights is None:
+                weights = np.ones(self.ensemble_shape[i])
+            weights = np.asarray(weights, dtype=float) / np.sum(weights)
+            shape = [1] * array.ndim
+            shape[i] = len(weights)
+            dtype = np.result_type(array.dtype, np.float32)
+            array = (array * weights.astype(dtype).reshape(shape)).sum(axis=i)
+            if isinstance(axis_metadata, BackscatterEnergyAxis):
+                metadata["backscatter_energy"] = float(
+                    np.dot(weights, axis_metadata.values)
+                )
+
+        axes = [a for i, a in enumerate(self._ensemble_axes_metadata) if i not in axis]
+        return self.__class__(
+            array, self._directions, ensemble_axes_metadata=axes, metadata=metadata
+        )
 
     @property
     def hemisphere(self) -> str:
@@ -820,8 +901,9 @@ class SphericalPattern(CopyMixin, EqualityMixin):
             default.
         energy : float, optional
             Beam energy [eV], recorded as the Monte Carlo ``EkeV``. Defaults to
-            ``metadata["energy"]``. The energy bin of an EBSD master pattern,
-            ``EkeVs``, is its backscattered electrons' energy,
+            ``metadata["energy"]``. The energy bins of an EBSD master pattern,
+            ``EkeVs``, are its backscattered electrons' energies: those of
+            its backscatter-energy axis, evenly spaced, or
             ``metadata["backscatter_energy"]`` (their mean, for a pattern
             averaged over energies), or the beam energy if it has none. An ECP
             master pattern has the beam energy alone.

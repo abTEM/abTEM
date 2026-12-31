@@ -880,6 +880,36 @@ class TestSphericalPattern:
         assert [axis.units for axis in images.base_axes_metadata] == ["", ""]
         assert images.metadata["projection"] == "stereographic"
 
+    def test_indexes_and_averages_its_ensemble(self):
+        base = sampled_in("lambert", 21)
+        energies, weights = (30e3, 26e3), (0.75, 0.25)
+        pattern = SphericalPattern(
+            np.stack([base.array, 3.0 * base.array]),
+            base.directions,
+            ensemble_axes_metadata=[
+                BackscatterEnergyAxis(values=energies, weights=weights)
+            ],
+            metadata={"energy": 30e3},
+        )
+
+        # an integer removes the axis and records the energy
+        second = pattern[1]
+        assert second.ensemble_shape == ()
+        assert second.metadata["backscatter_energy"] == 26e3
+        assert np.allclose(second.array, 3.0 * base.array)
+        swapped = pattern[[1, 0]]
+        assert swapped.ensemble_axes_metadata[0].values == (26e3, 30e3)
+        assert np.allclose(swapped.array[0], 3.0 * base.array)
+        with pytest.raises(IndexError):
+            pattern[0, 0]
+
+        # weighted by the axis; a kept axis only when asked
+        assert pattern.reduce_ensemble() is pattern
+        mean = pattern.reduce_ensemble(axis=0)
+        assert mean.ensemble_shape == ()
+        assert np.allclose(mean.array, 1.5 * base.array)
+        assert mean.metadata["backscatter_energy"] == pytest.approx(29e3)
+
     def test_images_span_the_projection_square(self):
         # pixel centres of a binned image, nodes of an interpolated one
         pattern = sampled_in("lambert", 41)
@@ -3086,6 +3116,52 @@ class TestECPPatterns:
             pattern.interpolate_directions(read.directions[northern]),
             atol=1e-6,
         )
+
+    def test_reads_back_every_energy_bin(self, tmp_path):
+        h5py = pytest.importorskip("h5py")
+        pytest.importorskip("spglib")
+        pattern = sampled_in("lambert", 41, metadata={"energy": 30e3})
+        energies = (30e3, 26e3, 28e3)
+        pattern = SphericalPattern(
+            np.stack([pattern.array * (1.0 + e / 1e5) for e in energies]),
+            pattern.directions,
+            ensemble_axes_metadata=[BackscatterEnergyAxis(values=energies)],
+            metadata=pattern.metadata,
+        )
+        path = str(tmp_path / "ebsd.h5")
+        pattern.to_emsoft(path, SILICON, npx=20)
+
+        # in EMsoft's rising, even bins
+        with h5py.File(path) as f:
+            master = f["EMData/EBSDmaster"]
+            assert master["mLPNH"].shape == (1, 3, 41, 41)
+            assert master["EkeVs"][()] == pytest.approx([26.0, 28.0, 30.0])
+            assert f["NMLparameters/MCCLNameList/Ebinsize"][()] == pytest.approx(2.0)
+
+        read = SphericalPattern.from_emsoft(path)
+        assert read.ensemble_axes_metadata[0].values == pytest.approx(
+            (26e3, 28e3, 30e3)
+        )
+        northern = read.directions[:, 2] >= 0.0
+        for i, energy in enumerate((26e3, 28e3, 30e3)):
+            single = read[i]
+            assert single.metadata["backscatter_energy"] == pytest.approx(energy)
+            written = pattern[energies.index(energy)]
+            assert np.allclose(
+                np.asarray(single.array)[northern],
+                written.interpolate_directions(read.directions[northern]),
+                atol=1e-6,
+            )
+
+        uneven = pattern[[0, 1]]
+        uneven = SphericalPattern(
+            np.concatenate([uneven.array, pattern.array[:1]]),
+            pattern.directions,
+            ensemble_axes_metadata=[BackscatterEnergyAxis(values=(30e3, 26e3, 25e3))],
+            metadata=pattern.metadata,
+        )
+        with pytest.raises(ValueError, match="evenly spaced"):
+            uneven.to_emsoft(str(tmp_path / "uneven.h5"), SILICON, npx=20)
 
 
 class TestEMsoftWriter:
