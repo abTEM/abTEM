@@ -750,10 +750,12 @@ class BaseBackscatterYield(CopyMixin, EqualityMixin):
         -------
         patterns : DiffractionPatterns or SphericalPattern
             :class:`~abtem.measurements.DiffractionPatterns` if the detector is
-            a grid, otherwise a
+            a grid, at the angles of the waves, otherwise a
             :class:`~abtem.ebsd.measurements.SphericalPattern` holding one
-            value per direction. Leading axes are backscattered energy, depth
-            and illumination, where present.
+            value per direction. As a reference pattern, its directions point
+            away from the sample, against the waves: where EBSD electrons
+            leave, where an ECP beam comes from. Leading axes are
+            backscattered energy, depth and illumination, where present.
         """
         lazy = validate_lazy(lazy)
 
@@ -1066,9 +1068,11 @@ class BaseBackscatterYield(CopyMixin, EqualityMixin):
                 metadata=metadata,
             )
 
+        # as a reference pattern: away from the sample, the opposite of the
+        # waves (where EBSD electrons leave, where an ECP beam comes from)
         return SphericalPattern(
             array,
-            directions=self._detector.directions,
+            directions=-self._detector.directions,
             ensemble_axes_metadata=ensemble_axes_metadata,
             metadata=metadata,
         )

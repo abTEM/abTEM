@@ -1372,7 +1372,8 @@ class TestEBSD:
         assert isinstance(from_grid, abtem.DiffractionPatterns)
         assert from_grid.array.shape == (4, 4)
         assert isinstance(from_explicit, SphericalPattern)
-        assert np.allclose(from_explicit.directions, grid.directions)
+        # as a reference pattern, where the electrons leave: against the waves
+        assert np.allclose(from_explicit.directions, -grid.directions)
         assert np.allclose(from_grid.array.ravel(), from_explicit.array, rtol=1e-6)
 
     @pytest.mark.filterwarnings(STEEP)
