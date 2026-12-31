@@ -667,6 +667,17 @@ def _unpack_item(item: int | slice, num_items: int) -> tuple[int, int]:
     return first_index, last_index
 
 
+def _check_finite_positions(atoms: Atoms):
+    """Raise a `ValueError` if a position of the atoms is NaN or infinite."""
+    broken = np.flatnonzero(~np.isfinite(atoms.positions).all(axis=1))
+    if len(broken):
+        index = broken[0]
+        raise ValueError(
+            f"the position of atom {index} ({atoms.symbols[index]}) is not finite: "
+            f"{tuple(atoms.positions[index].tolist())}"
+        )
+
+
 class BaseSlicedAtoms(EqualityMixin):
     """
     Base class for sliced atoms used for grouping each atom in an ASE atoms object into
@@ -688,6 +699,8 @@ class BaseSlicedAtoms(EqualityMixin):
     def __init__(self, atoms: Atoms, slice_thickness: float | Sequence[float] | str):
         if not is_cell_orthogonal(atoms):
             raise RuntimeError("atoms must have an orthogonal cell")
+
+        _check_finite_positions(atoms)
 
         self._atoms = atoms
 

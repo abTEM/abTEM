@@ -325,16 +325,17 @@ def test_frozen_phonons_with_other_positions_are_accepted(calculator):
     assert potential.build(lazy=False).array.shape == (1, 4) + GPTS
 
 
-# The repetitions give a repeated grid of 33.0 MB in each case. A slice in the
+# The repetitions give a repeated grid of 66.1 MB in each case; the rest of a slice, such
+# as the radial tables of the atoms, takes up to about 21 MB. A slice in the
 # second period, or late in a long stack of periods, takes its planes from a later
 # period; a slice as thick as the whole stack takes every plane of every period.
 @pytest.mark.parametrize(
     "reps, gpts, slice_thickness, first_slice",
     [
-        ((8, 8, 2), (64, 56), 0.9, 0),
-        ((8, 8, 2), (64, 56), 0.9, 5),
-        ((1, 1, 128), (32, 28), 0.9, 500),
-        ((1, 1, 128), (32, 28), 460.8, 0),
+        ((8, 8, 4), (64, 56), 0.9, 0),
+        ((8, 8, 4), (64, 56), 0.9, 5),
+        ((1, 1, 256), (32, 28), 0.9, 500),
+        ((1, 1, 256), (32, 28), 921.6, 0),
     ],
 )
 def test_a_slice_with_repetitions_does_not_build_the_repeated_valence_grid(

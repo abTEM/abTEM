@@ -117,6 +117,8 @@ Bugfixes:
   values of the potential within about five pixels of a nucleus differ, by a few per cent closest to it,
   as for the infinite projection. It builds about as fast as before on a CPU and up to 8 times as fast on a GPU,
   where the integrals along z are now interpolated on the device
+- A `Potential` of atoms with a NaN or infinite coordinate raises a `ValueError` that names the atom. The infinite
+  projection gave a potential of NaN, and the finite one left the atom out
 - The colour bar and axis label of a `PotentialArray` (what `Potential.build()` and the Bloch-wave
   `get_projected_potential` return) read "projected potential [V·Å]" where they said "potential [eV / e]". The
   slices hold the potential integrated along z, so their unit has the length; the values are unchanged. The radial
