@@ -17,7 +17,7 @@ from abtem.inelastic.phonons import AtomsEnsemble
 def _rotation_matrix(angle: float, rotation_axis: float = 0.0) -> np.ndarray:
     """The rotation matrix for tilting by `angle` [deg] about an axis at azimuth
     `rotation_axis` [deg] about `z`, without any net rotation about `z` -- the
-    zxz Euler sequence `(rotation_axis, angle, -rotation_axis)` used throughout
+    zxz Euler sequence `(-rotation_axis, angle, rotation_axis)` used throughout
     this module."""
     return _tilt_rotation_matrix(angle, rotation_axis)
 
@@ -89,8 +89,8 @@ def rotation_series_orientation_matrices(
     Orientation matrices matching :func:`rotated_atoms_ensemble`, for
     `DiffractionPatterns.index_diffraction_spots`, so a multislice rotation
     series is indexed onto the same `hkl` grid a Bloch-wave calculation on the
-    same series (`BlochWaves.rotate("zxz", [(rotation_axis, angle,
-    -rotation_axis) for angle in angles], degrees=True)`) would produce.
+    same series (`BlochWaves.rotate("zxz", [(-rotation_axis, angle,
+    rotation_axis) for angle in angles], degrees=True)`) would produce.
 
     Parameters
     ----------

@@ -198,7 +198,7 @@ _LAPLACE_STENCIL_KERNEL = r"""
 #include <cupy/complex.cuh>
 
 // Batched 2-D Laplacian finite-difference stencil: for each batch element m,
-// out[m, i, j] = sum_k c[k + n] * (a[m, i + k, j] + a[m, i, j + k]) over
+// out[m, i, j] = sum_k (cx[k + n] * a[m, i + k, j] + cy[k + n] * a[m, i, j + k]) over
 // k in [-n, n], evaluated on the interior i, j in [n, H - n) x [n, W - n).
 // The boundary is left zero; the caller handles it via wrap padding.
 //
@@ -210,7 +210,8 @@ template<typename T>
 __device__ __forceinline__ void laplace_stencil_impl(
     T* __restrict__ out,
     const T* __restrict__ a,
-    const T* __restrict__ c,
+    const T* __restrict__ cx,
+    const T* __restrict__ cy,
     const int n,
     const int M, const int H, const int W
 ) {
@@ -222,25 +223,27 @@ __device__ __forceinline__ void laplace_stencil_impl(
         const T* am = a + (long long)m * H * W;
         T cumul = T(0);
         for (int k = -n; k <= n; k++) {
-            cumul += c[k + n] * (am[(long long)(i + k) * W + j]
-                                 + am[(long long)i * W + (j + k)]);
+            cumul += cx[k + n] * am[(long long)(i + k) * W + j]
+                     + cy[k + n] * am[(long long)i * W + (j + k)];
         }
         out[(long long)m * H * W + (long long)i * W + j] = cumul;
     }
 }
 
 extern "C" __global__ void laplace_stencil_c64(
-    complex<float>* out, const complex<float>* a, const complex<float>* c,
+    complex<float>* out, const complex<float>* a,
+    const complex<float>* cx, const complex<float>* cy,
     int n, int M, int H, int W
 ) {
-    laplace_stencil_impl<complex<float> >(out, a, c, n, M, H, W);
+    laplace_stencil_impl<complex<float> >(out, a, cx, cy, n, M, H, W);
 }
 
 extern "C" __global__ void laplace_stencil_c128(
-    complex<double>* out, const complex<double>* a, const complex<double>* c,
+    complex<double>* out, const complex<double>* a,
+    const complex<double>* cx, const complex<double>* cy,
     int n, int M, int H, int W
 ) {
-    laplace_stencil_impl<complex<double> >(out, a, c, n, M, H, W);
+    laplace_stencil_impl<complex<double> >(out, a, cx, cy, n, M, H, W);
 }
 """
 
@@ -291,10 +294,10 @@ def _init_laplace_stencil_kernels():
 
 
 @njit(parallel=True, fastmath=True)
-def _laplace_stencil_cpu_kernel(a, c, n):
+def _laplace_stencil_cpu_kernel(a, cx, cy, n):
     """The 5-point-per-axis Laplacian stencil of `_laplace_operator_stencil` on
-    the CPU, for a stack of 2D arrays. `c` holds the coefficients rolled so that
-    c[k] is that of offset k, and only the interior (n from each edge) is written.
+    the CPU, for a stack of 2D arrays. `cx` and `cy` hold the coefficients of the two
+    axes, rolled so that cx[k] is that of offset k, and only the interior (n from each edge) is written.
 
     Module level, with the coefficients as arguments, so that Numba compiles it
     once per array type: as a closure over them it was compiled anew -- ~1 s
@@ -307,9 +310,9 @@ def _laplace_stencil_cpu_kernel(a, c, n):
     for m in prange(M):
         for i in range(n, H - n):
             for j in range(n, W - n):
-                cumul = c[0] * 0
+                cumul = cx[0] * 0
                 for k in range(-n, n + 1):
-                    cumul += c[k] * a[m, i + k, j] + c[k] * a[m, i, j + k]
+                    cumul += cx[k] * a[m, i + k, j] + cy[k] * a[m, i, j + k]
                 out[m, i, j] = cumul
     return out
 
@@ -319,22 +322,22 @@ def _laplace_operator_stencil(
 ):
     if dtype is None:
         dtype = get_dtype(complex=True)
+    # `prefactor` is one number, or one for each axis
     c = finite_difference_coefficients(2, accuracy)
-    c = c * prefactor
-    c = c.astype(dtype)
     c = np.roll(c, -(len(c) // 2))
+    cx, cy = ((c * p).astype(dtype) for p in np.broadcast_to(prefactor, 2))
     n = len(c) // 2
     padding = n + 1
 
     def _laplace_stencil_cpu_batch(a):
         with numba_thread_cap():
-            return _laplace_stencil_cpu_kernel(a, c, n)
+            return _laplace_stencil_cpu_kernel(a, cx, cy, n)
 
     if device == "gpu":
         check_cupy_is_installed()
         # the kernel indexes the coefficients in natural order (index k + n for
         # offset k), so undo the roll applied for the CPU stencil above
-        c_gpu = cp.asarray(np.roll(c, n))
+        cx_gpu, cy_gpu = cp.asarray(np.roll(cx, n)), cp.asarray(np.roll(cy, n))
 
     def _laplace_stencil_gpu(a):
         xp = get_array_module(a)
@@ -371,7 +374,8 @@ def _laplace_operator_stencil(
             (
                 out,
                 a,
-                c_gpu.astype(a.dtype, copy=False),
+                cx_gpu.astype(a.dtype, copy=False),
+                cy_gpu.astype(a.dtype, copy=False),
                 np.int32(n),
                 np.int32(M),
                 np.int32(H),
@@ -413,10 +417,9 @@ def _laplace_operator_stencil(
 
         total = out[:, rows, columns]
         for k in range(-n, n + 1):
-            # c is rolled for the CPU stencil's negative indexing; keep it
-            coefficient = complex(c[k])
-            total = total + coefficient * a[:, n + k : height - n + k, columns]
-            total = total + coefficient * a[:, rows, n + k : width - n + k]
+            # cx and cy are rolled for the CPU stencil's negative indexing; keep it
+            total = total + complex(cx[k]) * a[:, n + k : height - n + k, columns]
+            total = total + complex(cy[k]) * a[:, rows, n + k : width - n + k]
 
         out[:, rows, columns] = total
         return out
@@ -503,7 +506,7 @@ class LaplaceOperator:
 
     def _get_new_stencil(self, key, device: str = "cpu"):
         wavelength, sampling = key
-        prefactor = 1 / np.prod(np.array(sampling, dtype=float))
+        prefactor = 1 / np.array(sampling, dtype=float) ** 2
         return _laplace_operator_stencil(
             self._accuracy, prefactor, mode="wrap",
             dtype=get_dtype(complex=True), device=device

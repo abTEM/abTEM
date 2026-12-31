@@ -27,7 +27,9 @@ from abtem.core.axes import (
     RealSpaceAxis,
     ReciprocalSpaceAxis,
     ScanAxis,
+    TiltAxis,
 )
+from abtem.core.energy import EnergyUndefinedError
 from abtem.core.backend import asnumpy, copy_to_device, get_array_module
 from abtem.measurements import DiffractionPatterns, Images
 
@@ -1627,12 +1629,49 @@ def test_to_zarr_does_not_replace_other_files(tmp_path, overwrite):
 
 
 @pytest.mark.parametrize("name", ["images.zarr", "images.zip"])
-def test_to_zarr_warns_when_it_replaces_a_store(tmp_path, name):
+def test_to_zarr_replaces_a_store_only_with_overwrite(tmp_path, name):
     path = tmp_path / name
     (tmp_path / "images.zarr").mkdir()  # an empty directory is not replaced
     for value, overwrite in ((1.0, False), (2.0, True)):
         images = Images(np.full((4, 4), value, dtype=np.float32), sampling=0.1)
         images.to_zarr(path, overwrite=overwrite)
         assert abtem.from_zarr(path).compute().array[0, 0] == value
-    with pytest.warns(UserWarning, match="exists and is replaced"):
+    with pytest.raises(FileExistsError, match="overwrite=True"):
         images.to_zarr(str(path))
+    assert abtem.from_zarr(path).compute().array[0, 0] == 2.0
+
+
+def _probe(energy=200e3, tilt=(0.0, 0.0)):
+    probe = abtem.Probe(
+        energy=energy, semiangle_cutoff=25, extent=12, gpts=64, tilt=tilt
+    )
+    return probe.build(lazy=False)
+
+
+@pytest.mark.parametrize("join", ["stack", "concatenate"])
+def test_joined_waves_of_different_energies_have_no_single_energy(join):
+    """Every member got the energy of the first, and with it wrong angles."""
+    waves = [_probe(energy) for energy in (80e3, 200e3)]
+    if join == "stack":
+        joined = abtem.stack(waves, ("80 kV", "200 kV"))
+        assert abtem.stack([waves[0]] * 2, ("a", "b")).energy == 80e3
+    else:
+        joined = abtem.concatenate([abtem.stack([w], ("a",)) for w in waves])
+    assert joined.energy is None
+    with pytest.raises(EnergyUndefinedError):
+        abtem.AnnularDetector(0, 12).detect(joined)
+    np.testing.assert_array_equal(joined.array[1], waves[1].array)
+
+
+def test_stacked_waves_of_different_tilts():
+    """Every member got the tilt of the first."""
+    tilts = ((3.0, 2.0), (15.0, -4.0))
+    waves = [_probe(tilt=tilt) for tilt in tilts]
+    with pytest.raises(ValueError, match="different beam tilts"):
+        abtem.stack(waves, ("a", "b"))
+    with pytest.raises(ValueError, match="different beam tilts"):
+        abtem.concatenate([abtem.stack([w], ("a",)) for w in waves])
+
+    stacked = abtem.stack(waves, TiltAxis(values=tilts))
+    assert stacked.base_tilt == (0.0, 0.0)
+    assert [stacked[i].base_tilt for i in range(2)] == list(tilts)

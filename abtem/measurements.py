@@ -655,18 +655,21 @@ def _polar_detector_bins_uncached(
     fftshift: bool = False,
     return_indices: bool = False,
 ) -> np.ndarray | list[np.ndarray]:
-    alpha, phi = polar_spatial_frequencies(
+    alpha, _ = polar_spatial_frequencies(
         gpts, sampling=(1 / sampling[0] / gpts[0], 1 / sampling[1] / gpts[1])
     )
-    phi = (phi - rotation) % (2 * np.pi)
+    # In double precision, so that the pixels on an edge between two segments all go to
+    # the same side of it.
+    kx, ky = (np.fft.fftfreq(n, 1 / (n * d)) for n, d in zip(gpts, sampling))
+    phi = np.arctan2(ky[None], kx[:, None]) - rotation
 
     radial_bins = -np.ones(gpts, dtype=int)
     valid = (alpha >= inner) & (alpha < outer)
 
     radial_bins[valid] = nbins_radial * (alpha[valid] - inner) / (outer - inner)
 
-    angular_bins = np.floor(nbins_azimuthal * (phi / (2 * np.pi)))
-    angular_bins = np.clip(angular_bins, 0, nbins_azimuthal - 1).astype(int)
+    angular_bins = np.floor(np.round(nbins_azimuthal * phi / (2 * np.pi), 5))
+    angular_bins = angular_bins.astype(int) % nbins_azimuthal
 
     bins = -np.ones(gpts, dtype=int)
     bins[valid] = angular_bins[valid] + radial_bins[valid] * nbins_azimuthal
@@ -1271,22 +1274,24 @@ def integrate_disc(
     position = np.array(position) - offset
 
     integration_shape = (
-        int(np.ceil(2 * radius / x_axis.sampling)),
-        int(np.ceil(2 * radius / y_axis.sampling)),
+        2 * int(np.ceil(radius / x_axis.sampling)) + 3,
+        2 * int(np.ceil(radius / y_axis.sampling)) + 3,
     )
 
     corner = (
-        int(np.floor(position[-2] / x_axis.sampling)) - integration_shape[0] // 2,
-        int(np.floor(position[-1] / y_axis.sampling)) - integration_shape[1] // 2,
+        int(np.round(position[-2] / x_axis.sampling)) - integration_shape[0] // 2,
+        int(np.round(position[-1] / y_axis.sampling)) - integration_shape[1] // 2,
     )
 
     if border == "wrap":
         cropped = periodic_crop(measurement.array, corner, integration_shape)
     elif border == "raise":
-        if (
-            (np.any(np.array(corner) < 0))
-            | (corner[0] + integration_shape[0] > measurement.array.shape[-2])
-            | (corner[1] + integration_shape[1] > measurement.array.shape[-1])
+        # The pixels of the image reach half a sampling beyond its first and last point.
+        if any(
+            p - radius < -d / 2 or p + radius > (n - 1 / 2) * d
+            for p, d, n in zip(
+                position, (x_axis.sampling, y_axis.sampling), measurement.shape[-2:]
+            )
         ):
             raise RuntimeError("The integration region is outside the image.")
 
@@ -1294,18 +1299,8 @@ def integrate_disc(
     else:
         raise RuntimeError('border must be one of "wrap" or "raise"')
 
-    x = np.linspace(
-        0.0,
-        cropped.shape[-2] * x_axis.sampling,
-        cropped.shape[-2],
-        endpoint=x_axis.endpoint,
-    )
-    y = np.linspace(
-        0.0,
-        cropped.shape[-1] * measurement.sampling[-1],
-        cropped.shape[-1],
-        endpoint=y_axis.endpoint,
-    )
+    x = np.arange(cropped.shape[-2]) * x_axis.sampling
+    y = np.arange(cropped.shape[-1]) * y_axis.sampling
     x, y = np.meshgrid(x, y, indexing="ij")
 
     cropped_position = np.array(position)[:2] - (
@@ -1317,7 +1312,8 @@ def integrate_disc(
 
     mean_sampling = (x_axis.sampling + y_axis.sampling) / 2
 
-    mask = 1 - np.clip((r - radius) / mean_sampling, 0, 1)
+    # the edge is a ramp one pixel wide, centred on the radius
+    mask = np.clip((radius - r) / mean_sampling + 0.5, 0, 1)
     # on the crop's device: a CuPy crop cannot be multiplied by a NumPy mask
     mask = get_array_module(cropped).asarray(mask)
 
@@ -6705,12 +6701,12 @@ class PolarMeasurements(BaseMeasurements):
             The (complex) differential image(s).
         """
         differential_1 = self.integrate(
-            detector_regions=direction_1[1]
-        ) - self.integrate(detector_regions=direction_1[0])
+            detector_regions=direction_1[0]
+        ) - self.integrate(detector_regions=direction_1[1])
 
         differential_2 = self.integrate(
-            detector_regions=direction_2[1]
-        ) - self.integrate(detector_regions=direction_2[0])
+            detector_regions=direction_2[0]
+        ) - self.integrate(detector_regions=direction_2[1])
 
         if not return_complex:
             stacked = stack(

@@ -1065,3 +1065,29 @@ class TestStencilNumericalAccuracy:
         )
         stencil(np.ones((2, 16, 16), np.complex64))
         assert finite_difference._cpu_stencil_needs_lock is needs_lock
+
+
+@devices
+def test_free_propagation_with_pixels_that_are_not_square(device):
+    """The Laplacian was scaled by the area of a pixel along both axes, so a round
+    Gaussian spread by different amounts along x and y."""
+    gpts, extent, sigma, thickness, energy = (160, 120), 12.0, 0.5, 40.0, 60e3
+    x, y = (np.arange(n) * extent / n - extent / 2 for n in gpts)
+    array = np.exp(-(x[:, None] ** 2 + y[None] ** 2) / (4 * sigma**2))
+    waves = abtem.Waves(array.astype(np.complex64), extent=extent, energy=energy)
+    waves = waves.copy_to_device(device)
+    vacuum = abtem.PotentialArray(
+        np.zeros((20,) + gpts, np.float32), slice_thickness=thickness / 20, extent=extent
+    ).copy_to_device(device)
+
+    result = waves.multislice(vacuum, algorithm=RealSpaceMultislice())
+    intensity = np.abs(to_host_array(result)) ** 2
+
+    wavelength = energy2wavelength(energy)
+    expected = sigma * np.sqrt(
+        1 + (wavelength * thickness / (4 * np.pi * sigma**2)) ** 2
+    )
+    for axis, positions in enumerate((x, y)):
+        profile = intensity.sum(1 - axis)
+        width = np.sqrt((profile * positions**2).sum() / profile.sum())
+        np.testing.assert_allclose(width, expected, rtol=2e-3)

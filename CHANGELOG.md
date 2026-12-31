@@ -91,6 +91,46 @@ Planned for this release (not yet merged):
 - Plasmons: fast `PhaseScramblePlasmons` for multislice and PRISM, and `MonteCarloPlasmons` for Bloch waves
   ([PR #385](https://github.com/abTEM/abTEM/pull/385))
 
+## Upcoming: 1.1.2
+
+Behaviour changes:
+
+- `PolarMeasurements.differentials` subtracts the second region of each direction from the first, as documented; the
+  sign has been the opposite since 1.0.3. Differential phase contrast images change sign and now agree with
+  `center_of_mass`. Remove the sign from scripts that corrected for it ([PR #759](https://github.com/abTEM/abTEM/pull/759))
+- `rotation_axis` in `rotated_atoms_ensemble`, `rotation_series_orientation_matrices` and `cut_disk` is the azimuth of
+  the axis that the crystal is rotated about; the axis was at minus that angle. The same series with Bloch waves is
+  `BlochWaves.rotate("zxz", [(-rotation_axis, angle, rotation_axis), ...])` ([PR #759](https://github.com/abTEM/abTEM/pull/759))
+- `to_zarr` raises a `FileExistsError` for an existing zarr store without `overwrite=True`, which 1.1.1 replaced with
+  a warning ([PR #759](https://github.com/abTEM/abTEM/pull/759))
+- `exit_planes` that are not in increasing order, are repeated or lie outside the potential raise a `ValueError`; the
+  waves at those planes were zero ([PR #759](https://github.com/abTEM/abTEM/pull/759))
+- `stack` and `concatenate` of waves or patterns with different energies leave the energy undefined, unless the new
+  axis is an `EnergyAxis`: every member got the energy, and so the angles, of the first. Waves with different beam
+  tilts raise a `ValueError`, unless they are stacked with a `TiltAxis` holding the tilts ([PR #759](https://github.com/abTEM/abTEM/pull/759))
+
+Bugfixes:
+
+- A single exit plane inside the specimen (`exit_planes=(k,)`) is no longer ignored with frozen phonons, where the
+  result was that of the full thickness. In single-channel core loss it no longer collects what is scattered below
+  it, up to 4 times the signal in a test of four slices ([PR #759](https://github.com/abTEM/abTEM/pull/759))
+- A `Probe` with several tilts and several values of an aberration gives each member its own tilt and aberration; the
+  two axes were swapped, and unequal numbers of them raised an error ([PR #759](https://github.com/abTEM/abTEM/pull/759))
+- The propagator orders 1 and 2 and `RealSpaceMultislice` apply the right tilt when the tilt axis is not the first
+  axis of the waves, for example behind a defocus series. An annular dark-field signal was wrong by 15 %. The default
+  order was right ([PR #759](https://github.com/abTEM/abTEM/pull/759))
+- `RealSpaceMultislice` is right for pixels that are not square: a wave that spreads in vacuum was up to 6 % too wide or
+  narrow for 160 × 120 points on a square cell, and high-angle signals were wrong by up to 13 % ([PR #759](https://github.com/abTEM/abTEM/pull/759))
+- Segmented detectors with an edge along a diagonal or an axis of the detector pixels give opposite segments the same
+  number of pixels. Four quadrants at 45° had a constant false signal, 4 % of the dose for a cell of 11.7 Å ([PR #759](https://github.com/abTEM/abTEM/pull/759))
+- `Images.integrate_disc` no longer cuts off part of the disc: at a sampling of 0.2 Å, 3 to 13 % of a column's intensity
+  was missing, depending on its position in a pixel. With `border="raise"` the disc itself has to fit in the image
+  ([PR #759](https://github.com/abTEM/abTEM/pull/759))
+- Core loss: the bound and continuum states no longer add a spurious signal at small angles for not being quite
+  orthogonal. K edges change by less than 1 %, L edges by up to 6 %, and M4,5 edges near the threshold were 1.3 to 2.8
+  times too strong. The form factor no longer depends on the size of the cell, and transition potentials
+  are built several times faster ([PR #759](https://github.com/abTEM/abTEM/pull/759))
+
 ## Upcoming: 1.1.1
 
 Bugfixes:

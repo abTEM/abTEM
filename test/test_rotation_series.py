@@ -114,7 +114,7 @@ def test_rotation_series_ms_and_bw_agree(si_disk):
     bloch_waves = BlochWaves(
         structure_factor=structure_factor, energy=energy, sg_max=0.2, use_wave_eq=True
     )
-    all_angles = np.array([[rotation_axis, angle, -rotation_axis] for angle in angles])
+    all_angles = np.array([[-rotation_axis, angle, rotation_axis] for angle in angles])
     bw = (
         bloch_waves.rotate("zxz", all_angles, degrees=True)
         .calculate_diffraction_patterns(thicknesses=potential.exit_thicknesses)
@@ -202,3 +202,26 @@ def test_cut_disk_fills_the_box_for_a_hexagonal_cell(rotation_axis, rotation_ran
         order_b = np.lexsort(np.round(b.positions, 6).T)
         np.testing.assert_allclose(a.positions[order_a], b.positions[order_b], atol=1e-6)
         np.testing.assert_array_equal(a.numbers[order_a], b.numbers[order_b])
+
+
+def test_rotation_axis_is_the_axis_of_the_rotation():
+    """The rotation was about the axis at minus the given azimuth."""
+    axis = np.array([np.cos(np.deg2rad(25.0)), np.sin(np.deg2rad(25.0)), 0.0])
+    rotation = rotation_series_orientation_matrices([30.0], rotation_axis=25.0)[0]
+    np.testing.assert_allclose(rotation @ axis, axis, atol=1e-12)
+    # counterclockwise about the axis
+    normal = np.cross([0.0, 0.0, 1.0], axis)
+    np.testing.assert_allclose(
+        rotation @ normal, np.cos(np.pi / 6) * normal + [0, 0, np.sin(np.pi / 6)]
+    )
+
+
+def test_cut_disk_lies_along_the_rotation_axis():
+    """A tall box stays filled at every angle only if the disk has the same axis."""
+    atoms = bulk("Au", cubic=True)
+    box = (20.0, 20.0, 60.0)
+    disk = cut_disk(atoms, box, rotation_axis=45.0)
+    ensemble = rotated_atoms_ensemble(disk, [20.0, 45.0, 90.0], rotation_axis=45.0)
+    expected = np.prod(box) / atoms.cell.volume * len(atoms)
+    for rotated in ensemble.trajectory:
+        assert abs(len(rotated.compute()) / expected - 1) < 0.03

@@ -1588,12 +1588,12 @@ def _rotate_positions(
 def _tilt_rotation_matrix(angle: float, rotation_axis: float = 0.0) -> np.ndarray:
     """The rotation matrix for tilting by `angle` [deg] about an axis at azimuth
     `rotation_axis` [deg] about `z`, without any net rotation about `z` -- the
-    zxz Euler sequence `(rotation_axis, angle, -rotation_axis)` that
+    zxz Euler sequence `(-rotation_axis, angle, rotation_axis)` that
     :mod:`abtem.rotation_series` rotates a crystallite with."""
     return euler_to_rotation(
-        np.deg2rad(rotation_axis),
-        np.deg2rad(angle),
         -np.deg2rad(rotation_axis),
+        np.deg2rad(angle),
+        np.deg2rad(rotation_axis),
         axes="zxz",
     )
 
@@ -1648,7 +1648,7 @@ def _disk_lattice_points(
     axis at that azimuth and cropping back to `box`. If `rotation_range` is
     given, restricts to points that survive only rotating by an angle within
     that range about `x`, rather than by any angle -- see `cut_disk`."""
-    rotation_axis = -np.deg2rad(rotation_axis)
+    rotation_axis = np.deg2rad(rotation_axis)
     box = np.asarray(box, dtype=float)
     margin = np.linalg.norm(cell)
 
@@ -1686,7 +1686,7 @@ def _disk_lattice_points(
         centered = _center_positions_in_box(lattice, box)
         boxed = _rotate_positions(centered, rotation_axis, center=box / 2)
         mask = _disk_range_mask(
-            boxed - box / 2, box, rotation_range, -np.rad2deg(rotation_axis), margin
+            boxed - box / 2, box, rotation_range, np.rad2deg(rotation_axis), margin
         )
         lattice = boxed[mask]
 

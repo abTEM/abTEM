@@ -14,7 +14,7 @@ import numpy as np
 from ase import Atom, Atoms, units
 from ase.data import chemical_symbols
 from numba import jit
-from scipy.interpolate import interp1d
+from scipy.interpolate import CubicSpline, interp1d
 from scipy.special import spherical_jn
 
 try:
@@ -772,31 +772,29 @@ class TransitionPotential(BaseTransitionPotential):
         ]
 
     def _calculate_overlap_integral(self, lprimeprime, bound, excited, k):
-        # np.arange stops short of its end by up to one step, so with only the 5 %
-        # margin a coarse grid (max(k) * extent below ~20, e.g. 16 pixels) ended
-        # below max(k) and interp1d refused the largest k. Reach at least one step
-        # past max(k); grids that already did are unchanged.
-        step = 1 / max(self.extent)
-        k_max = np.max(k)
-        radial_grid = np.arange(0, max(k_max * 1.05, k_max + step), step)
+        # The radial grid is independent of the extent, so that the result is too.
+        radial_grid = np.linspace(0, np.max(k), int(np.ceil(np.max(k) / 0.02)) + 1)
         integration_grid = np.linspace(0, bound.radial_grid[-1], 20000)
 
-        values = (
-            bound(integration_grid)
-            * spherical_jn(
-                lprimeprime,
-                2 * np.pi * units.Bohr * radial_grid[:, None] * integration_grid[None],
-            )
-            * excited(integration_grid)
+        bessel = spherical_jn(
+            lprimeprime,
+            2 * np.pi * units.Bohr * radial_grid[:, None] * integration_grid[None],
         )
+        if lprimeprime == 0:
+            # The bound and the continuum state are solved in different potentials, so
+            # they are not quite orthogonal. Without the constant term their overlap
+            # does not add a spurious amplitude, which diverges as 1 / q^2.
+            bessel -= 1.0
+
+        values = bound(integration_grid) * bessel * excited(integration_grid)
 
         integral = np.trapezoid(values, integration_grid, axis=1) / (
             units.Bohr * np.sqrt(units.Rydberg)
         )
 
-        return interp1d(radial_grid, integral)(k)
+        return CubicSpline(radial_grid, integral)(k)
 
-    def _calculate_form_factor(self, bound, excited, k, phi, theta):
+    def _calculate_form_factor(self, bound, excited, k, phi, theta, integrals):
         try:
             from sympy.physics.wigner import wigner_3j
         except ImportError as e:
@@ -815,7 +813,17 @@ class TransitionPotential(BaseTransitionPotential):
         mask = k <= np.max(k) * 2 / 3
 
         for lprimeprime in range(abs(l - lprime), abs(l + lprime) + 1):
-            jq = self._calculate_overlap_integral(lprimeprime, bound, excited, k)
+            # States that differ only in magnetic quantum number share the integral.
+            key = (
+                lprimeprime,
+                id(bound._radial_wavefunction),
+                id(excited._radial_wavefunction),
+            )
+            if key not in integrals:
+                integrals[key] = self._calculate_overlap_integral(
+                    lprimeprime, bound, excited, k
+                )
+            jq = integrals[key]
 
             for mlprimeprime in range(-lprimeprime, lprimeprime + 1):
                 if ml - mlprime - mlprimeprime != 0:
@@ -882,6 +890,7 @@ class TransitionPotential(BaseTransitionPotential):
         )
         k0 = 1 / energy2wavelength(self.energy)
         decay_length = 0.0
+        integrals: dict[tuple, np.ndarray] = {}
 
         for i, (bound, excited) in enumerate(self._transitions):
             energy_loss = bound.energy - excited.energy
@@ -895,7 +904,9 @@ class TransitionPotential(BaseTransitionPotential):
             k = np.sqrt(kxy**2 + kz**2)
             theta = np.pi - np.arctan(kxy / kz)
 
-            array[i] = self._calculate_form_factor(bound, excited, k, phi, theta)
+            array[i] = self._calculate_form_factor(
+                bound, excited, k, phi, theta, integrals
+            )
 
             if self._orbital_filling_factor:
                 # 4*l+2 is the full subshell's electron count: spin (2) times
@@ -2572,6 +2583,10 @@ def prism_transition_potential_scan(
 
     # --- Main loop ---
     for slice_index, transmission in enumerate(transmissions):
+        if slice_index > exit_planes[-1]:
+            # Nothing scattered below the last exit plane is detected.
+            break
+
         s_waves = _step(s_waves, transmission)
 
         sites_this_slice = sites.get_atoms_in_slices(

@@ -516,7 +516,12 @@ def validate_potential(
 
 
 def _validate_exit_planes(exit_planes, num_slices):
-    if isinstance(exit_planes, int):
+    if isinstance(exit_planes, (int, np.integer)):
+        if exit_planes < 1:
+            raise ValueError(
+                f"exit_planes must be a positive number of slices, got {exit_planes}."
+            )
+        exit_planes = int(exit_planes)
         if exit_planes > num_slices:
             return (num_slices - 1,)
 
@@ -526,6 +531,19 @@ def _validate_exit_planes(exit_planes, num_slices):
         exit_planes = (-1,) + tuple(exit_planes)
     elif exit_planes is None:
         exit_planes = (num_slices - 1,)
+    else:
+        planes = tuple(exit_planes)
+        if (
+            any(int(plane) != plane for plane in planes)
+            or any(b <= a for a, b in zip(planes[:-1], planes[1:]))
+            or any(not -1 <= plane < num_slices for plane in planes)
+        ):
+            raise ValueError(
+                "exit_planes must be slice indices in increasing order, from -1 (the "
+                f"entrance surface) to {num_slices - 1} (the last slice), got "
+                f"{exit_planes}."
+            )
+        exit_planes = tuple(int(plane) for plane in planes)
 
     return exit_planes
 
@@ -2187,9 +2205,9 @@ class Potential(_FieldBuilderFromAtoms, BasePotential):
     exit_planes : int or tuple of int, optional
         The `exit_planes` argument can be used to calculate thickness series.
         Providing `exit_planes` as a tuple of int indicates that the tuple contains the
-        slice indices after which an exit plane is desired, and hence during a
-        multislice simulation a measurement is created. If `exit_planes` is an integer
-        `n`, a measurement is collected every `n` slices and after the last slice. The
+        slice indices, in increasing order, after which an exit plane is desired, and
+        hence during a multislice simulation a measurement is created. If `exit_planes`
+        is an integer `n`, a measurement is collected every `n` slices and after the last slice. The
         first measurement is then taken at the entrance surface (zero thickness),
         before any scattering, so the thickness series has ``1 + ceil(num_slices / n)``
         planes; index it with ``[-1]`` for the exit surface. If `n` exceeds the number
@@ -2752,9 +2770,9 @@ class PotentialArray(BasePotential, FieldArray):
     exit_planes : int or tuple of int, optional
         The `exit_planes` argument can be used to calculate thickness series.
         Providing `exit_planes` as a tuple of int indicates that the tuple contains the
-        slice indices after which an exit plane is desired, and hence during a
-        multislice simulation a measurement is created. If `exit_planes` is an integer
-        `n`, a measurement is collected every `n` slices and after the last slice. The
+        slice indices, in increasing order, after which an exit plane is desired, and
+        hence during a multislice simulation a measurement is created. If `exit_planes`
+        is an integer `n`, a measurement is collected every `n` slices and after the last slice. The
         first measurement is then taken at the entrance surface (zero thickness),
         before any scattering, so the thickness series has ``1 + ceil(num_slices / n)``
         planes; index it with ``[-1]`` for the exit surface. If `n` exceeds the number
@@ -3171,9 +3189,9 @@ class CrystalPotential(_PotentialBuilder):
     exit_planes : int or tuple of int, optional
         The `exit_planes` argument can be used to calculate thickness series.
         Providing `exit_planes` as a tuple of int indicates that the tuple contains the
-        slice indices after which an exit plane is desired, and hence during a
-        multislice simulation a measurement is created. If `exit_planes` is an integer
-        `n`, a measurement is collected every `n` slices and after the last slice. The
+        slice indices, in increasing order, after which an exit plane is desired, and
+        hence during a multislice simulation a measurement is created. If `exit_planes`
+        is an integer `n`, a measurement is collected every `n` slices and after the last slice. The
         first measurement is then taken at the entrance surface (zero thickness),
         before any scattering, so the thickness series has ``1 + ceil(num_slices / n)``
         planes; index it with ``[-1]`` for the exit surface. If `n` exceeds the number

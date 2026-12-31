@@ -51,6 +51,7 @@ from abtem.measurements import (
     _interpolate_stack,
     _on_device_of,
     _scan_sampling,
+    integrate_disc,
     _scan_shape,
 )
 from abtem.waves import Probe
@@ -3480,6 +3481,19 @@ def test_integrate_disc(position, radius):
     expected = 1 - np.exp(-(radius**2) / (2 * _DISC_SIGMA**2))
     tolerance = 0.30 * np.mean(_DISC_SAMPLING) / _DISC_SIGMA
     assert abs(captured - expected) < tolerance
+
+
+@pytest.mark.parametrize("position", [(3.0, 2.8), (3.07, 2.93), (3.13, 2.81)])
+def test_integrate_disc_of_a_coarse_image(position):
+    """On a coarse image a part of the disc was cut off, depending on where in a pixel
+    its centre lay: 3 to 13 % of the signal of a column was missing."""
+    gpts, sampling, sigma, radius = (30, 28), (0.2, 0.2), 0.4, 0.8
+    array = _periodic_gaussian_blob(gpts, sampling, position, sigma)
+    images = Images(array / array.sum(), sampling=sampling)
+    expected = 1 - np.exp(-(radius**2) / (2 * sigma**2))
+    for border in ("wrap", "raise"):
+        captured = integrate_disc(images, position, radius, border=border)
+        assert abs(captured / expected - 1) < 0.01
 
 
 # @given(sigma=st.floats(min_value=.1, max_value=.5),
