@@ -299,17 +299,21 @@ def _collect_emission(
     numerator = xp.zeros((n_bins, emission.n_sources, n_waves), dtype=sum_dtype)
     denominator = None
 
-    # weight still to be collected at and below each slice
-    collected = weights * (slice_bins >= 0)
-    remaining = np.cumsum(collected[::-1])[::-1]
-    tolerance = depth_tolerance * collected.sum()
+    # weight still to be collected at and below each slice, per depth bin: each
+    # bin is divided by its own reference, so each is collected to the tolerance
+    in_bins = np.nonzero(slice_bins >= 0)[0]
+    collected = np.zeros((n_bins, len(weights)))
+    collected[slice_bins[in_bins], in_bins] = weights[in_bins]
+    remaining = np.cumsum(collected[:, ::-1], axis=1)[:, ::-1]
+    tolerance = depth_tolerance * collected.sum(axis=1)
 
     # paraxial orders expand each wave as a whole, whose error falls with order
     propagator = FreeSpacePropagator(paraxial_tilt="expansion")
     antialias_aperture = AntialiasAperture()
 
     for index, potential_slice in enumerate(potential.generate_slices()):
-        if remaining[index] < tolerance:
+        left = remaining[:, index]
+        if np.all((left < tolerance) | (left == 0.0)):
             break
 
         potential_slice = potential_slice.copy_to_device(device)

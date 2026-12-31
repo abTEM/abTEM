@@ -1894,6 +1894,18 @@ class TestDepth:
             for t in (0.0, 1e-3)
         )
         assert np.allclose(exact, truncated, rtol=1e-2)
+
+        # each depth bin is divided by its own reference, so the propagation
+        # goes on while any bin has weight left: the deep bins were 0
+        exact, truncated = (
+            make_ebsd(slab, detector, depth_weight=4.0, depth_bins=4, depth_tolerance=t)
+            .build()
+            .array
+            for t in (0.0, 1e-3)
+        )
+        assert (np.asarray(exact) > 0).all()
+        assert np.allclose(exact, truncated, rtol=1e-2)
+
         # and under uniform weighting there is nothing to stop for
         slab = silicon_slab()
         assert np.array_equal(
