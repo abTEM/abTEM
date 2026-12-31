@@ -589,12 +589,10 @@ class TestAtomsArePlacedExactly:
             asnumpy(got)[inside], expected[inside], rtol=0, atol=atol
         )
 
-        # neither the order of the atoms nor the run changes a bit of it (Metal adds
-        # the kernels in no fixed order, and is not held to that)
-        if device != "mps" or cutoff == 1.0:
-            np.testing.assert_array_equal(
-                asnumpy(spectrum(rng.permutation(8))), asnumpy(got)
-            )
+        # neither the order of the atoms nor the run changes a bit of it
+        np.testing.assert_array_equal(
+            asnumpy(spectrum(rng.permutation(8))), asnumpy(got)
+        )
 
 
 class TestFiniteProjectionIsBandLimited:
