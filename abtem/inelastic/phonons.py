@@ -42,13 +42,6 @@ if TYPE_CHECKING:
     pass
 
 
-Reader: Optional[Callable] = None
-try:
-    from gpaw.io import Reader  # noqa
-except ImportError:
-    Reader = None
-
-
 # Per-atom array naming, for each atom of a transformed or repeated structure, the
 # index of the atom of the original structure it is a copy of. A potential sets it
 # before transforming the atoms, so that per-atom displacement standard deviations
@@ -85,7 +78,8 @@ def _accepts_keyword(method: Callable, name: str) -> bool:
 
 def _safe_read_atoms(calculator, clean: bool = True) -> Atoms:
     if isinstance(calculator, str):
-        assert Reader is not None
+        from gpaw.io import Reader
+
         with Reader(calculator) as reader:
             atoms = read_atoms(reader.atoms)
     else:
@@ -852,7 +846,10 @@ class EnergyResolvedAtomsEnsemble(BaseFrozenPhonons):
     padded slicing (:class:`~abtem.slicing.SlicedAtoms`) where such atoms
     blend gradually into the neighbouring slice instead. With a single
     slice there is no boundary to cross, so this does not arise regardless
-    of projection method.
+    of projection method. An ensemble of several snapshots is sliced in equal
+    slices, not commensurately with its first snapshot, so slice boundaries can
+    fall on atomic planes; give ``num_slices`` or a sequence of thicknesses to
+    choose the slicing explicitly.
 
     Parameters
     ----------
