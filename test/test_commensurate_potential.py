@@ -1572,6 +1572,48 @@ def test_a_crystal_potential_has_the_translation_of_its_unit():
     assert crystal.z_shift == unit.z_shift
 
 
+@pytest.mark.parametrize("lazy", [False, True])
+def test_a_built_potential_keeps_the_translation_of_its_atoms(lazy, tmp_path):
+    """A built potential translates explicit sites as the potential it was built
+    from, also after slicing, tiling, copying and writing to a file."""
+    from abtem.inelastic.core_loss import _extract_scattering_sites
+
+    potential = abtem.Potential(
+        bulk("Si", cubic=True), gpts=32, slice_thickness=2.0, exit_planes=1
+    )
+    assert potential.z_shift > 0.5
+    built = potential.build(lazy=lazy)
+    built.to_zarr(str(tmp_path / "potential.zarr"))
+    from_file = abtem.from_zarr(str(tmp_path / "potential.zarr"))
+
+    for array in (
+        built,
+        built.copy(),
+        built.compute(),
+        built[1:],
+        built.tile((2, 1, 2)),
+        next(built.compute().generate_slices()),
+        next(built.compute().generate_chunked_slices(chunk_size=2)),
+        from_file,
+        abtem.CrystalPotential(built, (1, 1, 2)),
+    ):
+        assert array.z_shift == potential.z_shift
+
+    sites = potential.get_transformed_atoms()
+    expected = _extract_scattering_sites(potential, sites)
+    given = _extract_scattering_sites(from_file, sites)
+    assert np.allclose(given.atoms.positions, expected.atoms.positions)
+    assert _slice_of_each_atom(given) == _slice_of_each_atom(expected)
+
+
+def test_a_built_ensemble_member_keeps_the_translation_of_its_atoms():
+    phonons = abtem.FrozenPhonons(bulk("Si", cubic=True), 2, 0.05, seed=1)
+    potential = abtem.Potential(phonons, gpts=32, slice_thickness=2.0)
+
+    assert potential.z_shift > 0.5
+    assert potential.build(lazy=False)[1].z_shift == potential.z_shift
+
+
 def _crystals_with_the_plane_on_the_face():
     """Cubic crystals whose face plane, with the rounding of the lattice step, used to
     be sent to the exit face by a tie in the choice of the translation."""

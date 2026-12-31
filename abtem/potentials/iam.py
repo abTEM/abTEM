@@ -1192,12 +1192,18 @@ class _FieldBuilder(BaseField):
         if first_slice == 0 and -1 in self.exit_planes:
             exit_planes = (-1,) + exit_planes
 
+        kwargs = {}
+        if issubclass(self._array_object, PotentialArray):
+            # explicit core-loss sites of the built potential are translated by it
+            kwargs["z_shift"] = getattr(self, "z_shift", 0.0)
+
         output_potential = self._array_object(
             array,
             sampling=self._valid_sampling,
             slice_thickness=self.slice_thickness[first_slice:last_slice],
             exit_planes=exit_planes,
             ensemble_axes_metadata=self.ensemble_axes_metadata,
+            **kwargs,
         )
         return output_potential
 
@@ -2603,11 +2609,13 @@ class FieldArray(BaseField, ArrayObject):
             new_extent = None
         new_slice_thickness = tuple(np.tile(self.slice_thickness, repetitions[2]))
 
+        kwargs = {**self._slice_kwargs, "extent": new_extent}
+
         return self.__class__(
             array=new_array,
             slice_thickness=new_slice_thickness,
-            extent=new_extent,
             ensemble_axes_metadata=self.ensemble_axes_metadata,
+            **kwargs,
         )
 
     def to_hyperspy(self, transpose: bool = True):
@@ -2757,6 +2765,10 @@ class PotentialArray(BasePotential, FieldArray):
     metadata : dict
         A dictionary defining wave function metadata. All items will be added to the
         metadata of measurements derived from the waves.
+    z_shift : float, optional
+        The translation along z [Å] that the slices have relative to the atoms the
+        potential was built from (see `Potential.z_shift`; default is 0). `build` sets
+        it. A core-loss simulation translates explicit `sites` by it.
     """
 
     _base_dims = 3
@@ -2770,6 +2782,7 @@ class PotentialArray(BasePotential, FieldArray):
         exit_planes: Optional[int | tuple[int, ...]] = None,
         ensemble_axes_metadata: Optional[list[AxisMetadata]] = None,
         metadata: Optional[dict] = None,
+        z_shift: float = 0.0,
     ):
         if metadata is None:
             metadata = {}
@@ -2784,6 +2797,17 @@ class PotentialArray(BasePotential, FieldArray):
             ensemble_axes_metadata=ensemble_axes_metadata,
             metadata=metadata,
         )
+        self._z_shift = float(z_shift)
+
+    @property
+    def z_shift(self) -> float:
+        """The translation along z [Å] of the slices relative to the atoms the
+        potential was built from (see `Potential.z_shift`)."""
+        return self._z_shift
+
+    @property
+    def _slice_kwargs(self) -> dict:
+        return {**super()._slice_kwargs, "z_shift": self.z_shift}
 
     @staticmethod
     def _transmission_function(array, energy):
