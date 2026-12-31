@@ -140,6 +140,8 @@ def lightings(atoms):
 # A single patch of 200 mrad covers only the directions about its pole, and
 # says so; the tests that use one ignore that.
 PARTIAL = "ignore:.*farther than max_angle:UserWarning"
+# Directions far from a slab's axis, used on purpose, are warned about.
+STEEP = "ignore:directions up to .* from the slab's axis:UserWarning"
 
 
 def tiny_reference(atoms=SILICON, cls=None, **kwargs):
@@ -1201,6 +1203,20 @@ class TestEmission:
 
 
 class TestEBSD:
+    def test_warns_of_directions_far_from_the_slab_axis(self):
+        # the transmission function lacks the 1 / cos(theta) of a steep path
+        def direction(degrees):
+            angle = np.radians(degrees)
+            return BackscatterDetector(directions=[[np.sin(angle), 0.0, np.cos(angle)]])
+
+        slab = silicon_slab()
+        with pytest.warns(UserWarning, match="up to 20 degrees from the slab's axis"):
+            make_ebsd(slab, direction(20.0))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            make_ebsd(slab, direction(14.0))
+        assert not any("slab's axis" in str(w.message) for w in caught)
+
     def test_vacuum_generates_nothing(self):
         # Nothing is there to emit, which must come out as zero, not 0/0.
         vacuum = ase.Atoms(cell=(10.0, 10.0, 8.0), pbc=True)
@@ -1359,6 +1375,7 @@ class TestEBSD:
         assert np.allclose(from_explicit.directions, grid.directions)
         assert np.allclose(from_grid.array.ravel(), from_explicit.array, rtol=1e-6)
 
+    @pytest.mark.filterwarnings(STEEP)
     def test_steep_waves_are_not_cut_off_by_the_aperture(self):
         # a wave's direction uses none of the antialias aperture: at this
         # sampling, 250 and 300 mrad lie outside it
@@ -1542,6 +1559,7 @@ class TestPropagator:
                 atol=1e-5,
             ), order
 
+    @pytest.mark.filterwarnings(STEEP)
     @devices
     def test_every_order_yields_one_for_a_featureless_specimen(
         self, featureless, device
@@ -1557,6 +1575,7 @@ class TestPropagator:
             ).build()
             assert np.allclose(to_host_array(patterns), 1.0, atol=1e-5), order
 
+    @pytest.mark.filterwarnings(STEEP)
     @devices
     def test_the_orders_differ_away_from_the_axis(self, device):
         slab = silicon_slab()
@@ -1655,6 +1674,7 @@ class TestECP:
         assert "backscatter_energy" not in ecp.metadata
         assert "source" not in ecp.metadata
 
+    @pytest.mark.filterwarnings(STEEP)
     @devices
     def test_takes_directions_as_unit_vectors(self, device):
         directions = random_hemisphere_directions(7) * 2.0
@@ -2255,6 +2275,7 @@ _LAZY_BUILDS = {
 }
 
 
+@pytest.mark.filterwarnings(STEEP)
 @devices
 @pytest.mark.filterwarnings(PARTIAL)
 @pytest.mark.parametrize("build", list(_LAZY_BUILDS))
@@ -2494,6 +2515,7 @@ class TestHemispheres:
         assert len(both.directions) == 2 * len(north.directions)
         assert len(both.zone_axes) == 2 * len(north.zone_axes)
 
+    @pytest.mark.filterwarnings(STEEP)
     def test_opposite_directions_differ_only_by_inversion(self):
         # The south is the north of the crystal inverted about the slabs'
         # centre. Silicon cut about a bond centre, one of its inversion
@@ -2522,6 +2544,7 @@ class TestHemispheres:
             np.sqrt(np.mean((north / north.mean() - south / south.mean()) ** 2)) > 1e-3
         )
 
+    @pytest.mark.filterwarnings(STEEP)
     def test_the_symmetry_is_searched_for_once_unless_given(self, monkeypatch):
         calls = []
 
@@ -2544,6 +2567,7 @@ class TestHemispheres:
             assert pattern.metadata["centrosymmetric"] is given
         assert len(calls) == 1
 
+    @pytest.mark.filterwarnings(STEEP)
     def test_without_spglib_the_symmetry_is_unknown(self, monkeypatch):
         # without spglib, or when it cannot find the symmetry, the pattern is
         # still built, and records the symmetry as unknown; an spglib that cannot

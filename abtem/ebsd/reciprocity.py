@@ -31,9 +31,14 @@ direction, which abTEM carries as periodic envelopes in Bloch's form
 :math:`u` periodic in the cell for any direction. They are propagated by
 :class:`~abtem.multislice.FreeSpacePropagator` in the frame co-moving with each
 wave: exactly, or, at orders 1 and 2, with the paraxial expansion about the
-slab's axis applied to each wave as a whole. With the exact propagator, every
-direction is exact for a specimen periodic in the cell, and a wave's direction
-uses none of the antialias aperture.
+slab's axis applied to each wave as a whole. With the exact propagator, the
+free-space propagation of every direction is exact for a specimen periodic in
+the cell, and a wave's direction uses none of the antialias aperture. The
+transmission function, though, holds the potential projected along ``z``,
+which a wave at angle ``theta`` crosses along a path ``1 / cos(theta)`` longer:
+its contrast is too weak, by under 1% within the 8 degrees the pattern builders
+keep each wave of its slab's axis, but by a quarter at 35 degrees. Directions
+beyond 15 degrees are warned about.
 """
 
 from __future__ import annotations
@@ -579,6 +584,25 @@ def _reciprocity_waves(
     )
 
 
+#: Steepest direction from the slab's axis [degrees] before the transmission
+#: function's missing obliquity is warned about.
+STEEP_DIRECTION = 15.0
+
+
+def _warn_if_steep(directions: np.ndarray) -> None:
+    """Warn of directions so far from ``z`` that their contrast is too weak."""
+    steepest = float(np.degrees(np.arccos(np.clip(directions[:, 2].min(), -1, 1))))
+    if steepest > STEEP_DIRECTION:
+        warnings.warn(
+            f"directions up to {steepest:.0f} degrees from the slab's axis: the "
+            f"transmission function holds the potential projected along z, which "
+            f"a wave at angle theta crosses along a path 1 / cos(theta) longer, so "
+            f"its contrast is too weak (by a quarter at 35 degrees); cut the slab "
+            f"along them, as the pattern builders do",
+            stacklevel=3,
+        )
+
+
 class BaseBackscatterYield(CopyMixin, EqualityMixin):
     """The backscattered yield of plane waves sent into one slab.
 
@@ -634,6 +658,8 @@ class BaseBackscatterYield(CopyMixin, EqualityMixin):
             _warn_if_undersampled(
                 frozen_phonons.atoms, max(potential.sampling), "the potential's"
             )
+
+        _warn_if_steep(detector.directions)
 
         self._potential = potential
         self._detector = detector
