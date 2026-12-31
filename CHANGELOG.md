@@ -32,6 +32,17 @@ Features:
   electrostatic potential, vector potential and magnetic field from the same calculator(s) in one call,
   returning a `GPAWMagneticFields` bundle with `.tile()`, `.combined_potential()` and `.show()`
   ([PR #326](https://github.com/abTEM/abTEM/pull/326))
+- `abtem.twoway.TwoWaySolver`, an exact two-way (forward and backward) solution of the elastic scattering of a plane wave by a
+  periodic slab, as a reference for the multislice algorithms at low energies. It solves the relativistically corrected
+  Helmholtz equation in a basis of beams (evanescent ones included) by the Numerov method and a block-tridiagonal solve, and
+  returns the transmitted and the reflected wave. The basis is reduced by the translation and point symmetry of the structure.
+  The beam cutoff follows the energy by default (twice 1 / wavelength, at least 4.5 1/Å), which converges the propagating
+  beams to about a percent; that is expensive, and `cutoff` takes a smaller value for a cheaper solution
+  Normal incidence, on the CPU, without absorption
+  The potential needs the finite projection; the infinite one is refused, as are potentials with exit planes and normalized
+  waves. The averages of the potential over the slices are converted to its values at the slice centres, so that the error
+  falls with the fourth power of the slice thickness
+  ([PR #633](https://github.com/abTEM/abTEM/pull/633))
 
 Bugfixes:
 
