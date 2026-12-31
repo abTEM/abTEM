@@ -572,7 +572,7 @@ class TestLazyScanNoise:
         lazy_images = probe.scan(
             potential,
             scan=GridScan(gpts=(12, 9)),
-            detectors=AnnularDetector(50, 150),
+            detectors=AnnularDetector(50, 140),
             max_batch=24,
             lazy=True,
         )

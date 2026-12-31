@@ -915,10 +915,11 @@ class TransitionPotential(BaseTransitionPotential):
         if min(self.extent) < 3 * decay_length:
             warnings.warn(
                 f"The cell of {min(self.extent):.1f} Å is small for a core loss of "
-                f"{abs(energy_loss):.0f} eV of Z = {self.Z}: the transition potential reaches "
-                "beyond it, and that of the periodic images is added. The signal comes "
-                "out too strong, by several times at losses near 100 eV in a single unit "
-                f"cell. Repeat the cell to at least {3 * decay_length:.0f} Å along x and y.",
+                f"{abs(energy_loss):.0f} eV of Z = {self.Z}: the transition potential "
+                "reaches beyond it, and that of the periodic images is added. The signal "
+                "comes out too strong, by several times at losses near 100 eV in a "
+                "single unit cell. Repeat the cell to at least "
+                f"{3 * decay_length:.0f} Å along x and y.",
                 stacklevel=_stacklevel_outside_package(),
             )
 

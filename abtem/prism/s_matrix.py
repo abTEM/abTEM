@@ -353,9 +353,9 @@ class BaseSMatrix(BaseWaves):
         largest = float(np.max(getattr(cutoff, "values", cutoff)))
         if largest > self.semiangle_cutoff * (1 + 1e-6):
             raise ValueError(
-                f"The semiangle cutoff of the CTF ({largest:g} mrad) is larger than that of "
-                f"the S-matrix ({self.semiangle_cutoff:g} mrad), which holds no plane waves "
-                "beyond it. Build the S-matrix with the largest cutoff needed."
+                f"The semiangle cutoff of the CTF ({largest:g} mrad) is larger than that "
+                f"of the S-matrix ({self.semiangle_cutoff:g} mrad), which holds no plane "
+                "waves beyond it. Build the S-matrix with the largest cutoff needed."
             )
         return ctf
 
@@ -4333,8 +4333,8 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
         specimen and the probe (the probe tails plus the beam spreading over
         the thickness), and widened by the displacements that the aberrations of
         the `ctf` of a reduction give the probe, falling back to the full grid
-        when there is no potential; 'full' disables cropping. Unlike the PRISM cropping window,
-        this window is decoupled from the interpolation factor. Diffraction
+        when there is no potential; 'full' disables cropping. Unlike the PRISM
+        cropping window, this window is decoupled from the interpolation factor. Diffraction
         patterns of a :class:`.PixelatedDetector` are detected on the
         downsampled grid, at its angular sampling, whatever the window.
     position_quantization : int, optional

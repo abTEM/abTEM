@@ -3110,8 +3110,8 @@ def _warn_if_atoms_near_surfaces(unit, repetitions_z: int) -> None:
     )
 
 
-# The distance [Å] from a join of the mosaic of a `CrystalPotential` within which an atom
-# is reported: closer, a thermal displacement can take it across the join.
+# The distance [Å] from a join of the mosaic of a `CrystalPotential` within which an
+# atom is reported: closer, a thermal displacement can take it across the join.
 _JOIN_WARNING_DISTANCE = 0.2
 
 
@@ -3770,7 +3770,8 @@ class CrystalPotential(_PotentialBuilder):
         if hasattr(self._potential_unit, "get_transformed_atoms"):
             return self._joins()[0]
 
-        spread = pool.sum(axis=1).var(axis=0)
+        projected = pool.sum(axis=1)
+        spread = ((projected - projected.sum(axis=0) / len(pool)) ** 2).sum(axis=0)
         joins = []
         for axis in (0, 1):
             pixels = asnumpy(spread.sum(axis=1 - axis))

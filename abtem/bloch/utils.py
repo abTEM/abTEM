@@ -599,8 +599,8 @@ def auto_detect_centering(
 
     A centering is detected when every atom has a periodic image of the same species,
     thermal displacement and occupancy at each of its lattice translations (see
-    `relative_positions_for_centering`). The
-    reflection conditions these translations imply depend only on the fractional
+    `relative_positions_for_centering`). The reflection conditions these
+    translations imply depend only on the fractional
     translations, not on the cell metric, so any cell can be centered. Coincident
     atoms of the same species count as one site with a multiple occupancy, which the
     translations must preserve.

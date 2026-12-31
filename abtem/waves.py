@@ -3065,8 +3065,8 @@ class Probe(WavesBuilder):
             aberrations = Aberrations(energy=_e if not isinstance(_e, BaseDistribution) else None, **aberrations, **kwargs)
         elif kwargs:
             raise TypeError(
-                f"Unexpected keyword arguments: {', '.join(kwargs)}. The aberrations are "
-                "already given as an Aberrations object."
+                f"Unexpected keyword arguments: {', '.join(kwargs)}. The aberrations "
+                "are already given as an Aberrations object."
             )
 
         aberrations._accelerator = self._accelerator
