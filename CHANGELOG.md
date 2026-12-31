@@ -81,6 +81,11 @@ Bugfixes:
   constant, but `RealSpaceMultislice(expansion_scope="full")` changes since the constant enters its propagator.
   The `POTCAR` core density of `VASPPotential` goes into the long-range part and does not change the reference
   ([PR #395](https://github.com/abTEM/abTEM/pull/395))
+- Behaviour change: `ChargeDensityPotential` keeps the density's planes along z. It cut the density to one plane
+  per slice, which put part of the potential in the wrong slices: for the density of superposed O and C atoms,
+  single slices were off by up to 5 %, 8 % and 28 % of the largest value at 0.5, 1 and 2 Å slices, now by 0.2 % or
+  less. The projected potential was right. The width of the Ewald Gaussians no longer depends on the slice thickness
+  ([PR #395](https://github.com/abTEM/abTEM/pull/395))
 - EBSD: the errors of a missing spglib or h5py carry the import error, and an EBSD reference pattern or an EMsoft
   master pattern made without an importable spglib warns or raises that spglib "could not be imported", with the
   cause, where it said spglib was not installed. An error of the symmetry search of an EBSD reference pattern other

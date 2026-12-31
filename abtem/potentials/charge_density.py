@@ -250,8 +250,7 @@ def add_point_charges_fourier(
     scale = atoms.numbers / pixel_volume
 
     # Contract the two smallest grid axes first, to bound the size of the
-    # (axis_a, axis_b, chunk) intermediate tensor -- e.g. the z-axis is usually
-    # much smaller than x/y since it has already been cropped to num_slices.
+    # (axis_a, axis_b, chunk) intermediate tensor.
     small_a, small_b, big = (int(i) for i in np.argsort(shape))
 
     accum = np.zeros((shape[small_a], shape[small_b], shape[big]), dtype=complex)
@@ -461,9 +460,10 @@ def _generate_slices(
 
     charge = -np.fft.fftn(charge)
 
-    charge = fft_crop(
-        charge, ewald_potential.gpts + (ewald_potential.num_slices,), normalize=True
-    )
+    # The planes along z are kept: one plane per slice would leave the slices only the
+    # wavelengths longer than two of them.
+    num_planes = max(charge.shape[2], ewald_potential.num_slices)
+    charge = fft_crop(charge, ewald_potential.gpts + (num_planes,), normalize=True)
 
     charge = add_point_charges_fourier(
         charge, atoms, ewald_potential.integrator.parametrization.width
@@ -963,14 +963,10 @@ class ChargeDensityPotential(_PotentialBuilder):
           shrinks against the sampling (1.4e-4 of the maximum at 10 x sampling).
         - 4 x the density spacing: the long-range part lives on the density grid
           and is spline-interpolated from it (2e-4 at 2 x, 3e-5 at 4 x).
-        - 2 x the mean slice thickness: its kz content is cropped to the slice
-          count (per slice, against 3 Å: 6e-3 at 0.5 x, 4e-4 at 1 x, 8e-5 at 2 x).
         - At most dev's fixed 3 Å, so a build is never wider (slower) than it.
 
-        It depends on the slice thickness, so different slicings of one cell use
-        different widths. They add up to its projection within 5.5e-5 of the
-        maximum at sampling 0.05 and 0.033 Å (tolerance 1e-4); from sampling 0.1 Å
-        the width is 3 Å as before.
+        It does not depend on the slice thickness: the density keeps its planes
+        along z, however thick the slices are.
         """
         cell = np.asarray(self.frozen_phonons.atoms.cell)
         density_spacing = max(
@@ -983,7 +979,6 @@ class ChargeDensityPotential(_PotentialBuilder):
                 max(
                     30 * max(self.sampling),
                     4 * density_spacing,
-                    2 * float(np.mean(self.slice_thickness)),
                 ),
             )
         )

@@ -86,6 +86,39 @@ def test_slices_of_any_thickness_add_up_to_the_projected_potential(
         )
 
 
+def test_a_thick_slice_is_the_sum_of_thin_ones():
+    """The density keeps its planes along z however thick the slices are. Cut to one
+    plane per slice, 2 A slices of this density were off by 26 % of the largest
+    value."""
+    atoms = Atoms(
+        "OC", positions=[(1.0, 1.3, 0.9), (2.7, 1.5, 2.1)], cell=[3.6, 3.0, 4.0]
+    )
+    shape = (36, 30, 40)
+    x = np.stack(
+        np.meshgrid(*(np.arange(n) / 10 for n in shape), indexing="ij"), axis=-1
+    )
+    density = np.zeros(shape)
+    for atom in atoms:
+        distance = x - atom.position
+        distance -= atoms.cell.lengths() * np.round(distance / atoms.cell.lengths())
+        density += atom.number * np.exp(-(distance**2).sum(-1) / (2 * 0.3**2))
+    density *= atoms.numbers.sum() / (density.sum() * 1e-3)
+
+    def build(slice_thickness):
+        array = ChargeDensityPotential(
+            atoms, density, gpts=(40, 36), slice_thickness=slice_thickness
+        ).build(lazy=False).array
+        return array
+
+    thin = build(0.25)
+    for slice_thickness in (1.0, 2.0):
+        thick = build(slice_thickness)
+        summed = thin.reshape(len(thick), -1, *thick.shape[1:]).sum(axis=1)
+        np.testing.assert_allclose(
+            thick, summed, rtol=0, atol=5e-4 * np.abs(summed).max()
+        )
+
+
 # A periodic field on a hexagonal cell, sampled on a grid whose size differs along every
 # axis. Its exact values are known everywhere, so the interpolation can be checked
 # against the field itself and against the invariances of a periodic interpolant.
