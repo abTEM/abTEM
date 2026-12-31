@@ -47,7 +47,7 @@ from abtem.inelastic.phonons import (
 from abtem.parametrizations import LobatoParametrization
 from abtem.potentials.charge_density import _interpolate_slice
 from abtem.potentials.iam import Potential, PotentialArray, _PotentialBuilder
-from abtem.slicing import _integrate_planes
+from abtem.slicing import _fourier_slice_integrals, _integrate_planes
 
 # The import error is kept and chained into the error raised when GPAW is used.
 _gpaw_import_error: ImportError | None = None
@@ -61,6 +61,8 @@ except ImportError as error:
 if GPAW is not None:
     from gpaw.atom.shapefunc import shape_functions
     from gpaw.mpi import SerialCommunicator
+    from gpaw.sphere.lebedev import Y_nL, weight_n
+    from gpaw.xc import XC
 
 
 # GPAW keeps one FFT plan per grid shape and dtype for the whole process
@@ -255,7 +257,64 @@ def _read_pending(calculators):
     return calculators
 
 
-def get_core_correction_interpolators(setups, D_asp, Q_aL, rcgauss):
+def _lda_potential(density):
+    """The LDA exchange-correlation potential [Ha] of a density [1 / Bohr^3], without
+    spin polarization."""
+    # The kernel writes to its arguments, and needs contiguous arrays. An interpolated
+    # density may be slightly negative where it vanishes.
+    density = np.array(np.clip(density, 0.0, None), dtype=float, order="C")[None]
+    potential = np.zeros_like(density)
+    XC("LDA").kernel.calculate(np.zeros_like(density[0]), density, potential)
+    return potential[0]
+
+
+def _smooth_lda_potential(calculator):
+    """
+    The LDA potential [eV] of the pseudo density of `calculator`, on the grid of its
+    valence potential.
+
+    The all-electron density differs from the pseudo density only inside the
+    augmentation spheres; `_radial_lda_correction` is the difference of the potentials
+    there. The pseudo density is smooth, so the grid resolves it, which it does not for
+    the all-electron density at the nuclei.
+    """
+    density = np.asarray(calculator.nt_sG, dtype=float).sum(0)
+    shape = calculator.valence_potential.shape
+    if density.shape != shape:
+        density = fft_crop(np.fft.fftn(density), shape)
+        density = np.fft.ifftn(density).real * np.prod(shape) / calculator.nt_sG[0].size
+    return _lda_potential(density) * units.Ha
+
+
+def _radial_lda_correction(xc_correction, D_sp):
+    """
+    The LDA potential [Ha] of the all-electron density of an atom minus that of its
+    pseudo density, averaged over the directions, on the radial grid of the setup.
+
+    The densities are expanded in spherical harmonics and the potentials are evaluated
+    for every direction of the angular quadrature, so the average holds the
+    non-spherical part of the densities. The non-spherical part of the difference is
+    left out, as it is for the electrostatic core correction.
+    """
+    c = xc_correction
+    D_Lq = np.tensordot(D_sp.sum(0), c.B_pqL, 1).T
+    correction = 0.0
+    for sign, n_qg, nc_g in ((1, c.n_qg, c.nc_g), (-1, c.nt_qg, c.nct_g)):
+        n_Lg = np.dot(D_Lq, n_qg)
+        n_Lg[0] += np.sqrt(4 * np.pi) * nc_g
+        n_ng = np.dot(Y_nL[:, : len(n_Lg)], n_Lg)
+        correction = correction + sign * np.dot(weight_n, _lda_potential(n_ng))
+    return correction
+
+
+def get_core_correction_interpolators(
+    setups, D_asp, Q_aL, rcgauss, exchange_correlation=False
+):
+    """
+    The radial functions [eV] that are added to the potential around each atom, for its
+    nucleus and its all-electron density, as they are missing from the potential on the
+    grid. With `exchange_correlation`, those of the LDA potential are included.
+    """
     interpolators = []
     for a, D_sp in D_asp.items():
         setup = setups[a]
@@ -277,10 +336,14 @@ def get_core_correction_interpolators(setups, D_asp, Q_aL, rcgauss):
         dv_g[1:] /= rgd.r_g[1:]
         dv_g[0] = dv_g[1]
         dv_g[-1] = 0.0
+        dv_g = dv_g / np.sqrt(4 * np.pi)
+
+        if exchange_correlation:
+            dv_g = dv_g + _radial_lda_correction(c, D_sp)
 
         interpolator = interp1d(
             units.Bohr * rgd.r_g,
-            -dv_g / np.sqrt(4 * np.pi) * units.Ha,
+            -dv_g * units.Ha,
             fill_value=0,
             bounds_error=False,
         )
@@ -329,12 +392,23 @@ def integrate_slice(array, gpts, a, b, thickness, repetitions=(1, 1, 1)):
 
     summed = _integrate_planes(array, start, stop)
 
-    slice_array = np.tile(summed * dz, repetitions[:2])
+    return _interpolate_in_plane(summed * dz, gpts, repetitions)
+
+
+def _interpolate_in_plane(integral, gpts, repetitions=(1, 1, 1)):
+    """Repeat the slice integral `integral` of one period in the plane, and Fourier
+    interpolate it to `gpts`."""
+    slice_array = np.tile(integral, repetitions[:2])
     old_shape = slice_array.shape
     slice_array = np.fft.fftn(slice_array)
     slice_array = fft_crop(slice_array, gpts)
     slice_array = np.fft.ifftn(slice_array).real * np.prod(gpts) / np.prod(old_shape)
     return slice_array
+
+
+# The planes of the valence potential are integrated as they are for slices of at least
+# this many of them, and as a Fourier series for thinner ones.
+_MINIMUM_PLANES_PER_SLICE = 4
 
 
 class _DummyParametrization:
@@ -437,6 +511,23 @@ def _generate_slices(
         # `atoms`, so it takes the valence potential of the repeated cell.
         valence_potential = np.tile(valence_potential, repetitions)
 
+    # A plane stands for a constant potential over its height, a staircase for slices
+    # that are not much thicker than the plane spacing dz, which weakens a component of
+    # wave number q (without 2 pi) by about (pi q dz)^2 / 6. The potential of a
+    # plane-wave calculation is band-limited, so its Fourier series is exact between
+    # the planes.
+    thin_slices = None
+    if not transform_valence_potential and last_slice > first_slice:
+        dz = potential.thickness / (valence_potential.shape[2] * repetitions[2])
+        # The tolerance is for slices of the minimum, whose thickness is rounded.
+        minimum = _MINIMUM_PLANES_PER_SLICE * dz * (1 - 1e-6)
+        if min(potential.slice_thickness) < minimum:
+            thin_slices = _fourier_slice_integrals(
+                valence_potential,
+                potential.get_sliced_atoms().slice_limits[first_slice:last_slice],
+                potential.thickness / repetitions[2],
+            )
+
     for i, slice_idx in enumerate(range(first_slice, last_slice)):
         slic = next(potential_generators[0])
 
@@ -450,6 +541,10 @@ def _generate_slices(
         if transform_valence_potential:
             valence_slice = _interpolate_slice(
                 valence_potential, atoms.cell, potential.gpts, potential.sampling, a, b
+            )
+        elif thin_slices is not None:
+            valence_slice = _interpolate_in_plane(
+                thin_slices[i], potential.gpts, repetitions
             )
         else:
             valence_slice = integrate_slice(
@@ -553,6 +648,14 @@ class GPAWPotential(_PotentialBuilder):
     device : str, optional
         The device used for calculating the potential, 'cpu' or 'gpu'. The default is
         determined by the user configuration file.
+    exchange_correlation : bool, optional
+        If True, the exchange-correlation potential of the all-electron density is added
+        to the electrostatic potential, in the local density approximation without spin
+        polarization, whatever functional the calculator used. It is a model of the
+        exchange and correlation of a low-energy electron with those of the material:
+        use it at energies of about 100 eV and below, where it makes up much of the
+        inner potential. It does not depend on the energy of the electron, while the
+        actual contribution falls as the energy increases, so the default is False.
     """
 
     _supports_box_and_origin = False
@@ -572,6 +675,7 @@ class GPAWPotential(_PotentialBuilder):
         repetitions: Tuple[int, int, int] = (1, 1, 1),
         gridrefinement: int = 4,
         device: str = None,
+        exchange_correlation: bool = False,
     ):
         if GPAW is None:
             raise RuntimeError(
@@ -616,6 +720,7 @@ class GPAWPotential(_PotentialBuilder):
         self._calculators = calculators
         self._frozen_phonons = frozen_phonons
         self._gridrefinement = gridrefinement
+        self._exchange_correlation = exchange_correlation
         self._repetitions = tuple(repetitions)
 
         # ``Cell * repetitions`` broadcasts over columns, which only scales lattice
@@ -652,6 +757,11 @@ class GPAWPotential(_PotentialBuilder):
     @property
     def repetitions(self):
         return self._repetitions
+
+    @property
+    def exchange_correlation(self) -> bool:
+        """Whether the LDA exchange-correlation potential is included."""
+        return self._exchange_correlation
 
     @property
     def gridrefinement(self):
@@ -697,6 +807,12 @@ class GPAWPotential(_PotentialBuilder):
         atoms.set_array(SOURCE_INDEX, np.arange(len(atoms)))
         valence_potential = calculator.valence_potential
 
+        if self.exchange_correlation:
+            with _GPAW_LOCK:
+                valence_potential = valence_potential + _smooth_lda_potential(
+                    calculator
+                )
+
         if self.repetitions != (1, 1, 1):
             # cell_cv = calculator.gd.cell_cv * self.repetitions
             # N_c = tuple(
@@ -721,7 +837,11 @@ class GPAWPotential(_PotentialBuilder):
         )
 
         interpolators = get_core_correction_interpolators(
-            calculator.setups, calculator.D_asp, calculator.Q_aL, 0.001
+            calculator.setups,
+            calculator.D_asp,
+            calculator.Q_aL,
+            0.001,
+            exchange_correlation=self.exchange_correlation,
         )
 
         # calc = GPAW(txt=None, mode=calculator.setup_mode, xc=calculator.setup_xc)

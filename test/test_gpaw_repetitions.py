@@ -65,11 +65,22 @@ def _repeated(calculator, reps, slice_thickness, **kwargs):
     )
 
 
-# One slice thickness: the thickness does not change how the repetitions are
-# applied, and the other planes below take two more.
-@pytest.mark.parametrize("reps", [(2, 1, 1), (1, 1, 2), (2, 3, 2), (1, 3, 1)])
-def test_repetitions_equal_the_one_cell_potential_tiled(calculator, reps):
-    slice_thickness = 0.9
+# One slice thickness for most: it does not change how the repetitions are applied,
+# and the other planes below take two more. Slices of 0.2 A are too thin for the planes
+# of the valence potential, which are then integrated as a Fourier series.
+@pytest.mark.parametrize(
+    "reps, slice_thickness",
+    [
+        ((2, 1, 1), 0.9),
+        ((1, 1, 2), 0.9),
+        ((2, 3, 2), 0.9),
+        ((1, 3, 1), 0.9),
+        ((2, 1, 2), 0.2),
+    ],
+)
+def test_repetitions_equal_the_one_cell_potential_tiled(
+    calculator, reps, slice_thickness
+):
     unit = GPAWPotential(calculator, gpts=GPTS, slice_thickness=slice_thickness).build(
         lazy=False
     )
