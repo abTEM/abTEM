@@ -360,6 +360,15 @@ class TestOrientations:
         assert np.all((slab.positions >= 0.0) & (slab.positions <= np.array(cell)))
         assert np.allclose(rotation @ zone_axis / np.linalg.norm(zone_axis), [0, 0, 1])
 
+    def test_a_commensurate_slab_keeps_one_of_two_opposite_faces(self):
+        # Cut through an atom, 4 cells of fcc Cu fit the box exactly, with atoms
+        # on both of each pair of faces: one face keeps them, 4^3 cells of 4.
+        cu = ase.build.bulk("Cu", "fcc", a=3.6, cubic=True)
+        slab, _ = rotated_slab(
+            cu, (0.0, 0.0, 1.0), (14.4, 14.4, 14.4), origin=cu.positions[0]
+        )
+        assert len(slab) == 256
+
     def test_a_slab_has_the_crystals_density(self):
         # A slab this small holds a whole number of atomic planes, so its count
         # depends on where the box falls against them; averaged over where the

@@ -302,16 +302,10 @@ def rotated_slab(
     positions = block.positions - anchor
     half = cell_array / 2.0
 
-    inside = np.logical_and.reduce(
-        (
-            positions[:, 0] > -half[0],
-            positions[:, 0] < half[0],
-            positions[:, 1] > -half[1],
-            positions[:, 1] < half[1],
-            positions[:, 2] > -half[2],
-            positions[:, 2] < half[2],
-        )
-    )
+    # half-open, so that of two opposite faces through atoms one keeps them;
+    # shifted by more than the rotation's round-off
+    eps = 1e-6
+    inside = np.all((positions >= -half - eps) & (positions < half - eps), axis=1)
 
     block.positions = positions
     slab = block[inside]
