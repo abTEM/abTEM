@@ -1667,3 +1667,36 @@ def test_new_detector_parameters_follow_the_positional_ones_of_the_last_release(
         "file",
         None,
     )
+
+
+@pytest.mark.parametrize("gpts", [64, 65])
+@pytest.mark.parametrize("nbins_azimuthal, rotation", [(4, np.pi / 4), (8, 0.0)])
+def test_opposite_segments_have_as_many_pixels(gpts, nbins_azimuthal, rotation):
+    """Pixels on an edge between two segments fell on either side of it by rounding,
+    which gave a constant signal in the difference of opposite segments."""
+    for extent in (9.3, 11.7, 23.4):
+        bins = abtem.measurements._polar_detector_bins_uncached(
+            (gpts, gpts), (1 / extent,) * 2, 0.1, 1.3, 1, nbins_azimuthal, rotation
+        )
+        counts = np.bincount(bins[bins >= 0], minlength=nbins_azimuthal)
+        half = nbins_azimuthal // 2
+        np.testing.assert_array_equal(counts[:half], counts[half:])
+
+
+def test_differentials_have_the_sign_of_the_center_of_mass():
+    """The first region of a direction is the positive one; it was subtracted."""
+    probe = abtem.Probe(energy=200e3, semiangle_cutoff=15, extent=12, gpts=96)
+    waves = probe.build(abtem.GridScan((0, 0), (1, 1), gpts=(2, 3)), lazy=False)
+    patterns = waves.diffraction_patterns(max_angle=40)
+    for axis in (-2, -1):
+        moved = patterns.__class__(
+            np.roll(patterns.array, 3, axis=axis), **patterns._copy_kwargs(("array",))
+        )
+        segments = moved.polar_binning(1, 4, 0, 30, rotation=np.pi / 4)
+        # segments between 45, 135, 225, 315 and 405 degrees: +y, -x, -y, +x
+        differentials = segments.differentials((3, 1), (0, 2), return_complex=True)
+        for signal in (differentials.array, moved.center_of_mass().array):
+            along, across = signal.real, signal.imag
+            if axis == -1:
+                along, across = across, along
+            assert np.all(along > 5 * np.abs(across))

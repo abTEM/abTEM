@@ -3213,8 +3213,8 @@ class Probe(WavesBuilder):
                         ensemble_axes_metadata=waves_builder.scan_positions.ensemble_axes_metadata,
                     )
                     single_waves = waves_builder.aperture.apply(single_waves)
-                    single_waves = waves_builder.tilt.apply(single_waves)
                     single_waves = waves_builder.aberrations.apply(single_waves)
+                    single_waves = waves_builder.tilt.apply(single_waves)
                     single_waves = single_waves.normalize()
                     single_waves = single_waves.ensure_real_space()
                     arrays.append(single_waves._eager_array)
@@ -3237,9 +3237,10 @@ class Probe(WavesBuilder):
 
         waves = waves_builder.aperture.apply(waves)
 
-        waves = waves_builder.tilt.apply(waves)
-
+        # Each adds its ensemble axes in front, so the tilt axes come first.
         waves = waves_builder.aberrations.apply(waves)
+
+        waves = waves_builder.tilt.apply(waves)
 
         waves = waves.normalize()
 

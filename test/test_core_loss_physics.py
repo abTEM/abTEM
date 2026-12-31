@@ -834,3 +834,64 @@ def test_a_cell_smaller_than_the_transition_potential_warns():
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         build(40)
+
+
+@pytest.mark.parametrize("method", ["multislice", "prism"])
+@pytest.mark.parametrize("double_channel", [False, True])
+def test_core_loss_at_a_single_exit_plane(double_channel, method):
+    """In the single-channel model a single exit plane also collected what is scattered
+    in the slices below it."""
+    atoms = ase.Atoms(
+        "C4", positions=[(*SITE, 0.5 + z) for z in range(4)], cell=(*EXTENT, 4), pbc=True
+    )
+
+    def scan(exit_planes):
+        potential = abtem.Potential(
+            atoms, gpts=GPTS, slice_thickness=1.0, exit_planes=exit_planes
+        )
+        kwargs = dict(energy=100e3, semiangle_cutoff=20)
+        if method == "prism":
+            kwargs.update(potential=potential, downsample=False)
+        waves = (abtem.SMatrix if method == "prism" else abtem.Probe)(**kwargs)
+        return waves.transition_potential_scan(
+            *(() if method == "prism" else (potential,)),
+            _single_transition(),
+            scan=abtem.CustomScan([SITE]),
+            detectors=abtem.AnnularDetector(0, 30),
+            double_channel=double_channel,
+            lazy=False,
+        ).array
+
+    series = scan((0, 1, 2, 3))
+    for plane in (0, 1):
+        np.testing.assert_allclose(
+            scan((plane,)).ravel(), series[plane].ravel(), rtol=1e-4
+        )
+
+
+def test_monopole_term_is_orthogonal():
+    """For l' = l the form factor holds <excited|bound>, which is zero for eigenstates
+    of one Hamiltonian, and which 1 / q^2 multiplies. The two states of abTEM are not
+    quite orthogonal, which made the M4,5 loss of Mo up to several times too strong."""
+    transitions = SubshellTransitions(Z=42, n=3, l=2, epsilon=10).get_transitions()
+    bound, excited = next(pair for pair in transitions if pair[1].l == 2)
+    potential = TransitionPotential(42, transitions, extent=8.0, gpts=64, energy=200e3)
+    q = np.array([0.0, 0.01, 0.02, 1.5])
+    integral = potential._calculate_overlap_integral(0, bound, excited, q)
+    # the first order that remains is q^2
+    assert abs(integral[0]) < 1e-12
+    np.testing.assert_allclose(integral[2] / integral[1], 4.0, rtol=0.02)
+
+
+def test_form_factor_does_not_depend_on_the_extent():
+    """It was interpolated linearly in steps of 1 / extent."""
+    transitions = SubshellTransitions(Z=14, n=2, l=1, epsilon=10).get_transitions()
+    bound, excited = next(pair for pair in transitions if pair[1].l == 2)
+    q = np.linspace(0.013, 2.0, 50)
+    small, large = (
+        TransitionPotential(
+            14, transitions, extent=extent, gpts=64, energy=200e3
+        )._calculate_overlap_integral(1, bound, excited, q)
+        for extent in (4.0, 100.0)
+    )
+    np.testing.assert_allclose(small, large, atol=1e-3 * np.abs(large).max())

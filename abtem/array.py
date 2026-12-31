@@ -36,7 +36,6 @@ from dask.diagnostics import Profiler, ProgressBar, ResourceProfiler
 from tqdm.dask import TqdmCallback
 
 from abtem._version import __version__
-from abtem.atoms import _stacklevel_outside_package
 from abtem.core import backend, config
 from abtem.core.axes import (
     AxesMetadataList,
@@ -488,9 +487,8 @@ def _safe_zarr_chunks(
 
 
 def _check_zarr_target(url: str, overwrite: bool) -> None:
-    """Refuse to replace anything that is not a zarr store, and warn when one is
-    replaced that the caller did not ask to overwrite. Checked before the arrays are
-    computed."""
+    """Refuse to replace anything that is not a zarr store, and a store that the caller
+    did not ask to overwrite. Checked before the arrays are computed."""
     if not os.path.exists(url) or (os.path.isdir(url) and not os.listdir(url)):
         return
 
@@ -509,10 +507,8 @@ def _check_zarr_target(url: str, overwrite: bool) -> None:
             "location of a new file or an empty directory."
         )
     if not overwrite:
-        warnings.warn(
-            f"The zarr store '{url}' exists and is replaced. Give overwrite=True to "
-            "replace it without this warning; a later version will raise an error.",
-            stacklevel=_stacklevel_outside_package(),
+        raise FileExistsError(
+            f"The zarr store '{url}' exists. Give overwrite=True to replace it."
         )
 
 
@@ -544,8 +540,8 @@ class ComputableList(list):
             prefer ``compute=True`` or compute the result before saving.
         overwrite : bool
             If True, an existing zarr store at `url` is replaced. If False (default), it
-            is replaced with a warning, which will become an error. Any other existing
-            file, or directory that is not empty, always raises a `FileExistsError`.
+            raises a `FileExistsError`, as any other existing file, or directory that is
+            not empty, always does.
         progress_bar : bool
             Display a progress bar in the terminal or notebook during computation. The
             progress bar is only displayed with a local scheduler.
@@ -2307,8 +2303,8 @@ class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
             If true compute immediately; return dask.delayed.Delayed otherwise.
         overwrite : bool
             If True, an existing zarr store at `url` is replaced. If False (default), it
-            is replaced with a warning, which will become an error. Any other existing
-            file, or directory that is not empty, always raises a `FileExistsError`.
+            raises a `FileExistsError`, as any other existing file, or directory that is
+            not empty, always does.
         kwargs :
             Keyword arguments passed to `dask.array.to_zarr`.
         """
@@ -2960,13 +2956,23 @@ class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
         ]
         ensemble_axes_metadata.insert(axis, axis_metadata)
         kwargs["ensemble_axes_metadata"] = ensemble_axes_metadata
-        if isinstance(axis_metadata, EnergyAxis) and len(axis_metadata.values) > 1:
-            # The axis carries every member's energy, as for a probe built with
-            # several energies; the first member's scalar energy is not theirs.
+        if (
+            isinstance(axis_metadata, EnergyAxis) and len(axis_metadata.values) > 1
+        ) or _metadata_differs(array_objects, "energy"):
+            # The first member's scalar energy is not that of the others. An EnergyAxis
+            # carries every member's energy, as for a probe built with several energies.
             if "energy" in kwargs:
                 kwargs["energy"] = None
             if "energy" in (kwargs.get("metadata") or {}):
                 kwargs["metadata"]["energy"] = None
+        if _tilts_differ(array_objects):
+            tilt = np.array([_base_tilt(array) for array in array_objects])
+            # A tilt axis is relative to the base tilt, which all members share.
+            base_tilt = tilt - np.array(getattr(axis_metadata, "tilt", (0.0, 0.0)))
+            if not np.allclose(base_tilt, base_tilt[0]):
+                raise ValueError(_DIFFERENT_TILTS)
+            kwargs["metadata"]["base_tilt_x"] = float(base_tilt[0, 0])
+            kwargs["metadata"]["base_tilt_y"] = float(base_tilt[0, 1])
         return cls(**kwargs)
 
     def _partition_ensemble_axes_metadata(
@@ -3375,6 +3381,28 @@ def _check_same_axes(
                 )
 
 
+_DIFFERENT_TILTS = (
+    "The waves have different beam tilts, which would be lost. Stack them with an "
+    "abtem.core.axes.TiltAxis holding their tilts, or build them with an array of tilts."
+)
+
+
+def _metadata_differs(arrays: Sequence[ArrayObject], key: str) -> bool:
+    first = arrays[0].metadata.get(key)
+    return any(array.metadata.get(key) != first for array in arrays[1:])
+
+
+def _base_tilt(array: ArrayObject) -> tuple[float, float]:
+    return tuple(array.metadata.get(f"base_tilt_{x}", 0.0) for x in "xy")
+
+
+def _tilts_differ(arrays: Sequence[ArrayObject]) -> bool:
+    """Whether ``arrays`` are waves, which are propagated, with different tilts."""
+    return hasattr(arrays[0], "base_tilt") and any(
+        _base_tilt(array) != _base_tilt(arrays[0]) for array in arrays[1:]
+    )
+
+
 def stack(
     arrays: Sequence[ArrayObjectType],
     axis_metadata: Optional[AxisMetadata | Sequence[str] | dict] = None,
@@ -3402,7 +3430,8 @@ def stack(
     ------
     ValueError
         If the axes of the array objects differ, since the stacked array object has
-        one set of axes for all of them.
+        one set of axes for all of them, or if waves have different beam tilts and
+        `axis_metadata` is not a tilt axis that holds them.
     """
 
     # if not all(isinstance(array, ArrayObject) for array in arrays):
@@ -3438,12 +3467,15 @@ def concatenate(arrays: Sequence[ArrayObject], axis: int = 0) -> ArrayObject:
     Raises
     ------
     ValueError
-        If the axes other than the concatenated one differ between the array objects.
+        If the axes other than the concatenated one differ between the array objects, or
+        the beam tilts of waves do.
     RuntimeError
         If the axis metadata along the concatenated axis cannot be concatenated.
     """
 
     _check_same_axes(arrays, joined=axis % len(arrays[0].axes_metadata))
+    if _tilts_differ(arrays):
+        raise ValueError(_DIFFERENT_TILTS)
 
     xp = get_array_module(arrays[0].array)
 
@@ -3466,7 +3498,10 @@ def concatenate(arrays: Sequence[ArrayObject], axis: int = 0) -> ArrayObject:
     metadata = arrays[0].metadata
     # The scalar energy of the first array is not that of the others once the
     # EnergyAxis holds theirs (see `stack`).
-    if _contradicting_energy_axis(metadata.get("energy"), axes_metadata) is not None:
+    if (
+        _metadata_differs(arrays, "energy")
+        or _contradicting_energy_axis(metadata.get("energy"), axes_metadata) is not None
+    ):
         metadata = {**metadata, "energy": None}
 
     return cls.from_array_and_metadata(

@@ -272,7 +272,8 @@ def _apply_tilt_of_waves(array: np.ndarray, waves: Waves, thickness: float):
             )
 
         else:
-            array = array[..., None, :, :]
+            # The axes are added from the last to the first, each in front.
+            array = array[None]
 
     return array
 
@@ -1170,7 +1171,9 @@ def multislice_and_detect(
         extra_ensemble_axes_metadata,
     ) = _potential_ensemble_shape_and_metadata(potential)
 
-    if sum(extra_ensemble_axes_shape) == 1:
+    if sum(extra_ensemble_axes_shape) == 1 and tuple(potential.exit_planes) == (
+        potential.num_slices - 1,
+    ):
         measurements = None
     else:
         measurements = allocate_multislice_measurements(
@@ -1659,6 +1662,10 @@ def transition_potential_multislice_and_detect(
 
         depth = 0.0
         for scatter_index, potential_slice in outer_iter:
+            if scatter_index > potential.exit_planes[-1]:
+                # Nothing scattered below the last exit plane is detected.
+                break
+
             if emulated is not None:
                 waves = emulated.step(waves, potential_slice)
             else:

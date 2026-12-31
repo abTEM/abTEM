@@ -183,3 +183,45 @@ def test_annular_detector_alongside_a_detector_that_keeps_its_axes(device):
     lazy.compute()
     for lazy_measurement, eager_measurement in zip(lazy, eager):
         _assert_close(to_host_array(lazy_measurement), to_host_array(eager_measurement))
+
+
+@devices
+@pytest.mark.parametrize("lazy", [False, True])
+@pytest.mark.parametrize("num_configs", [1, 2])
+@pytest.mark.parametrize("plane", [-1, 1])
+def test_single_exit_plane_inside_the_specimen(plane, num_configs, lazy, device):
+    """A single exit plane before the last slice was ignored with frozen phonons: the
+    result was that of the full thickness."""
+    frozen_phonons = abtem.FrozenPhonons(
+        _atoms(), num_configs=num_configs, sigmas=0.1, seed=SEEDS[:num_configs]
+    )
+
+    def exit_waves(exit_planes):
+        potential = abtem.Potential(
+            frozen_phonons, gpts=GPTS, num_slices=4, exit_planes=exit_planes, device=device
+        )
+        waves = abtem.PlaneWave(energy=100e3, device=device)
+        return to_host_array(waves.multislice(potential, lazy=lazy).compute())
+
+    series = exit_waves((-1, 1, 3))
+    np.testing.assert_allclose(
+        exit_waves((plane,)), series[:, [-1, 1, 3].index(plane)], atol=1e-6
+    )
+
+
+@pytest.mark.parametrize(
+    "exit_planes", [(3, 1), (2, 2), (2, -1), (-2,), (4,), (0.5,), 0, -1]
+)
+def test_invalid_exit_planes_raise(exit_planes):
+    """They gave waves of zeros, with a plausible thickness."""
+    with pytest.raises(ValueError, match="exit_planes must be"):
+        abtem.Potential(_atoms(), gpts=16, num_slices=4, exit_planes=exit_planes)
+
+
+def test_exit_planes_as_numpy_integers():
+    for exit_planes in (2, (1, 3)):
+        potential, expected = (
+            abtem.Potential(_atoms(), gpts=16, num_slices=4, exit_planes=planes)
+            for planes in (np.array(exit_planes)[()], exit_planes)
+        )
+        assert potential.exit_planes == expected.exit_planes
