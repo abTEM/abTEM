@@ -472,12 +472,16 @@ class EBSDDetectorPattern(BaseOrientationPattern):
         within each slice, and the ensemble axes and shape of the sources.
         """
         xp = get_array_module(self._device)
+        # x along the sample's tilt axis, its y, and y down the slope, whatever
+        # the orientation: the frame of the probe's positions, tilt and
+        # aberrations
         slab, rotation = rotated_slab(
             block,
             self.beam_direction,
             self.incident_cell,
             repetitions=(1, 1, 1),
             origin=origin,
+            x_axis=bunge_rotation(self._euler, degrees=self._degrees) @ [0.0, 1.0, 0.0],
         )
 
         potential = Potential(
@@ -617,7 +621,9 @@ class EBSDDetectorPattern(BaseOrientationPattern):
         The source is propagated along the beam direction through a slab of its
         own, cut about the same `origin`, and lights each atom by its intensity
         there, normalized within each slice; `depth_weight` sets how much each
-        depth counts.
+        depth counts. The slab's ``x`` is the sample's tilt axis, its ``y``,
+        and its ``y`` runs down the slope, whatever the orientation: the frame
+        of the probe's positions, tilt and aberrations.
 
         Parameters
         ----------

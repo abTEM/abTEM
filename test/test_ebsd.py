@@ -362,6 +362,21 @@ class TestOrientations:
         assert np.all((slab.positions >= 0.0) & (slab.positions <= np.array(cell)))
         assert np.allclose(rotation @ zone_axis / np.linalg.norm(zone_axis), [0, 0, 1])
 
+    def test_a_slab_can_be_turned_about_its_axis(self):
+        zone_axis, x_axis = np.array([1.0, 2.0, 3.0]), np.array([1.0, 0.0, 0.0])
+        cell = (10.0, 10.0, 12.0)
+        slab, rotation = rotated_slab(SILICON, zone_axis, cell, x_axis=x_axis)
+        assert np.allclose(rotation @ rotation.T, np.eye(3))
+        assert np.allclose(rotation @ zone_axis / np.linalg.norm(zone_axis), [0, 0, 1])
+        # x_axis, made perpendicular to the zone axis, along +x
+        assert (rotation @ x_axis)[1] == pytest.approx(0.0, abs=1e-12)
+        assert (rotation @ x_axis)[0] > 0.0
+        # the same atoms as the default cut, turned about z
+        default, _ = rotated_slab(SILICON, zone_axis, cell)
+        assert abs(len(slab) - len(default)) < 0.1 * len(default)
+        with pytest.raises(ValueError, match="parallel"):
+            rotated_slab(SILICON, zone_axis, cell, x_axis=2 * zone_axis)
+
     def test_warns_of_a_block_too_small_for_the_slab(self):
         zone_axis, cell = np.array([1.0, 2.0, 3.0]), (10.0, 10.0, 20.0)
         with pytest.warns(UserWarning, match="beyond the block .* vacuum"):
@@ -2692,6 +2707,45 @@ def test_the_yield_converges_with_thinner_slices(builder):
 
 class TestEBSDDetectorPattern:
     """One orientation's pattern, calculated at the detector's own pixels."""
+
+    def test_the_scan_frame_is_the_samples_whatever_the_orientation(self, monkeypatch):
+        # x along the tilt axis, the sample's y, and y down the slope, so that
+        # the probe's positions, tilt and aberrations do not turn with the
+        # crystal; they ran 92, 56, 38, -52 or 75 degrees from the tilt axis
+        import abtem.ebsd.detector_pattern as detector_pattern
+
+        class Cut(Exception):
+            pass
+
+        frames = []
+
+        def incident_slab(*args, x_axis=None, **kwargs):
+            slab, rotation = rotated_slab(*args, x_axis=x_axis, **kwargs)
+            if x_axis is None:
+                return slab, rotation
+            frames.append(rotation)
+            raise Cut
+
+        monkeypatch.setattr(detector_pattern, "rotated_slab", incident_slab)
+        tilt = np.radians(70.0)
+        for euler in [(0.0, 0.0, 0.0), (30.0, 54.7, 45.0), (120.0, 80.0, 10.0)]:
+            builder = EBSDDetectorPattern(
+                SILICON,
+                EBSDGeometry(shape=(4, 4), sample_tilt=70.0),
+                euler,
+                (6.0, 6.0, 4.0),
+                30e3,
+                n_patches=None,
+                sampling=0.25,
+            )
+            with pytest.raises(Cut):
+                builder.scan(abtem.PlaneWave(energy=30e3), lazy=False)
+
+            # sample frame to the incident slab's
+            frame = frames[-1] @ bunge_rotation(euler)
+            assert np.allclose(frame @ [0.0, 1.0, 0.0], [1.0, 0.0, 0.0])
+            assert np.allclose(frame @ [np.sin(tilt), 0.0, -np.cos(tilt)], [0, 0, 1])
+            assert np.allclose(frame @ [np.cos(tilt), 0.0, np.sin(tilt)], [0, 1, 0])
 
     def test_geometry(self):
         builder = detector_builder()
