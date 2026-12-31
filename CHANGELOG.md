@@ -243,6 +243,27 @@ Features:
   cut from a larger model, do not change. In a perfect crystal, averaged over the probe positions, it is the ECP of the
   probe's cone, weighted by the aperture. The loop that collects the emission is shared with `EBSD` and `ECP`
   ([PR #727](https://github.com/abTEM/abTEM/pull/727))
+- From a review of `abtem.ebsd`:
+  - `EBSDGeometry`'s `pattern_center` and `azimuthal_angle` follow EMsoft 5's `GenerateEBSDDetector`. `xpc` had
+    EMsoft 4's sign (5.5° off for `xpc = 11`) and `omega` the opposite sign; kikuchipy's `azimuthal` is `-omega`.
+  - The pattern builders' slabs use the infinite projection. With the finite one, part of each atom acted a slice
+    early and focused the wave onto its own nucleus, so the yield rose as the slices thinned (27% for Cu from 1 to
+    0.125 Å); now it converges, to 0.3% at 1 Å for thermally displaced atoms, and the slabs build about twice as fast.
+  - The emission reads `|ψ|²` at the nuclei over the whole grid, with exact phases, rather than through the waves'
+    antialias aperture, which cut its peak (5% low along [001] in static Cu) and could make it negative; the yields
+    now agree with `ψ` evaluated at each atom to 0.1%.
+  - `depth_bins` with a decaying `depth_weight` no longer returns 0 in the deep bins, and `rotated_slab` keeps the
+    atoms on one of two opposite faces of a commensurate cut, and warns when the slab reaches beyond its block.
+  - `EBSD(...).build()` and `ECP(...).build()` give a `SphericalPattern` at the directions of a reference pattern,
+    away from the sample, so that projecting it no longer gives the inversion image.
+  - `EBSDDetectorPattern.scan` takes the probe's positions, tilt and aberrations in the sample's frame (x along the
+    tilt axis, y down the slope), which turned with the crystal before; `rotated_slab` takes an `x_axis`.
+  - `SphericalPattern` can be indexed and averaged with `reduce_ensemble`, and `to_emsoft` writes every bin of an
+    EBSD pattern's backscatter-energy axis; `bin` takes a `hemisphere`, `interpolate_directions` normalizes its
+    directions, and reference images span `[-1, 1]`.
+  - The engines warn of directions more than 15° from the slab's axis, whose contrast the projected potential
+    leaves too weak (by a quarter at 35°), and the docstrings of `potential_sampling` and `slice_thickness` say
+    what converges for static and thermally displaced atoms
 
 Performance:
 
