@@ -29,6 +29,7 @@ except ImportError:
 
 
 from abtem.array import ArrayObject
+from abtem.atoms import _stacklevel_outside_package
 from abtem.core import backend
 from abtem.core.axes import AxisMetadata, OrdinalAxis
 from abtem.core.backend import (
@@ -880,6 +881,7 @@ class TransitionPotential(BaseTransitionPotential):
             (len(self._transitions),) + self.gpts, dtype=get_dtype(complex=True)
         )
         k0 = 1 / energy2wavelength(self.energy)
+        decay_length = 0.0
 
         for i, (bound, excited) in enumerate(self._transitions):
             energy_loss = bound.energy - excited.energy
@@ -887,6 +889,7 @@ class TransitionPotential(BaseTransitionPotential):
             kn = 1 / energy2wavelength(self.energy + energy_loss)
 
             kz = k0 - kn
+            decay_length = max(decay_length, 1 / (2 * np.pi * abs(kz)))
 
             kxy, phi = polar_spatial_frequencies(self.gpts, self.sampling)
             k = np.sqrt(kxy**2 + kz**2)
@@ -907,6 +910,16 @@ class TransitionPotential(BaseTransitionPotential):
 
             array[i] *= relativistic_mass_correction(self.energy) / (
                 2 * np.pi**2 * kn * k**2 * energy2sigma(self.energy)
+            )
+
+        if min(self.extent) < 3 * decay_length:
+            warnings.warn(
+                f"The cell of {min(self.extent):.1f} Å is small for a core loss of "
+                f"{abs(energy_loss):.0f} eV of Z = {self.Z}: the transition potential reaches "
+                "beyond it, and that of the periodic images is added. The signal comes "
+                "out too strong, by several times at losses near 100 eV in a single unit "
+                f"cell. Repeat the cell to at least {3 * decay_length:.0f} Å along x and y.",
+                stacklevel=_stacklevel_outside_package(),
             )
 
         # In place: `array / np.prod(...)` divides by a float64 numpy scalar,

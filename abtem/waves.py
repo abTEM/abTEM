@@ -81,7 +81,14 @@ from abtem.distributions import (
     validate_distribution,
 )
 from abtem.tilt import TiltType2D, validate_tilt
-from abtem.transfer import CTF, Aberrations, Aperture, BaseAperture
+from abtem.transfer import (
+    CTF,
+    Aberrations,
+    Aperture,
+    BaseAperture,
+    polar_aliases,
+    polar_symbols,
+)
 from abtem.transform import WavesToWavesTransform
 
 if TYPE_CHECKING:
@@ -3056,6 +3063,11 @@ class Probe(WavesBuilder):
 
         if isinstance(aberrations, dict):
             aberrations = Aberrations(energy=_e if not isinstance(_e, BaseDistribution) else None, **aberrations, **kwargs)
+        elif kwargs:
+            raise TypeError(
+                f"Unexpected keyword arguments: {', '.join(kwargs)}. The aberrations are "
+                "already given as an Aberrations object."
+            )
 
         aberrations._accelerator = self._accelerator
         self._grid = Grid(extent=extent, gpts=gpts, sampling=sampling)
@@ -3555,3 +3567,19 @@ class Probe(WavesBuilder):
         self.grid.check_is_defined()
         wave = self.build((self._valid_extent[0] / 2, self._valid_extent[1] / 2))
         return wave.to_images(convert_complex=convert_complex).show(**kwargs)
+
+
+def _probe_aberration(symbol: str) -> property:
+    """The aberration coefficient `symbol` of a `Probe`, held by its `aberrations`."""
+
+    def get(probe):
+        return getattr(probe.aberrations, symbol)
+
+    def set(probe, value):
+        probe.aberrations.set_aberrations({symbol: value})
+
+    return property(get, set, doc=f"The aberration coefficient {symbol}.")
+
+
+for _symbol in (*polar_symbols, *polar_aliases):
+    setattr(Probe, _symbol, _probe_aberration(_symbol))

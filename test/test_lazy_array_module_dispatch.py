@@ -286,7 +286,7 @@ def test_crystal_potential_computes_a_lazy_unit_once_for_all_members(build):
         if build == "scan":
             probe = abtem.Probe(energy=60e3, semiangle_cutoff=20)
             scan = abtem.GridScan(start=(0, 0), end=(2.7, 2.7), sampling=0.9)
-            detector = abtem.AnnularDetector(inner=40, outer=100)
+            detector = abtem.AnnularDetector(inner=40, outer=80)
             measurement = probe.scan(potential, scan, detector, max_batch=3)
             return measurement.compute(progress_bar=False).array
         lazy = build == "build(lazy=True)"
@@ -712,7 +712,7 @@ class TestLazyCuPy:
         def haadf(lazy_unit):
             probe = abtem.Probe(energy=60e3, semiangle_cutoff=20, device="gpu")
             scan = abtem.GridScan(start=(0, 0), end=(2.7, 2.7), sampling=0.3)
-            detector = abtem.AnnularDetector(inner=40, outer=100)
+            detector = abtem.AnnularDetector(inner=40, outer=80)
             potential = _crystal_potential(device="gpu", lazy_unit=lazy_unit)
             measurement = probe.scan(
                 potential, scan=scan, detectors=detector, max_batch=10

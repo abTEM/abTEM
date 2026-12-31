@@ -135,6 +135,17 @@ Bugfixes:
 - `SMatrixArray.multislice` raises a `ValueError` for an S-matrix that was downsampled when it was built, as it is by
   default; the electrons scattered beyond the smaller grid were lost, 15 % of the signal at 40–70 mrad. Build it
   with `downsample=False` to propagate it through another potential
+- `CTF`, `Aberrations`, `SpatialEnvelope` and `Probe` raise a `TypeError` for a keyword or aberration symbol they do
+  not know, and `Probe` for aberrations as keywords next to an `Aberrations` object. They were ignored, so a
+  misspelt `defocus`, or `Probe(focal_spread=80)`, gave the result without it
+- The aberrations of a `Probe` can be assigned, as in `probe.defocus = 200`; this had no effect
+- A detector whose `outer` angle is beyond the antialias cutoff of the simulation gives a `UserWarning`. The
+  electrons scattered beyond the cutoff are lost, so the signal is too low: 71 % for copper at 70–170 mrad and a
+  sampling of 0.1 Å. An outer angle beyond the grid already raised
+- The core-loss transition potentials give a `UserWarning` in a cell smaller than their range, three times the decay
+  length ħv/ΔE. The potentials of the periodic images of an atom are added to its own, and the signal is too strong:
+  for Si L2,3 at 200 kV 7 to 9 times in one unit cell (5.4 Å), 2.5 times at 10.9 Å and 1.5 times at 16.3 Å; for
+  losses above 450 eV less than 10 % at 10 Å. Repeat the cell laterally
 
 ## 1.1.0
 
