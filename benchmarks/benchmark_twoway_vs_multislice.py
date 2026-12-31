@@ -140,7 +140,7 @@ def make_potential(atoms, gpts, thickness, device):
     return abtem.Potential(
         atoms,
         gpts=gpts,
-        slice_thickness=atoms.cell[2, 2] / n,
+        num_slices=n,
         projection="finite",
         device=device,
     )

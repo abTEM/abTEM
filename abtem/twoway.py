@@ -547,9 +547,9 @@ def _solve_blocks(
     squeeze = incident.ndim == 1 and source is None
     if incident.ndim == 1:
         incident = incident[:, None]
-    get_source = (lambda n: source[n]) if source is not None and not callable(
-        source
-    ) else source
+    get_source = (
+        (lambda n: source[n]) if source is not None and not callable(source) else source
+    )
     columns = incident.shape[1]
     first_source = None
     if get_source is not None:
@@ -1014,14 +1014,15 @@ class TwoWaySolver:
     the other), on the CPU and on CUDA devices, in single or double precision, with or
     without absorption.
 
-    The potential must be given on slices of equal thickness and consist of finite
-    projections (the infinite projection is refused), the slices thin enough to resolve
-    the cores (about 0.01 to 0.02 Å; check by halving) and sampled finely enough for the
-    cutoff: 1 / (2 sampling) at least 2 cutoff (a sampling of at most wavelength / 8 for
-    the default cutoff). The slab must start and end in vacuum. The phases of the beams
-    carry the dispersion error of the Numerov step inside the material (the part in
-    vacuum is corrected), which falls with the fourth power of the step; intensities
-    converge faster.
+    The potential must be given on slices of equal thickness, which ``num_slices`` gives
+    (``slice_thickness`` fits the slices to the atoms, and they may differ), and consist
+    of finite projections (the infinite projection is refused), the slices thin enough
+    to resolve the cores (about 0.01 to 0.02 Å; check by halving) and sampled finely
+    enough for the cutoff: 1 / (2 sampling) at least 2 cutoff (a sampling of at most
+    wavelength / 8 for the default cutoff). The slab must start and end in vacuum. The
+    phases of the beams carry the dispersion error of the Numerov step inside the
+    material (the part in vacuum is corrected), which falls with the fourth power of the
+    step; intensities converge faster.
 
     Parameters
     ----------
@@ -1239,7 +1240,10 @@ class TwoWaySolver:
         thicknesses = np.asarray(potential.slice_thickness, dtype=float)
         h = float(thicknesses.mean())
         if not np.allclose(thicknesses, h, rtol=1e-6):
-            raise ValueError("TwoWaySolver needs slices of equal thickness.")
+            raise ValueError(
+                "TwoWaySolver needs slices of equal thickness: give the potential "
+                "num_slices, because slice_thickness fits the slices to the atoms."
+            )
         if potential.ensemble_shape:
             raise NotImplementedError(
                 "TwoWaySolver does not support ensemble potentials."
@@ -1381,7 +1385,10 @@ class TwoWaySolver:
         thicknesses = np.asarray(potential.slice_thickness, dtype=float)
         h = float(thicknesses.mean())
         if not np.allclose(thicknesses, h, rtol=1e-6):
-            raise ValueError("TwoWaySolver needs slices of equal thickness.")
+            raise ValueError(
+                "TwoWaySolver needs slices of equal thickness: give the potential "
+                "num_slices, because slice_thickness fits the slices to the atoms."
+            )
         sampling = tuple(waves._valid_sampling)
         for tilt, energy in zip(tilts.reshape(-1, 2), energies.ravel()):
             _check_member(

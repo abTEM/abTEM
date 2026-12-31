@@ -1,4 +1,7 @@
 import json
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import gpu_groups
@@ -176,3 +179,31 @@ def test_main_leaves_the_table_alone_for_a_partial_log(tmp_path, monkeypatch):
 
     assert gpu_groups.main(["gpu_groups.py", str(log)]) == 1
     assert table.read_text() == "{}\n"
+
+
+def test_the_suite_collects_without_pytest_xdist():
+    """pyproject.toml passes ``--dist=loadgroup``, which only pytest-xdist defines,
+    and test_dask_sizeof.py marks its tests ``xdist_group``. Neither may stop
+    pytest when the plugin is absent (``-p no:xdist`` stands in for it).
+
+    Device-independent: it collects, and runs no test.
+    """
+    test_dir = Path(__file__).parent
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "no:xdist",
+            "-p",
+            "no:cacheprovider",
+            "--collect-only",
+            "-q",
+            str(test_dir / "test_dask_sizeof.py"),
+        ],
+        cwd=test_dir.parent,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
