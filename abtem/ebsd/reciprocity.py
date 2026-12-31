@@ -1058,7 +1058,10 @@ class EBSD(BaseBackscatterYield):
         :class:`~abtem.Potential` of either. A ``PotentialArray`` does not
         carry the atoms, which are the emitters. The reciprocity waves travel
         along ``z`` (see :func:`abtem.ebsd.rotated_slab`). Frozen phonons smear
-        the emitters as well as the scattering.
+        the emitters as well as the scattering. Use the infinite projection,
+        abTEM's default: with ``projection="finite"``, part of each atom acts
+        a slice before its own and focuses the wave onto its nucleus, which
+        raises the yield as the slices get thinner.
     detector : BackscatterDetector
         The directions of the reciprocity waves in the slab's frame, ``+z``
         pointing into the slab. Each gives the electrons leaving in the

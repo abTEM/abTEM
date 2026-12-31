@@ -181,7 +181,7 @@ def direct_patch(builder, directions, atoms=None):
             gpts=builder.potential_gpts,
             slice_thickness=1.0,
             commensurate=False,  # as the builder slices its slabs
-            projection="finite",
+            projection="infinite",
         ),
         BackscatterDetector(directions=-directions @ rotation.T),
         energy=30e3,
@@ -2530,6 +2530,46 @@ class TestHemispheres:
 # --------------------------------------------------------------------------
 
 
+@pytest.mark.filterwarnings(PARTIAL)
+@pytest.mark.parametrize("builder", ["reference", "detector"])
+def test_the_yield_converges_with_thinner_slices(builder):
+    # In a finite projection, part of each atom acts a slice early and focuses
+    # the wave onto its own nucleus: the yield of thermal Cu rose by about 8%
+    # from 0.5 to 0.25 Å slices. In the infinite projection it is within 0.1%.
+    cu = abtem.FrozenPhonons(
+        ase.build.bulk("Cu", "fcc", a=3.615, cubic=True),
+        num_configs=1,
+        sigmas=0.085,
+        seed=2,
+    )
+
+    def mean_yield(slice_thickness):
+        if builder == "reference":
+            pattern = EBSDReferencePattern(
+                cu,
+                20e3,
+                slab_cell=(7.2, 7.2, 30.0),
+                n_patches=1,
+                direction_gpts=30,
+                max_angle=200.0,
+                centrosymmetric=True,
+                slice_thickness=slice_thickness,
+            ).build(pbar=False)
+        else:
+            pattern = EBSDDetectorPattern(
+                cu,
+                EBSDGeometry(shape=(3, 3), pixel_size=300.0),
+                (10.0, 20.0, 30.0),
+                (7.2, 7.2, 30.0),
+                20e3,
+                n_patches=None,
+                slice_thickness=slice_thickness,
+            ).build()
+        return np.mean(pattern.array)
+
+    assert mean_yield(0.25) == pytest.approx(mean_yield(0.5), rel=1e-2)
+
+
 class TestEBSDDetectorPattern:
     """One orientation's pattern, calculated at the detector's own pixels."""
 
@@ -2589,7 +2629,7 @@ class TestEBSDDetectorPattern:
                     gpts=builder.potential_gpts,
                     slice_thickness=1.0,
                     commensurate=False,  # as the builder slices its slabs
-                    projection="finite",
+                    projection="infinite",
                 ),
                 BackscatterDetector(directions=(rotation @ -directions[i])[None]),
                 energy=30e3,
@@ -2780,7 +2820,7 @@ class TestECPPatterns:
             gpts=builder.potential_gpts,
             slice_thickness=1.0,
             commensurate=False,
-            projection="finite",
+            projection="infinite",
         )
         local = -geometry.directions.reshape(-1, 3) @ zone_axis_rotation(axis).T
         expected = ECP(potential, local, 30e3).build()

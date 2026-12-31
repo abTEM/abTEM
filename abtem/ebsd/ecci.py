@@ -235,7 +235,8 @@ class ECCI(CopyMixin, EqualityMixin):
     potential : BasePotential or Atoms
         The specimen, with ``+z`` pointing into it: ``Atoms``,
         :class:`~abtem.FrozenPhonons`, or a :class:`~abtem.Potential` of either,
-        whose frozen-phonon configurations are averaged.
+        whose frozen-phonon configurations are averaged. Use the infinite
+        projection, as for :class:`~abtem.ebsd.reciprocity.EBSD`.
     depth_weight : float or array or callable, optional
         How much the electrons backscattered at each depth count, as for
         :class:`EBSD`.
