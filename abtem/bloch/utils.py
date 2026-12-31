@@ -573,14 +573,33 @@ def _sites_with_multiplicity(positions: np.ndarray) -> tuple[np.ndarray, np.ndar
     return np.array(sites).reshape((-1, 3)), np.array(multiplicities, dtype=int)
 
 
+def _atom_kinds(
+    atoms: Atoms, thermal_sigma: AtomProperties, occupancy: AtomProperties
+) -> np.ndarray:
+    """An index for every atom, equal for the atoms that a symmetry may map onto each
+    other: those of the same species, thermal displacement and occupancy."""
+    sigmas = validate_sigmas(atoms, thermal_sigma, return_array=True)[0]
+    occupancies = validate_per_atom_property(atoms, occupancy, return_array=True)
+    assert isinstance(sigmas, np.ndarray)  # Type narrowing for mypy
+    assert isinstance(occupancies, np.ndarray)  # Type narrowing for mypy
+    properties = np.column_stack(
+        [atoms.numbers, np.reshape(sigmas, (len(atoms), -1)), occupancies]
+    )
+    return np.unique(properties, axis=0, return_inverse=True)[1].ravel()
+
+
 def auto_detect_centering(
-    atoms: Atoms, centerings_to_check: Optional[Iterable[str]] = None
+    atoms: Atoms,
+    centerings_to_check: Optional[Iterable[str]] = None,
+    thermal_sigma: AtomProperties = 0.0,
+    occupancy: AtomProperties = 1.0,
 ) -> str:
     """
     Automatically detect the lattice centering of a crystal structure.
 
-    A centering is detected when every atom has a periodic image of the same species
-    at each of its lattice translations (see `relative_positions_for_centering`). The
+    A centering is detected when every atom has a periodic image of the same species,
+    thermal displacement and occupancy at each of its lattice translations (see
+    `relative_positions_for_centering`). The
     reflection conditions these translations imply depend only on the fractional
     translations, not on the cell metric, so any cell can be centered. Coincident
     atoms of the same species count as one site with a multiple occupancy, which the
@@ -596,6 +615,10 @@ def auto_detect_centering(
         The crystal structure.
     centerings_to_check : iterable of str, optional
         The centering types to check. If None, all centering types are checked.
+    thermal_sigma : float, dict or sequence, optional
+        The thermal displacements of the atoms, as for the structure factors.
+    occupancy : float, dict or sequence, optional
+        The occupancies of the atoms, as for the structure factors.
 
     Returns
     --------
@@ -619,10 +642,9 @@ def auto_detect_centering(
     # centering translation must map each site onto a site of the same species
     # and the same occupancy, so the sites are grouped by both.
     groups = []
-    for number in np.unique(atoms.numbers):
-        sites, multiplicities = _sites_with_multiplicity(
-            positions[atoms.numbers == number]
-        )
+    kinds = _atom_kinds(atoms, thermal_sigma, occupancy)
+    for kind in np.unique(kinds):
+        sites, multiplicities = _sites_with_multiplicity(positions[kinds == kind])
         groups.extend(sites[multiplicities == m] for m in np.unique(multiplicities))
 
     detected = [
@@ -691,17 +713,7 @@ def find_inversion_center(
     if len(atoms) == 0:
         return None
 
-    sigmas = validate_sigmas(atoms, thermal_sigma, return_array=True)[0]
-    occupancies = validate_per_atom_property(atoms, occupancy, return_array=True)
-    assert isinstance(sigmas, np.ndarray)  # Type narrowing for mypy
-    assert isinstance(occupancies, np.ndarray)  # Type narrowing for mypy
-
-    # atoms that may map onto each other: same species, displacement and occupancy
-    properties = np.column_stack(
-        [atoms.numbers, np.reshape(sigmas, (len(atoms), -1)), occupancies]
-    )
-    kinds = np.unique(properties, axis=0, return_inverse=True)[1].ravel()
-
+    kinds = _atom_kinds(atoms, thermal_sigma, occupancy)
     positions = _wrap_scaled(atoms.get_scaled_positions(wrap=False))
     groups = [positions[kinds == kind] for kind in range(kinds.max() + 1)]
     trees = [cKDTree(group, boxsize=1.0) for group in groups]

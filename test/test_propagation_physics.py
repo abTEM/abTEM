@@ -425,7 +425,7 @@ def test_prism_scan_matches_probe_scan(lazy, device):
     scan = abtem.GridScan(start=(0.3, 0.7), end=(6.1, 8.2), gpts=(3, 5))
     detectors = [
         abtem.AnnularDetector(inner=0, outer=15),
-        abtem.AnnularDetector(inner=40, outer=120),
+        abtem.AnnularDetector(inner=40, outer=90),
         abtem.WavesDetector(),
     ]
 

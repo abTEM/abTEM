@@ -146,6 +146,21 @@ Bugfixes:
   length ħv/ΔE. The potentials of the periodic images of an atom are added to its own, and the signal is too strong:
   for Si L2,3 at 200 kV 7 to 9 times in one unit cell (5.4 Å), 2.5 times at 10.9 Å and 1.5 times at 16.3 Å; for
   losses above 450 eV less than 10 % at 10 Å. Repeat the cell laterally
+- The automatic `centering` of `BlochWaves` and `StructureFactor` distinguishes atoms of different occupancy and
+  thermal displacement. Superlattice reflections of a partly ordered alloy were dropped: for 77 Å of Pt3Co at
+  200 kV the direct beam was 0.78 of the incident one instead of 0.44. `centering="P"` was right
+- `to_zarr` raises a `FileExistsError` for an existing file or non-empty directory that is not a zarr store; it
+  deleted everything in such a directory, although `overwrite` was not given. Replacing an existing zarr store
+  without `overwrite=True` gives a `UserWarning`, and will raise in a later version. `to_zarr` and `from_zarr`
+  take path objects
+- A lazy `Probe` at one position, or other wave with one value along each ensemble axis, can be larger than
+  `dask.chunk-size`: 4096 × 4096 points raised "Object cannot be automatically chunked"
+- Bloch-wave diffraction patterns of several energies and several thicknesses can be plotted, and their members
+  cropped and indexed; they raised an error
+- `ChargeDensityPotential` and `GPAWPotential` work with the primitive cells of `ase.build.bulk` for fcc and diamond
+  crystals, which raised an `OverflowError`
+- `fft: mkl` works with mkl_fft 2.1 and later, where every transform raised a `TypeError`
+- Double-channel core loss of a tilt series works with slices of different thickness; it raised a `ValueError`
 
 ## 1.1.0
 

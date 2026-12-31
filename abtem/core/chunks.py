@@ -308,18 +308,15 @@ def _auto_chunks(
 
         j = j % len(autodims)
 
-        current_chunks[autodims[j]] = min(
-            current_chunks[autodims[j]] + 1, shape[autodims[j]]
-        )
+        previous = current_chunks[autodims[j]]
+        current_chunks[autodims[j]] = min(previous + 1, shape[autodims[j]])
 
         total = reduce(mul, current_chunks)
 
         if total > max_elements:
-            current_chunks[autodims[j]] -= 1
-            if current_chunks[autodims[j]] == 0:
-                raise RuntimeError(
-                    "Object cannot be automatically chunked; consider increasing chunk-size parameter!"
-                )
+            # Chunks of one item are the smallest there are, also when they are above
+            # the limit. An axis of length one could not grow in the first place.
+            current_chunks[autodims[j]] = previous
             break
 
         if current_chunks == max_chunks:
