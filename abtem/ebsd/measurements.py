@@ -42,18 +42,22 @@ class ReferencePatternImages(Images):
     """An EBSD reference pattern projected onto a square image.
 
     Like :class:`~abtem.measurements.Images`, with the dimensionless projection
-    coordinates in ``[-1, 1]`` as base axes.
+    coordinates in ``[-1, 1]`` as base axes, from ``metadata["offset"]``: the
+    first node or pixel centre.
     """
 
     @property
     def base_axes_metadata(self) -> list[AxisMetadata]:
+        offset = float(self.metadata.get("offset", -1.0))
         return [
             RealSpaceAxis(
-                label="x", sampling=self.sampling[0], units="", tex_label="$x$"
-            ),
-            RealSpaceAxis(
-                label="y", sampling=self.sampling[1], units="", tex_label="$y$"
-            ),
+                label=label,
+                sampling=sampling,
+                offset=offset,
+                units="",
+                tex_label=f"${label}$",
+            )
+            for label, sampling in zip(("x", "y"), self.sampling)
         ]
 
 
@@ -413,8 +417,9 @@ class SphericalPattern(CopyMixin, EqualityMixin):
         Parameters
         ----------
         directions : np.ndarray
-            Unit vectors of shape ``(M, 3)``, anywhere on the sphere. Each is
-            evaluated in its own hemisphere (see :attr:`southern`).
+            Vectors of shape ``(M, 3)``, anywhere on the sphere, normalized
+            here. Each is evaluated in its own hemisphere (see
+            :attr:`southern`).
 
         Returns
         -------
@@ -433,6 +438,10 @@ class SphericalPattern(CopyMixin, EqualityMixin):
             raise ValueError(
                 f"directions must have shape (M, 3), got {directions.shape}"
             )
+        norms = np.linalg.norm(directions, axis=1, keepdims=True)
+        if not np.all(norms > 0.0):
+            raise ValueError("directions must not be zero")
+        directions = directions / norms
 
         values = np.empty(self.ensemble_shape + (len(directions),))
         south = np.signbit(directions[:, 2])
@@ -526,6 +535,7 @@ class SphericalPattern(CopyMixin, EqualityMixin):
                 **self._metadata,
                 "projection": projection.name,
                 "hemisphere": hemisphere,
+                "offset": -1.0,
             },
         )
 
@@ -568,6 +578,7 @@ class SphericalPattern(CopyMixin, EqualityMixin):
         self,
         gpts: int,
         projection: str | HemisphereProjection = "stereographic",
+        hemisphere: str = "north",
     ) -> ReferencePatternImages:
         """Bin the intensities into a square image.
 
@@ -581,6 +592,10 @@ class SphericalPattern(CopyMixin, EqualityMixin):
             Number of pixels along each axis of the output image.
         projection : str or HemisphereProjection, optional
             ``'stereographic'`` (default) or ``'lambert'``.
+        hemisphere : {'north', 'south'}, optional
+            Which hemisphere's directions to bin (default 'north'). As in
+            EMsoft, a southern direction ``(x, y, -z)`` falls where the northern
+            ``(x, y, z)`` does.
 
         Returns
         -------
@@ -588,6 +603,10 @@ class SphericalPattern(CopyMixin, EqualityMixin):
             Pixels no direction falls into are zero.
         """
         projection = validate_projection(projection)
+        if hemisphere not in ("north", "south"):
+            raise ValueError(
+                f"hemisphere must be 'north' or 'south', got {hemisphere!r}"
+            )
 
         if self.is_lazy:
             raise RuntimeError(
@@ -595,11 +614,14 @@ class SphericalPattern(CopyMixin, EqualityMixin):
                 "not built as a dask graph"
             )
 
-        flat = self._array.reshape(-1, len(self._directions))
+        south = hemisphere == "south"
+        held = np.signbit(self._directions[:, 2]) == south
+        directions = self._directions[held] * np.array(
+            [1.0, 1.0, -1.0 if south else 1.0]
+        )
+        flat = self._array.reshape(-1, len(self._directions))[:, held]
         binned = [
-            bin_directions(
-                self._directions, values, gpts, projection, return_counts=True
-            )
+            bin_directions(directions, values, gpts, projection, return_counts=True)
             for values in flat
         ]
         images = np.stack([image for image, _ in binned])
@@ -611,7 +633,12 @@ class SphericalPattern(CopyMixin, EqualityMixin):
             images,
             sampling=2.0 / gpts,
             ensemble_axes_metadata=self.ensemble_axes_metadata,
-            metadata={**self._metadata, "projection": projection.name},
+            metadata={
+                **self._metadata,
+                "projection": projection.name,
+                "hemisphere": hemisphere,
+                "offset": -1.0 + 1.0 / gpts,
+            },
         )
 
     @staticmethod

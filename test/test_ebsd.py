@@ -856,6 +856,42 @@ class TestSphericalPattern:
         assert [axis.units for axis in images.base_axes_metadata] == ["", ""]
         assert images.metadata["projection"] == "stereographic"
 
+    def test_images_span_the_projection_square(self):
+        # pixel centres of a binned image, nodes of an interpolated one
+        pattern = sampled_in("lambert", 41)
+        binned = pattern.bin(4, projection="lambert")
+        nodes = pattern.interpolate(5, projection="lambert")
+        for images, expected in (
+            (binned, [-0.75, -0.25, 0.25, 0.75]),
+            (nodes, [-1.0, -0.5, 0.0, 0.5, 1.0]),
+        ):
+            for axis in images.base_axes_metadata:
+                assert np.allclose(axis.coordinates(len(expected)), expected)
+
+    def test_bins_either_hemisphere(self):
+        # a southern pattern falls where its mirror image (x, y, -z) does
+        north = sampled_in("lambert", 41, lambda d: 1.0 + d[:, 0] * d[:, 2])
+        south = SphericalPattern(north.array, north.directions * [1, 1, -1])
+        assert np.allclose(
+            south.bin(8, "lambert", hemisphere="south").array,
+            north.bin(8, "lambert").array,
+        )
+        assert south.bin(8, "lambert", hemisphere="south").metadata["hemisphere"] == (
+            "south"
+        )
+        with pytest.raises(ValueError, match="hemisphere"):
+            north.bin(8, hemisphere="up")
+
+    def test_interpolates_directions_of_any_length(self):
+        pattern = sampled_in("lambert", 41, lambda d: 1.0 + d[:, 0])
+        directions = fibonacci_hemisphere(9)
+        assert np.allclose(
+            pattern.interpolate_directions(3.0 * directions),
+            pattern.interpolate_directions(directions),
+        )
+        with pytest.raises(ValueError, match="zero"):
+            pattern.interpolate_directions(np.zeros((1, 3)))
+
     def test_binning_warns_about_holes(self):
         # An even grid in one projection is uneven in the other, so binning
         # through the wrong one leaves a moire of empty pixels; so does asking
