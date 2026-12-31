@@ -138,11 +138,11 @@ def test_empty_slab_transmits_the_wave_unchanged():
     # is reflected, and the phase is the vacuum phase, which the solver removes. The
     # Numerov dispersion over the slab is corrected with the exact discrete relation, so
     # nothing but rounding remains, at any step.
-    def phase_error(slice_thickness):
+    def phase_error(num_slices):
         potential = abtem.Potential(
             ase.Atoms(cell=[2.46, 4.2608, 8.0]),
             gpts=(48, 84),
-            slice_thickness=slice_thickness,
+            num_slices=num_slices,
         )
         with abtem.config.set({"precision": "float64"}):
             transmitted, reflected = TwoWaySolver(cutoff=1.5).scatter(
@@ -152,8 +152,8 @@ def test_empty_slab_transmits_the_wave_unchanged():
         np.testing.assert_allclose(reflected.array, 0.0, atol=1e-8)
         return np.abs(np.angle(transmitted.array)).max()
 
-    assert phase_error(0.016) < 1e-9
-    assert phase_error(0.008) < 1e-9
+    assert phase_error(500) < 1e-9
+    assert phase_error(1000) < 1e-9
 
 
 @pytest.mark.parametrize("energy", [200.0, 1000.0])
@@ -164,7 +164,7 @@ def test_flux_is_conserved(energy):
     potential = abtem.Potential(
         graphene_atoms(),
         gpts=(48, 84),
-        slice_thickness=0.01,
+        num_slices=1200,
         projection="finite",
         periodic=True,
     )
@@ -195,7 +195,7 @@ def test_agrees_with_multislice_where_multislice_is_accurate():
         potential = abtem.Potential(
             graphene_atoms(vacuum=3.0),
             gpts=gpts,
-            slice_thickness=0.0035,
+            num_slices=1715,
             projection="finite",
             periodic=True,
         ).build(lazy=False)
@@ -239,7 +239,7 @@ def test_a_tilted_empty_slab_transmits_the_wave_unchanged():
     # the carrier of its direction, has unit amplitude and zero phase after the slab,
     # and nothing is reflected.
     potential = abtem.Potential(
-        ase.Atoms(cell=[2.46, 4.2608, 8.0]), gpts=(48, 84), slice_thickness=0.016
+        ase.Atoms(cell=[2.46, 4.2608, 8.0]), gpts=(48, 84), num_slices=500
     )
     with abtem.config.set({"precision": "float64"}):
         transmitted, reflected = TwoWaySolver(cutoff=1.5).scatter(
@@ -259,7 +259,7 @@ def test_flux_is_conserved_for_a_tilted_wave(tilt):
     potential = abtem.Potential(
         graphene_atoms(),
         gpts=(48, 84),
-        slice_thickness=0.01,
+        num_slices=1200,
         projection="finite",
         periodic=True,
     )
@@ -292,7 +292,7 @@ def test_agrees_with_multislice_for_a_tilted_wave():
         potential = abtem.Potential(
             graphene_atoms(vacuum=3.0),
             gpts=gpts,
-            slice_thickness=0.0035,
+            num_slices=1715,
             projection="finite",
             periodic=True,
         ).build(lazy=False)
@@ -320,7 +320,7 @@ def single_precision_pair(energy, solver_kwargs=None):
     potential = abtem.Potential(
         graphene_atoms(),
         gpts=(48, 84),
-        slice_thickness=0.01,
+        num_slices=1200,
         projection="finite",
         periodic=True,
     )
@@ -356,7 +356,7 @@ def test_the_precision_follows_the_configuration_by_default():
     potential = abtem.Potential(
         graphene_atoms(),
         gpts=(48, 84),
-        slice_thickness=0.01,
+        num_slices=1200,
         projection="finite",
         periodic=True,
     )
@@ -383,7 +383,7 @@ def test_the_device_gives_the_waves_of_the_cpu(device, tilt):
     # Oracle: the CPU result in double precision, to rounding (the CUDA case is skipped
     # without a CUDA device).
     kwargs = dict(
-        gpts=(48, 84), slice_thickness=0.01, projection="finite", periodic=True
+        gpts=(48, 84), num_slices=1200, projection="finite", periodic=True
     )
     with abtem.config.set({"precision": "float64"}):
         reference = TwoWaySolver(cutoff=2.0).scatter(
@@ -409,7 +409,7 @@ def test_the_symmetry_of_a_tilted_wave_gives_the_waves_of_the_full_basis(tilt):
     potential = abtem.Potential(
         graphene_atoms(),
         gpts=(48, 84),
-        slice_thickness=0.01,
+        num_slices=1200,
         projection="finite",
         periodic=True,
     )
@@ -470,7 +470,7 @@ def test_an_ensemble_of_tilts_is_the_tilts_one_by_one():
     potential = abtem.Potential(
         graphene_atoms(),
         gpts=(48, 84),
-        slice_thickness=0.01,
+        num_slices=1200,
         projection="finite",
         periodic=True,
     )
@@ -540,7 +540,7 @@ def test_the_glide_gives_the_waves_of_the_full_basis_and_the_systematic_absences
     # beams (0, odd) that the glide extinguishes are zero in the full solution.
     atoms, gpts = glide_slab()
     potential = abtem.Potential(
-        atoms, gpts=gpts, slice_thickness=0.02, projection="finite", periodic=True
+        atoms, gpts=gpts, num_slices=400, projection="finite", periodic=True
     )
     amplitudes = {}
     for symmetry in (True, False):
@@ -565,7 +565,7 @@ def test_symmetry_reduction_gives_the_same_waves_as_the_full_basis():
     potential = abtem.Potential(
         strontium_titanate(2),
         gpts=(30, 30),
-        slice_thickness=0.015,
+        num_slices=924,
         projection="finite",
         periodic=True,
     )
@@ -589,7 +589,7 @@ def test_a_built_potential_gives_the_same_waves_as_the_potential():
     potential = abtem.Potential(
         graphene_atoms(),
         gpts=(48, 84),
-        slice_thickness=0.015,
+        num_slices=800,
         projection="finite",
         periodic=True,
     )
@@ -629,7 +629,7 @@ def test_the_symmetry_is_that_of_the_transformed_atoms(transform):
     )
     with abtem.config.set({"precision": "float64"}):
         potential = abtem.Potential(
-            atoms, gpts=30, slice_thickness=0.02, projection="finite", **transform
+            atoms, gpts=30, num_slices=150, projection="finite", **transform
         )
         assert_reduced_basis_gives_the_full_solution(potential, 1.5, 1e-9)
 
@@ -647,7 +647,7 @@ def test_the_symmetry_of_a_hexagonal_supercell(repetitions, gpts, tolerance):
     atoms.pbc = True
     with abtem.config.set({"precision": "float64"}):
         potential = abtem.Potential(
-            atoms, gpts=gpts, slice_thickness=0.02, projection="finite"
+            atoms, gpts=gpts, num_slices=150, projection="finite"
         )
         assert_reduced_basis_gives_the_full_solution(potential, 1.2, tolerance)
 
@@ -690,7 +690,7 @@ def test_the_reflection_converges_with_the_fourth_power_of_the_step():
 def test_the_solver_refuses_potentials_it_would_get_wrong(arguments, error, match):
     arguments = {"projection": "finite", **arguments}
     potential = abtem.Potential(
-        graphene_atoms(vacuum=1.5), gpts=(24, 42), slice_thickness=0.02, **arguments
+        graphene_atoms(vacuum=1.5), gpts=(24, 42), num_slices=150, **arguments
     )
     with pytest.raises(error, match=match):
         TwoWaySolver(cutoff=1.5).scatter(abtem.PlaneWave(energy=1000.0), potential)
@@ -700,7 +700,7 @@ def test_the_solver_refuses_a_normalized_wave():
     potential = abtem.Potential(
         graphene_atoms(vacuum=1.5),
         gpts=(24, 42),
-        slice_thickness=0.02,
+        num_slices=150,
         projection="finite",
     )
     with pytest.raises(NotImplementedError, match="normalize"):
@@ -723,7 +723,7 @@ def test_the_default_cutoff_gives_the_solution_of_that_cutoff():
     # Oracle: at 100 eV the default is the floor of 4.5 1/Å, so the solution equals the
     # one with that cutoff given.
     potential = abtem.Potential(
-        graphene_atoms(), gpts=(48, 84), slice_thickness=0.01, projection="finite"
+        graphene_atoms(), gpts=(48, 84), num_slices=1200, projection="finite"
     )
     wave = abtem.PlaneWave(energy=100.0)
     default = TwoWaySolver().scatter(wave, potential)
@@ -735,7 +735,7 @@ def test_the_default_cutoff_gives_the_solution_of_that_cutoff():
 def test_a_potential_too_coarse_for_the_default_cutoff_says_so():
     # At 1 keV the default cutoff is 5.15 1/Å, which needs a sampling of 0.0485 Å.
     coarse = abtem.Potential(
-        graphene_atoms(), gpts=(48, 84), slice_thickness=0.01, projection="finite"
+        graphene_atoms(), gpts=(48, 84), num_slices=1200, projection="finite"
     )
     with pytest.raises(ValueError, match="the default for this energy"):
         TwoWaySolver().scatter(abtem.PlaneWave(energy=1000.0), coarse)
@@ -743,13 +743,13 @@ def test_a_potential_too_coarse_for_the_default_cutoff_says_so():
 
 def test_the_solver_refuses_unsupported_input():
     potential = abtem.Potential(
-        graphene_atoms(), gpts=(48, 84), slice_thickness=0.01, projection="finite"
+        graphene_atoms(), gpts=(48, 84), num_slices=1200, projection="finite"
     )
     with pytest.raises(NotImplementedError, match="ensembles of tilts only"):
         TwoWaySolver().scatter(abtem.PlaneWave(energy=[1000.0, 2000.0]), potential)
 
     coarse = abtem.Potential(
-        graphene_atoms(), gpts=(24, 42), slice_thickness=0.01, projection="finite"
+        graphene_atoms(), gpts=(24, 42), num_slices=1200, projection="finite"
     )
     with pytest.raises(ValueError, match="sampled too coarsely"):
         TwoWaySolver(cutoff=4.5).scatter(abtem.PlaneWave(energy=1000.0), coarse)
@@ -760,7 +760,7 @@ def test_the_solver_refuses_unsupported_input():
             abtem.Potential(
                 graphene_atoms(),
                 gpts=(24, 42),
-                slice_thickness=0.02,
+                num_slices=600,
                 projection="finite",
             ),
         )
