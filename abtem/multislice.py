@@ -338,6 +338,7 @@ class FreeSpacePropagator:
             waves.base_tilt,
             waves._valid_energy,
             waves.device,
+            order,
         )
 
         tilt_axes_metadata = _get_tilt_axes(waves)
@@ -347,7 +348,13 @@ class FreeSpacePropagator:
         if key == self._key:
             return self._array
 
-        self._array = self._calculate_array(waves, thickness, order=order)
+        array = self._calculate_array(waves, thickness, order=order)
+        # Leading axes of length one would add an axis to other waves with the same
+        # tilts and fewer ensemble axes, which get this array from the cache.
+        while len(array.shape) > 2 and array.shape[0] == 1:
+            array = array[0]
+
+        self._array = array
         self._key = key
 
         return self._array

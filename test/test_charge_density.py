@@ -3,7 +3,7 @@ import warnings
 import numpy as np
 import pytest
 from ase import Atoms
-from ase.build import graphene
+from ase.build import bulk, graphene
 from utils import float64_devices
 
 import abtem
@@ -478,3 +478,21 @@ def test_chunks_of_several_configurations_get_their_own_charge_densities(
         np.testing.assert_allclose(
             built[i], expected, rtol=0, atol=1e-6 * expected.max()
         )
+
+
+def test_the_primitive_and_the_cubic_cell_give_one_potential():
+    """The primitive cell of `ase.build.bulk` has zeros on its diagonal, whose product
+    was taken for its volume: every fcc and diamond crystal raised an OverflowError."""
+    arrays = []
+    for cubic, gpts in ((False, 20), (True, 28)):
+        atoms = bulk("Al", cubic=cubic)
+        density = np.full((gpts,) * 3, 13 * len(atoms) / atoms.cell.volume)
+        potential = ChargeDensityPotential(
+            atoms, density, gpts=40, slice_thickness=1.0
+        )
+        np.testing.assert_allclose(potential.box, 4.05)
+        arrays.append(potential.build(lazy=False).array)
+    primitive, conventional = arrays
+    np.testing.assert_allclose(
+        primitive, conventional, rtol=0, atol=1e-5 * conventional.max()
+    )

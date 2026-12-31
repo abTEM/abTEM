@@ -155,7 +155,7 @@ def _superpose_deltas(positions, array, scale=1):
 
 
 def _add_point_charges_real_space(array, atoms):
-    pixel_volume = np.prod(np.diag(atoms.cell)) / np.prod(array.shape)
+    pixel_volume = atoms.cell.volume / np.prod(array.shape)
 
     inverse_cell = np.linalg.inv(np.array(atoms.cell))
     positions = np.dot(atoms.positions, inverse_cell)
@@ -201,7 +201,7 @@ def add_point_charges_fourier(
     density : numpy.ndarray
         3D charge density with added nuclear charges in reciprocal space.
     """
-    pixel_volume = np.prod(np.diag(atoms.cell)) / np.prod(array.shape)
+    pixel_volume = atoms.cell.volume / np.prod(array.shape)
 
     kx, ky, kz = _spatial_frequencies(array.shape, atoms.cell)
 
@@ -244,7 +244,10 @@ def _interpolate_between_cells(
 
 
 def _interpolate_slice(array, cell, gpts, sampling, a, b):
-    dz_charge = cell[2, 2] / array.shape[2]
+    # the smallest spacing along z of the points of the charge density; any of the
+    # lattice vectors can be the one with a component along z
+    dz_charge = np.abs(np.array(cell)[:, 2]) / array.shape
+    dz_charge = dz_charge[dz_charge > 1e-6].min()
     nz = max(safe_ceiling_int((b - a) / dz_charge), 2)
     slice_shape = gpts + (nz,)
 

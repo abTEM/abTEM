@@ -293,6 +293,44 @@ def test_supercell_with_several_centerings_combines_reflection_conditions(
     np.testing.assert_array_equal(structure_factor.hkl, expected_hkl)
 
 
+def test_the_automatic_centering_heeds_occupancies_and_sigmas():
+    """Partly ordered Pt3Co, with Pt and Co on every site, was taken for a disordered
+    face-centered crystal, without its superlattice reflections."""
+    fcc = [[0, 0, 0], [0, 0.5, 0.5], [0.5, 0, 0.5], [0.5, 0.5, 0]]
+    atoms = Atoms("Pt4Co4", scaled_positions=fcc * 2, cell=[3.85] * 3, pbc=True)
+    platinum = np.array([0.1, 0.9, 0.9, 0.9])
+    ordered = StructureFactor(
+        atoms, g_max=2.0, occupancy=np.concatenate((platinum, 1 - platinum))
+    )
+    assert ordered.centering == "P"
+    assert (1, 0, 0) in {tuple(int(i) for i in hkl) for hkl in ordered.hkl}
+
+    sigmas = np.array([0.1, 0.05, 0.05, 0.05] * 2)
+    assert StructureFactor(atoms, g_max=2.0, thermal_sigma=sigmas).centering == "P"
+    disordered = StructureFactor(atoms, g_max=2.0, occupancy=0.5, thermal_sigma=0.1)
+    assert disordered.centering == "F"
+
+
+def test_patterns_of_several_energies_and_thicknesses_keep_their_lattices():
+    """They could not be plotted, nor their members cropped or indexed."""
+    atoms = bulk("Si", cubic=True)
+    bloch_waves = BlochWaves(
+        StructureFactor(atoms, g_max=3.0), energy=[100e3, 200e3], sg_max=0.05
+    )
+    patterns = bloch_waves.calculate_diffraction_patterns(
+        [10.0, 20.0, 30.0], lazy=False
+    )
+    assert patterns.shape[:2] == (2, 3)
+    member = patterns[-1, 1]
+    np.testing.assert_allclose(
+        member.positions[..., :2],
+        member.miller_indices[:, :2] / atoms.cell[0, 0],
+        atol=1e-6,
+    )
+    assert patterns[-1].crop(20).shape[0] == 3
+    patterns.show(explode=True)
+
+
 def test_auto_detect_centering_in_hexagonal_supercell():
     # Regression: the C-centering gate required a perpendicular to b, so the C
     # translation of an in-plane 2x2 supercell of a hexagonal cell was missed.

@@ -1858,3 +1858,18 @@ def test_normalize_labels_the_waves_as_a_normalized_builder_does():
         waves.diffraction_patterns(max_angle=None).array,
         atol=1e-6,
     )
+
+
+@pytest.mark.parametrize("ensemble", ["position", "defocus"])
+def test_a_wave_larger_than_the_chunk_size_is_one_chunk(ensemble):
+    """A lazy probe at one position of 4096 x 4096 points, larger than the default
+    chunk size, could not be built."""
+    kwargs = dict(energy=100e3, semiangle_cutoff=20, extent=10, gpts=128)
+    with abtem.config.set({"dask.chunk-size": "64 KB"}):
+        if ensemble == "position":
+            waves = abtem.Probe(**kwargs).build((1.0, 1.0), lazy=True)
+        else:
+            waves = abtem.Probe(**kwargs).build(lazy=True).apply_ctf(defocus=[50.0])
+        assert waves.array.chunks[-2:] == ((128,), (128,))
+        eager = waves.compute()
+    assert np.isfinite(asnumpy(eager.array)).all()

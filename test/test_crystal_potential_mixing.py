@@ -185,7 +185,7 @@ def _scan_inputs(device):
     # 3 x 4 positions with a batch of 5: 2 x 2 blocks of different sizes
     scan = GridScan((0, 0), (2, 2), gpts=(3, 4))
     probe = Probe(energy=ENERGY, semiangle_cutoff=20, device=device)
-    return probe, scan, AnnularDetector(30, 100)
+    return probe, scan, AnnularDetector(30, 70)
 
 
 def _assert_lazy_matches_eager(lazy, eager):

@@ -6,9 +6,10 @@ import pytest
 import strategies as abtem_st
 from hypothesis import assume, given
 from utils import (assert_array_matches_device, assert_array_objects_equal,
-                   devices, requires_gpu, to_host_array)
+                   devices, requires_gpu, si_cubic_atoms, to_host_array)
 
-from abtem import GridScan, WavesDetector
+import abtem
+from abtem import AnnularDetector, GridScan, Potential, SMatrix, WavesDetector
 from abtem.core.backend import cp
 
 
@@ -117,6 +118,9 @@ def test_prism_scan(data, detector, device):
             potential=potential,
             max_interpolation=3,
             device=device,
+            # at least the largest cutoff drawn for the CTF
+            min_semiangle_cutoff=20.0,
+            max_semiangle_cutoff=25.0,
             downsample=data.draw(st.booleans(), label="downsample"),
         )
     )
@@ -847,3 +851,37 @@ def test_a_numpy_integer_batch_size_works_for_probes_too():
     assert expected.array.chunks[0] == (2, 1)
     assert actual.array.chunks == expected.array.chunks
     np.testing.assert_array_equal(actual.compute().array, expected.compute().array)
+
+
+@pytest.mark.parametrize("upsample", [False, True])
+@pytest.mark.parametrize("lazy", [False, True])
+def test_prism_refuses_a_ctf_beyond_its_aperture(lazy, upsample):
+    """The S-matrix holds no plane waves beyond its cutoff: a larger aperture gave
+    the results of the cutoff of the S-matrix, labelled with that of the CTF."""
+    s_matrix = SMatrix(
+        potential=Potential(si_cubic_atoms(), gpts=64),
+        energy=100e3,
+        semiangle_cutoff=20,
+        interpolation=2 if upsample else 1,
+        upsample=upsample,
+    )
+    detector = AnnularDetector(0, 15)
+    for cutoff in (25, abtem.distributions.from_values([15, 25])):
+        with pytest.raises(ValueError, match="larger than that of the S-matrix"):
+            s_matrix.scan(
+                scan=(1.0, 1.0),
+                detectors=detector,
+                ctf=abtem.CTF(semiangle_cutoff=cutoff),
+                lazy=lazy,
+            ).compute()
+    s_matrix.scan((1.0, 1.0), detector, abtem.CTF(semiangle_cutoff=20), lazy=False)
+
+
+def test_a_downsampled_s_matrix_is_not_propagated_again():
+    """On the reduced grid the waves scattered beyond its cutoff were lost, 15 % of
+    the signal between 40 and 70 mrad."""
+    potential = Potential(si_cubic_atoms(), gpts=64)
+    kwargs = dict(potential=potential, energy=100e3, semiangle_cutoff=20)
+    with pytest.raises(ValueError, match="downsample=False"):
+        SMatrix(**kwargs).build(lazy=False).multislice(potential)
+    SMatrix(downsample=False, **kwargs).build(lazy=False).multislice(potential)

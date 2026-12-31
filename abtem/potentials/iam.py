@@ -44,7 +44,7 @@ from abtem.core.axes import (
     ThicknessAxis,
     _find_axes_type,
 )
-from abtem.core.backend import get_array_module, validate_device
+from abtem.core.backend import asnumpy, get_array_module, validate_device
 from abtem.core.chunks import (
     Chunks,
     chunk_ranges,
@@ -3110,6 +3110,26 @@ def _warn_if_atoms_near_surfaces(unit, repetitions_z: int) -> None:
     )
 
 
+# The distance [Å] from a join of the mosaic of a `CrystalPotential` within which an
+# atom is reported: closer, a thermal displacement can take it across the join.
+_JOIN_WARNING_DISTANCE = 0.2
+
+
+def _farthest_edge(
+    edges: np.ndarray, positions: np.ndarray, period: float
+) -> tuple[int, float]:
+    """The first of the `edges` in ``[0, period)`` that is farthest from all of the
+    `positions`, which repeat with `period`, and its distance from the nearest one."""
+    positions = np.sort(np.mod(positions, period))
+    positions = np.concatenate(
+        ([positions[-1] - period], positions, [positions[0] + period])
+    )
+    after = np.searchsorted(positions, edges)
+    distances = np.minimum(edges - positions[after - 1], positions[after] - edges)
+    index = int(np.argmax(np.round(distances, 6)))
+    return index, float(distances[index])
+
+
 class CrystalPotential(_PotentialBuilder):
     """
     The crystal potential may be used to represent a potential consisting of a repeating
@@ -3124,7 +3144,12 @@ class CrystalPotential(_PotentialBuilder):
     the pool permits, and a pool of at least
     ``repetitions[0] * repetitions[1] * repetitions[2]`` configurations gives
     every repeated unit a distinct configuration (statistically equivalent to
-    tiling the displaced atoms directly). If `num_frozen_phonons` is set, an
+    tiling the displaced atoms directly). The configurations are joined where the
+    gap between the atoms of the unit is largest along each axis, not at the faces of
+    the unit, so that no atom is put together from pieces of different
+    configurations; the atoms of the unit may lie on its faces. A warning is given
+    for a unit without a gap along an axis it is repeated along. If
+    `num_frozen_phonons` is set, an
     ensemble of crystal potentials is created; each member independently
     rebuilds its own pool of atomic displacement snapshots (reseeded from
     that member's own seed) rather than sharing one fixed pool across the
@@ -3394,6 +3419,8 @@ class CrystalPotential(_PotentialBuilder):
                     )
                 unit = unit.potential_unit
         self._mixing = mixing
+        if not _box_strain_warning_suppressed.get():
+            self._warn_if_joins_cut_atoms()
         if self._phase_scrambles and tuple(repetitions[:2]) != (1, 1):
             raise ValueError(
                 "mixing='phase_scramble' mixes every slice with one set of phases, "
@@ -3708,6 +3735,78 @@ class CrystalPotential(_PotentialBuilder):
             and not isinstance(frozen_phonons, DummyFrozenPhonons)
         )
 
+    def _join_edges(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The positions [Å] along each axis of the unit where the configurations of
+        the mosaic can be joined: its pixels along x and y and its slice limits."""
+        unit = self._potential_unit
+        x, y = (np.arange(n) * d for n, d in zip(unit._valid_gpts, unit._valid_sampling))
+        z = np.cumsum((0.0,) + tuple(unit.slice_thickness)[:-1])
+        return x, y, z
+
+    def _joins(self) -> tuple[list[int], list[float]]:
+        """Where the configurations of the mosaic are joined along x, y and z, as
+        indices of `_join_edges`, and the distance [Å] to the nearest atom there.
+
+        A repeated unit extends from the join of its tile to that of the next, so an
+        atom on a face of the unit, whose potential is half on either side of it, is
+        taken whole from one configuration.
+        """
+        atoms = self._potential_unit.get_transformed_atoms(translate=True)
+        if len(atoms) == 0:
+            return [0, 0, 0], [np.inf] * 3
+        periods = tuple(self._potential_unit._valid_extent) + (
+            self._potential_unit.thickness,
+        )
+        joins = [
+            _farthest_edge(edges, atoms.positions[:, axis], period)
+            for axis, (edges, period) in enumerate(zip(self._join_edges(), periods))
+        ]
+        return [index for index, _ in joins], [distance for _, distance in joins]
+
+    def _joins_of_pool(self, pool) -> list[int]:
+        """The `_joins` of a mosaic of the configurations in the array `pool`. A unit
+        that does not know its atoms, such as a built potential, is joined where its
+        configurations differ least along x and y, and at its faces along z."""
+        if hasattr(self._potential_unit, "get_transformed_atoms"):
+            return self._joins()[0]
+
+        projected = pool.sum(axis=1)
+        spread = ((projected - projected.sum(axis=0) / len(pool)) ** 2).sum(axis=0)
+        joins = []
+        for axis in (0, 1):
+            pixels = asnumpy(spread.sum(axis=1 - axis))
+            # the pixels on either side of the join
+            joins.append(int(np.argmin(pixels + np.roll(pixels, 1))))
+        return joins + [0]
+
+    def _warn_if_joins_cut_atoms(self) -> None:
+        """Warn when the unit has no gap to join its configurations in."""
+        if (
+            self._potential_unit.num_configurations == 1
+            or self._phase_scrambles
+            or not hasattr(self._potential_unit, "get_transformed_atoms")
+        ):
+            return
+
+        distances = self._joins()[1]
+        cut = [
+            axis
+            for axis, distance, repetitions in zip("xyz", distances, self._repetitions)
+            if repetitions > 1 and distance < _JOIN_WARNING_DISTANCE
+        ]
+        if cut:
+            warnings.warn(
+                "The atoms of the potential unit leave no gap along "
+                f"{' and '.join(cut)} in which its frozen-phonon configurations can be "
+                f"joined: every {'slice limit' if cut == ['z'] else 'plane'} is within "
+                f"{_JOIN_WARNING_DISTANCE} Å of an atom. The atoms there are cut, left "
+                "out or doubled, and the scattering to high angles is too strong. Use "
+                "slices that do not start on the atomic planes, a larger unit, which "
+                "has fewer such atoms, or frozen phonons of the whole crystal, "
+                "`Potential(FrozenPhonons(atoms * repetitions, ...))`.",
+                stacklevel=_stacklevel_outside_package(),
+            )
+
     def _displaced_atoms(self) -> Atoms:
         """The displaced atoms of the crystal `generate_slices` builds: for
         every repeated unit, the configuration of the pool that `_draw_mosaic`
@@ -3727,14 +3826,18 @@ class CrystalPotential(_PotentialBuilder):
             )
 
         # The unit's box, as the mosaic places it: lateral tile (a, b) of
-        # z-repetition k is offset by (a, b, k) times the box.
+        # z-repetition k is offset by (a, b, k) times the box, and holds the atoms
+        # from its joins to those of the next tile (see `_joins`).
         box = np.asarray(pool_unit.box, dtype=float)
+        joins = np.array(
+            [edges[i] for edges, i in zip(self._join_edges(), self._joins()[0])]
+        )
         arrays: dict[str, list[np.ndarray]] = {
             key: [] for key in configurations[0].arrays
         }
         for (k, a, b), config_idx in np.ndenumerate(drawn_tiles):
             configuration = configurations[config_idx]
-            offset = box * (a, b, k)
+            offset = box * (a, b, k) + box * (configuration.positions < joins)
             for key in arrays:
                 value = configuration.arrays[key]
                 arrays[key].append(value + offset if key == "positions" else value)
@@ -4418,8 +4521,11 @@ class CrystalPotential(_PotentialBuilder):
             # copy, so there is no in-plane disorder at all and no diffuse
             # (Kikuchi) scattering can form. ``config_tiles`` holds one pool
             # index per lateral tile, shaped ``repetitions[:2]``.
-            sub = _pool_array[:, j]  # (n_configs, uy, ux)
-            uy, ux = sub.shape[-2], sub.shape[-1]
+            # The tiles start at the joins, which are moved to the edges of the
+            # unit to tile it and back afterwards.
+            to_edges = (-joins[0], -joins[1])
+            sub = xp.roll(_pool_array[:, j], to_edges, axis=(-2, -1))
+            uy, ux = sub.shape[-2], sub.shape[-1]  # (n_configs, uy, ux)
             mosaic = sub[xp.asarray(config_tiles)]  # (rep0, rep1, uy, ux)
             # Interleave to match ``PotentialArray.tile`` block layout, which
             # tiles the row axis by repetitions[0] and the col axis by
@@ -4427,6 +4533,7 @@ class CrystalPotential(_PotentialBuilder):
             mosaic = mosaic.transpose(0, 2, 1, 3).reshape(
                 tile_xy[0] * uy, tile_xy[1] * ux
             )
+            mosaic = xp.roll(mosaic, (joins[0], joins[1]), axis=(-2, -1))
             return potentials.__class__(
                 mosaic[None],
                 potentials.slice_thickness[j : j + 1],
@@ -4443,13 +4550,13 @@ class CrystalPotential(_PotentialBuilder):
             scramble_phases = self._draw_scramble_phases(n_configs)
         else:
             drawn_tiles = self._draw_mosaic(n_configs)
+            if drawn_tiles is not None:
+                joins = self._joins_of_pool(_pool_array)
 
         for i in range(self.repetitions[2]):
             # An independent displaced realisation per unit cell in the x, y
             # and z supercell directions. For a single-config pool this
             # collapses to the cheap cached ``.tile()`` path below.
-            config_tiles = None if drawn_tiles is None else drawn_tiles[i]
-
             if global_idx + unit_slices <= first_slice:
                 # This entire z-repetition is before the requested window;
                 # advance the counter and skip.
@@ -4467,10 +4574,13 @@ class CrystalPotential(_PotentialBuilder):
                     pool_idx = int(pool_indices[global_idx])
                     if use_phase_scramble:
                         slic = _phase_scrambled_slice(global_idx, pool_idx)
-                    elif config_tiles is None:
+                    elif drawn_tiles is None:
                         slic = _tiled_slice(0, pool_idx)
                     else:
-                        slic = _mosaic_slice(config_tiles, pool_idx)
+                        # the slices before the join belong to the repetition above,
+                        # those of the first one to the last
+                        layer = drawn_tiles[i if j >= joins[2] else i - 1]
+                        slic = _mosaic_slice(layer, pool_idx)
 
                     exit_planes = tuple(
                         np.where(exit_plane_after[global_idx : global_idx + 1])[0]

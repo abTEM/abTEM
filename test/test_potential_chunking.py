@@ -18,6 +18,7 @@ from utils import (
     CUDARuntimeErrorStandIn,
     cupy_cuda_stand_in,
     devices,
+    from_joins,
     requires_gpu,
     si_cubic_atoms,
 )
@@ -644,7 +645,7 @@ def _frozen_phonon_crystal(
     unit = Potential(
         abtem.FrozenPhonons(atoms, num_configs, sigmas=0.1, seed=unit_seed),
         gpts=(16, 16),
-        num_slices=4,  # 4 slices per unit
+        slice_thickness=2.0,  # 4 slices per unit, the atomic planes in their middle
         projection=projection,
         device=device,
     )
@@ -2023,7 +2024,8 @@ class TestCrystalPotentialChunking:
 def _drawn_tiles(crystal):
     """The pool configuration of every lateral tile of every z-repetition of
     the built crystal, found by exact match against the member's pool; axes:
-    member, z-repetition, repetitions[0], repetitions[1]."""
+    member, z-repetition, repetitions[0], repetitions[1]. A tile extends from its
+    joins to those of the next tile."""
     repetitions = crystal.repetitions
     built = asnumpy(crystal.build(lazy=False).array)
     if crystal.seeds is None:
@@ -2037,6 +2039,10 @@ def _drawn_tiles(crystal):
         if pool.ndim == 3:
             # a pool of one configuration, built without a configuration axis
             pool = pool[None]
+        elif len(pool) > 1:
+            joins = crystal._joins_of_pool(pool)
+            pool = from_joins(pool, joins)
+            built[m] = from_joins(built[m], joins)
         n_sub, uy, ux = pool.shape[1:]
         for i in range(repetitions[2]):
             layer = built[m, n_sub * i : n_sub * (i + 1)].reshape(
@@ -2055,10 +2061,14 @@ def _displaced_crystal_atoms(crystal):
     out independently of `CrystalPotential.get_sliced_atoms`: the pool
     configuration of every tile is found in the built slices (`_drawn_tiles`),
     and its atoms are those of the pool's frozen phonons, iterated directly,
-    wrapped into the unit and translated to the tile."""
+    wrapped into the period that starts at the joins and translated to the tile."""
     repetitions = crystal.repetitions
     members = [None] if crystal.seeds is None else [int(s) for s in crystal.seeds]
     box = np.array(crystal.potential_unit.box)
+    joins = np.array(
+        [edges[i] for edges, i in zip(crystal._join_edges(), crystal._joins()[0])]
+    )
+    shift = np.array([0.0, 0.0, crystal.z_shift])
     crystals = []
     for seed, drawn in zip(members, _drawn_tiles(crystal)):
         configurations = list(crystal._pool_unit_for_member(seed).frozen_phonons)
@@ -2067,9 +2077,8 @@ def _displaced_crystal_atoms(crystal):
             for a in range(repetitions[0]):
                 for b in range(repetitions[1]):
                     configuration = configurations[drawn[k, a, b]]
-                    positions.append(
-                        np.mod(configuration.positions, box) + box * (a, b, k)
-                    )
+                    from_join = np.mod(configuration.positions + shift - joins, box)
+                    positions.append(from_join + joins + box * (a, b, k))
                     numbers.append(configuration.numbers)
         crystals.append(
             ase.Atoms(
@@ -2280,6 +2289,8 @@ class TestCrystalPotentialDisplacedSites:
             member = _frozen_phonon_crystal(
                 6, (2, 1, 2), seeds=(int(seed),), device=device
             )
+            # given sites are in the frame before the translation along z
+            atoms.positions[:, 2] -= crystal.z_shift
             expected = self._core_loss(
                 member, transition_potentials, atoms, lazy, method, device
             )

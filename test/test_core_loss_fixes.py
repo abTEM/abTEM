@@ -2510,3 +2510,30 @@ def test_propagator_expansion_scope_runs_in_the_core_loss_multislice(double_chan
     # Both propagators solve the same equation; relative to the maximum they differ
     # by 9e-5 (single channel) and 1e-3 (double channel).
     assert np.abs(result - reference).max() < 1e-2 * np.abs(reference).max()
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_double_channel_tilt_series_through_unequal_slices(lazy):
+    """The propagator cached for the scattered waves has one ensemble axis more than
+    the elastic ones, which got it when the next slice was as thick, and raised."""
+    atoms = ase.Atoms("C", positions=[(2, 2, 0.5)], cell=(4, 4, 4), pbc=True)
+    potential = abtem.Potential(atoms, gpts=32, slice_thickness=(1.0, 1.5, 1.5))
+    transitions = synthetic_transition_potential(Z=6, gpts=(32, 32), extent=(4.0, 4.0))
+
+    def scan(tilt):
+        return to_host_array(
+            abtem.Probe(energy=100e3, semiangle_cutoff=20, tilt=tilt)
+            .transition_potential_scan(
+                potential,
+                transitions,
+                scan=abtem.CustomScan([[2.0, 2.0], [1.0, 3.0]]),
+                detectors=abtem.AnnularDetector(5, 40),
+                double_channel=True,
+                lazy=lazy,
+            )
+            .compute()
+        )
+
+    series = scan(([0.0, 5.0], 0.0))
+    for member, tilt in zip(series, (0.0, 5.0)):
+        np.testing.assert_allclose(member, scan((tilt, 0.0)), rtol=1e-4)

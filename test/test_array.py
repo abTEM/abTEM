@@ -1,5 +1,6 @@
 import os
 import re
+import zipfile
 from numbers import Number
 
 import ase
@@ -922,7 +923,7 @@ class TestBaseLessArrayObject:
             images = probe.scan(
                 potential,
                 scan=scan,
-                detectors=abtem.AnnularDetector(inner=50, outer=150),
+                detectors=abtem.AnnularDetector(inner=50, outer=140),
                 lazy=True,
             )
             m = images.to_measurement_ensemble()
@@ -1603,3 +1604,35 @@ def test_lazy_chunks_of_a_stepped_linear_ensemble_axis_carry_their_own_coordinat
         np.testing.assert_allclose(
             block[0].coordinates(n), expected[start : start + n], atol=1e-12
         )
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_to_zarr_does_not_replace_other_files(tmp_path, overwrite):
+    """An existing directory was emptied, whatever it held, also without
+    overwrite=True."""
+    images = Images(np.ones((4, 4), dtype=np.float32), sampling=0.1)
+    folder = tmp_path / "results"
+    (folder / "sub").mkdir(parents=True)
+    (folder / "sub" / "raw.dat").write_text("data")
+    archive = tmp_path / "archive.zip"
+    with zipfile.ZipFile(archive, "w") as file:
+        file.writestr("notes.txt", "data")
+
+    for path in (folder, folder / "sub" / "raw.dat", archive):
+        with pytest.raises(FileExistsError, match="is not a zarr store"):
+            images.to_zarr(path, overwrite=overwrite)
+    assert (folder / "sub" / "raw.dat").read_text() == "data"
+    with zipfile.ZipFile(archive) as file:
+        assert file.namelist() == ["notes.txt"]
+
+
+@pytest.mark.parametrize("name", ["images.zarr", "images.zip"])
+def test_to_zarr_warns_when_it_replaces_a_store(tmp_path, name):
+    path = tmp_path / name
+    (tmp_path / "images.zarr").mkdir()  # an empty directory is not replaced
+    for value, overwrite in ((1.0, False), (2.0, True)):
+        images = Images(np.full((4, 4), value, dtype=np.float32), sampling=0.1)
+        images.to_zarr(path, overwrite=overwrite)
+        assert abtem.from_zarr(path).compute().array[0, 0] == value
+    with pytest.warns(UserWarning, match="exists and is replaced"):
+        images.to_zarr(str(path))

@@ -1491,6 +1491,14 @@ class _HasAberrations(HasAcceleratorMixin):
                 and value.lower() == "scherzer"
             )
 
+        for symbol in aberration_coefficients:
+            if symbol not in polar_symbols and symbol not in polar_aliases:
+                raise TypeError(
+                    f"'{symbol}' is neither an aberration coefficient nor another "
+                    "parameter here. The aberration coefficients are defocus and "
+                    f"{', '.join(polar_symbols)}."
+                )
+
         # The Scherzer defocus depends on C30, so resolve it only after every
         # other coefficient has been set, whatever the order they were given in.
         items = sorted(

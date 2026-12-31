@@ -2446,3 +2446,41 @@ def test_lattice_reduction_batches_count_the_size_of_an_element(
     for _, elements_per_row, dtype, budget_bytes, rows in calls:
         assert np.dtype(dtype).itemsize == _ITEMSIZE[precision]
         assert rows == max(1, budget_bytes // (elements_per_row * _ITEMSIZE[precision]))
+
+
+@devices
+def test_upsample_widens_the_automatic_window_for_aberrations(device):
+    """The automatic window holds the probe in focus, and cut off a defocused one,
+    which lost a fifth of its signal here."""
+    atoms = bulk("Si", cubic=True) * (5, 5, 1)
+    potential = Potential(atoms, gpts=128, slice_thickness=2, device=device)
+    ctf = abtem.CTF(semiangle_cutoff=25, energy=100e3, defocus=500, C12=50)
+    scan = CustomScan([(13.0, 13.0), (14.0, 13.5)])
+    detectors = [abtem.AnnularDetector(0, 25), abtem.AnnularDetector(35, 55)]
+    probe = Probe._from_ctf(ctf=ctf, energy=100e3, device=device)
+    expected = probe.multislice(potential, scan, detectors, lazy=False)
+
+    s_matrix = SMatrix(
+        potential=potential,
+        energy=100e3,
+        semiangle_cutoff=25,
+        interpolation=3,
+        upsample=True,
+        device=device,
+    )
+    assert s_matrix.window_gpts[0] < s_matrix.downsampled_gpts[0]
+    built = s_matrix.build(lazy=False)
+    for measured in (
+        s_matrix.scan(scan, detectors, ctf=ctf, lazy=True).compute(),
+        built.scan(scan, detectors, ctf=ctf),
+    ):
+        for m, e in zip(measured, expected):
+            np.testing.assert_allclose(
+                to_host_array(m), to_host_array(e), rtol=0.01
+            )
+
+    # a window that is given is kept, and so is the one in focus
+    waves = s_matrix.reduce(scan, ctf=abtem.CTF(semiangle_cutoff=25), lazy=False)
+    assert waves.shape[-2:] == s_matrix.window_gpts == built.window_gpts
+    fixed = SMatrix(**s_matrix._copy_kwargs(exclude=("window_gpts",)), window_gpts=64)
+    assert fixed.reduce(scan, ctf=ctf, lazy=False).shape[-2:] == (64, 64)

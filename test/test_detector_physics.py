@@ -937,3 +937,21 @@ def test_annular_flexible_pixelated_agree_on_multislice_exit_waves(si_exit_waves
     np.testing.assert_allclose(
         _values(flexible.integrate_radial(a, b)), annular, rtol=1e-5
     )
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+@pytest.mark.parametrize("energy", [100e3, [60e3, 100e3]])
+def test_a_detector_beyond_the_antialias_cutoff_warns(energy, lazy):
+    """The electrons beyond the cutoff (137 mrad here) are lost: the signal between
+    70 and 170 mrad of copper was 71 % too low."""
+    potential = abtem.Potential(ase.build.bulk("Cu", cubic=True) * (3, 3, 1), sampling=0.1)
+    probe = abtem.Probe(energy=energy, semiangle_cutoff=20)
+
+    def scan(outer):
+        detector = abtem.AnnularDetector(70, outer)
+        probe.scan(potential, (0, 0), detector, lazy=lazy).compute()
+
+    with pytest.warns(UserWarning, match="170 mrad, is beyond the antialias.* 137 mrad"):
+        scan(170)
+    scan(136)
+    scan(None)
