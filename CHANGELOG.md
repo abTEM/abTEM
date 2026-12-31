@@ -105,6 +105,13 @@ Bugfixes:
   `VASPPotential` keeps the counts of its `POTCAR` and says so. A lazy density is not checked, and the counts
   are applied as they are
   ([PR #422](https://github.com/abTEM/abTEM/pull/422))
+- Behaviour change: `ChargeDensityPotential` keeps the density's planes along z. It cut the density to one plane
+  per slice, which put part of the potential in the wrong slices: for the density of superposed O and C atoms,
+  single slices were off by up to 5 %, 8 % and 28 % of the largest value at 0.5, 1 and 2 Å slices. The slices are
+  now also integrated exactly along z where c is perpendicular to the slices, so thick slices are the sums of thin
+  ones to rounding. The projected potential was right. The width of the Ewald Gaussians no longer depends on the
+  slice thickness
+  ([PR #395](https://github.com/abTEM/abTEM/pull/395))
 - EBSD: the errors of a missing spglib or h5py carry the import error, and an EBSD reference pattern or an EMsoft
   master pattern made without an importable spglib warns or raises that spglib "could not be imported", with the
   cause, where it said spglib was not installed. An error of the symmetry search of an EBSD reference pattern other
