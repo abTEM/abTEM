@@ -841,8 +841,9 @@ def _spread_delta_spectrum(
     beta = shape * width
 
     # A GPU adds the kernels in no fixed order, and floating-point numbers then round
-    # differently from run to run. Integers add exactly in any order, so there the grid
-    # is summed in fixed point, scaled for the largest sum a pixel could hold.
+    # differently from run to run. On CUDA the grid is summed in fixed point, scaled for
+    # the largest sum a pixel could hold: integers add exactly in any order. Metal has
+    # no 64-bit atomic addition, so there the host adds the kernels.
     fixed_point = cp is not None and xp is cp
     if fixed_point:
         total = len(positions) if weights is None else float(xp.abs(weights).sum())
@@ -851,43 +852,42 @@ def _spread_delta_spectrum(
             * _kernel_fourier_transform(m, 1, width, beta)[0]
         )
         scale = float(2.0 ** np.floor(np.log2(2.0**62 / max(total * peak, 1.0))))
-
-    if xp is np:
-        grid = np.zeros((n, m), dtype=fp_dtype)
+        flat = xp.zeros(n * m, dtype=np.int64)
     else:
-        flat = xp.zeros(n * m, dtype=np.int64 if fixed_point else fp_dtype)
+        grid = np.zeros((n, m), dtype=fp_dtype)
+        weights = None if weights is None else asnumpy(weights)
 
+    kernel_xp = xp if fixed_point else np
     for start in range(0, len(positions), _ATOMS_PER_SPREAD):
         block = slice(start, start + _ATOMS_PER_SPREAD)
-        rows, row_values = _kernel_weights(xp, positions[block, 0], n, width, beta)
+        rows, row_values = _kernel_weights(
+            kernel_xp, positions[block, 0], n, width, beta
+        )
         columns, column_values = _kernel_weights(
-            xp, positions[block, 1], m, width, beta
+            kernel_xp, positions[block, 1], m, width, beta
         )
 
-        if xp is np:
+        if fixed_point:
+            if weights is not None:
+                block_weights = xp.asarray(weights[block], dtype=fp_dtype)
+                row_values = row_values * block_weights[:, None]
+            index = rows[:, :, None] * m + columns[:, None, :]
+            values = row_values[:, :, None] * column_values[:, None, :]
+            values = xp.rint(values * scale).astype(np.int64)
+            xp.add.at(flat, index.reshape(-1), values.reshape(-1))
+        else:
             # in the precision they come in: the Gaussian weights are float64
             block_weights = (
                 np.ones(len(rows), dtype=fp_dtype)
                 if weights is None
                 else np.asarray(weights[block])
             )
-            _add_kernels(
-                grid, rows, row_values, columns, column_values, block_weights
-            )
-        else:
-            if weights is not None:
-                block_weights = xp.asarray(weights[block], dtype=fp_dtype)
-                row_values = row_values * block_weights[:, None]
-            index = rows[:, :, None] * m + columns[:, None, :]
-            values = row_values[:, :, None] * column_values[:, None, :]
-            if fixed_point:
-                values = xp.rint(values * scale).astype(np.int64)
-            xp.add.at(flat, index.reshape(-1), values.reshape(-1))
+            _add_kernels(grid, rows, row_values, columns, column_values, block_weights)
 
     if fixed_point:
         grid = (flat.astype(fp_dtype) / scale).reshape((n, m))
-    elif xp is not np:
-        grid = flat.reshape((n, m))
+    else:
+        grid = xp.asarray(grid)
 
     kx = _kernel_fourier_transform(n, n, width, beta)
     ky = _kernel_fourier_transform(m, m // 2 + 1, width, beta)
@@ -998,7 +998,7 @@ def delta_spectrum(
     # A sum rounds differently in a different order. Sorted, the same atoms give the
     # same result bit for bit however they are listed, as in identical slices. The
     # kernels on a CUDA GPU are summed in fixed point, which no order changes.
-    if xp is np or not spread:
+    if not spread or cp is None or xp is not cp:
         order = np.lexsort((positions[:, 1], positions[:, 0]))
         positions = positions[order]
         if weights is not None:

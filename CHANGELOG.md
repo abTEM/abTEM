@@ -125,6 +125,8 @@ Bugfixes:
 - `GaussianProjectionIntegrals` adds the core correction of an atom at z = 0 once. Where the slice thicknesses
   summed to just above the height of the cell, by rounding, the atom's periodic image added it to the last slice
   too, which changed the potential of a carbon atom by up to about 10 % at 5 1/Å
+- A `Potential` of atoms with a NaN or infinite coordinate raises a `ValueError` that names the atom. The infinite
+  projection gave a potential of NaN, and the finite one left the atom out
 - The colour bar and axis label of a `PotentialArray` (what `Potential.build()` and the Bloch-wave
   `get_projected_potential` return) read "projected potential [V·Å]" where they said "potential [eV / e]". The
   slices hold the potential integrated along z, so their unit has the length; the values are unchanged. The radial

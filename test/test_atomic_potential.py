@@ -589,12 +589,10 @@ class TestAtomsArePlacedExactly:
             asnumpy(got)[inside], expected[inside], rtol=0, atol=atol
         )
 
-        # neither the order of the atoms nor the run changes a bit of it (Metal adds
-        # the kernels in no fixed order, and is not held to that)
-        if device != "mps" or cutoff == 1.0:
-            np.testing.assert_array_equal(
-                asnumpy(spectrum(rng.permutation(8))), asnumpy(got)
-            )
+        # neither the order of the atoms nor the run changes a bit of it
+        np.testing.assert_array_equal(
+            asnumpy(spectrum(rng.permutation(8))), asnumpy(got)
+        )
 
 
 def _aperture_coefficients(array, sampling, cutoff=0.66):
@@ -1696,3 +1694,27 @@ def test_an_attribute_error_inside_the_scatter_add_reaches_the_caller():
 
     with pytest.raises(AttributeError, match="add.at failed in the stand-in"):
         superpose_deltas(np.array([[1.2, 2.7], [3.5, 0.4]]), array)
+
+
+@pytest.mark.parametrize("projection", ["infinite", "finite"])
+@pytest.mark.parametrize("value", [np.nan, np.inf])
+@pytest.mark.parametrize("axis", [0, 1, 2])
+def test_an_atom_without_a_finite_position_is_refused(axis, value, projection):
+    """The kernel of the infinite projection put such an atom on an arbitrary pixel,
+    and the finite projection left it out."""
+    atoms = ase.Atoms("SiC", positions=[(1, 1, 1), (2, 2, 2)], cell=[5, 5, 5], pbc=True)
+    atoms.positions[1, axis] = value
+
+    with pytest.raises(ValueError, match=r"atom 1 \(C\) is not finite"):
+        abtem.Potential(
+            atoms, gpts=50, slice_thickness=(2.5, 2.5), projection=projection
+        )
+
+
+def test_a_configuration_without_a_finite_position_is_refused():
+    atoms = ase.Atoms("Si", positions=[(1, 1, 1)], cell=[5, 5, 5], pbc=True)
+    broken = atoms.copy()
+    broken.positions[0, 0] = np.nan
+
+    with pytest.raises(ValueError, match=r"atom 0 \(Si\) is not finite"):
+        abtem.Potential(abtem.AtomsEnsemble([atoms, broken]), gpts=50)

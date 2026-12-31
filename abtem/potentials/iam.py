@@ -77,6 +77,7 @@ from abtem.slicing import (
     BaseSlicedAtoms,
     SlicedAtoms,
     SliceIndexedAtoms,
+    _check_finite_positions,
     _far_outside_faces,
     _validate_slice_thickness,
     commensurate_gpts,
@@ -1301,6 +1302,8 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
         commensurate: bool = True,
     ):
         self._frozen_phonons = _validate_frozen_phonons(atoms)
+        for configuration in _given_configurations(self._frozen_phonons):
+            _check_finite_positions(configuration)
         self._integrator = integrator
         self._sliced_atoms: Optional[BaseSlicedAtoms] = None
         self._array_object = array_object
