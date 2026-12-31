@@ -114,7 +114,7 @@ COARSE_ENERGY = 300.0
 def coarse_graphene(**kwargs):
     kwargs = {
         "gpts": (24, 42),
-        "slice_thickness": 0.04,
+        "num_slices": 150,
         "projection": "finite",
         "periodic": True,
         **kwargs,
@@ -170,11 +170,11 @@ def test_empty_slab_transmits_the_wave_unchanged():
     # is reflected, and the phase is the vacuum phase, which the solver removes. The
     # Numerov dispersion over the slab is corrected with the exact discrete relation, so
     # nothing but rounding remains, at any step.
-    def phase_error(slice_thickness):
+    def phase_error(num_slices):
         potential = abtem.Potential(
             ase.Atoms(cell=[2.46, 4.2608, 4.0]),
             gpts=(18, 30),
-            slice_thickness=slice_thickness,
+            num_slices=num_slices,
         )
         with abtem.config.set({"precision": "float64"}):
             transmitted, reflected = TwoWaySolver(cutoff=1.5).scatter(
@@ -184,16 +184,16 @@ def test_empty_slab_transmits_the_wave_unchanged():
         np.testing.assert_allclose(reflected.array, 0.0, atol=1e-8)
         return np.abs(np.angle(transmitted.array)).max()
 
-    assert phase_error(0.016) < 1e-9
-    assert phase_error(0.008) < 1e-9
+    assert phase_error(250) < 1e-9
+    assert phase_error(500) < 1e-9
 
 
-@pytest.mark.parametrize("energy, step", [(200.0, 0.02), (1000.0, 0.015)])
-def test_flux_is_conserved(energy, step):
+@pytest.mark.parametrize("energy, num_slices", [(200.0, 300), (1000.0, 400)])
+def test_flux_is_conserved(energy, num_slices):
     # Oracle: without absorption the transmitted and reflected fluxes add up to the
     # incident
     # one; the cutoff is below the aliasing limit of the potential's sampling.
-    potential = coarse_graphene(slice_thickness=step)
+    potential = coarse_graphene(num_slices=num_slices)
     with abtem.config.set({"precision": "float64"}):
         transmitted, reflected = TwoWaySolver(cutoff=2.0).scatter(
             abtem.PlaneWave(energy=energy), potential
@@ -222,7 +222,7 @@ def test_agrees_with_multislice_where_multislice_is_accurate():
         potential = abtem.Potential(
             graphene_atoms(vacuum=1.5),
             gpts=gpts,
-            slice_thickness=0.005,
+            num_slices=600,
             projection="finite",
             periodic=True,
         ).build(lazy=False)
@@ -266,7 +266,7 @@ def test_a_tilted_empty_slab_transmits_the_wave_unchanged():
     # the carrier of its direction, has unit amplitude and zero phase after the slab,
     # and nothing is reflected.
     potential = abtem.Potential(
-        ase.Atoms(cell=[2.46, 4.2608, 4.0]), gpts=(18, 30), slice_thickness=0.016
+        ase.Atoms(cell=[2.46, 4.2608, 4.0]), gpts=(18, 30), num_slices=250
     )
     with abtem.config.set({"precision": "float64"}):
         transmitted, reflected = TwoWaySolver(cutoff=1.5).scatter(
@@ -314,7 +314,7 @@ def test_agrees_with_multislice_for_a_tilted_wave():
         potential = abtem.Potential(
             graphene_atoms(vacuum=1.5),
             gpts=gpts,
-            slice_thickness=0.005,
+            num_slices=600,
             projection="finite",
             periodic=True,
         ).build(lazy=False)
@@ -376,7 +376,7 @@ def test_single_precision_is_accurate_on_a_converged_problem(energy):
     potential = abtem.Potential(
         graphene_atoms(),
         gpts=(48, 84),
-        slice_thickness=0.01,
+        num_slices=1200,
         projection="finite",
         periodic=True,
     )
@@ -387,7 +387,7 @@ def test_the_precision_follows_the_configuration_by_default():
     # Oracle: the explicit precisions. The default follows abtem.config["precision"]
     # (single precision gives the single precision result, not the double one), and
     # the dtype of the waves follows it too.
-    potential = coarse_graphene(slice_thickness=0.05)
+    potential = coarse_graphene(num_slices=120)
     arrays = {}
     for configured in ("float32", "float64"):
         with abtem.config.set({"precision": configured}):
@@ -485,7 +485,7 @@ def test_an_ensemble_of_tilts_is_the_tilts_one_by_one():
     # Oracle: each member of the ensemble is the solution of that tilt alone; the
     # axes of the ensemble keep their order and their metadata.
     tilts_x, tilts_y = [0.0, 80.0], [0.0, 25.0]
-    potential = coarse_graphene(slice_thickness=0.05)
+    potential = coarse_graphene(num_slices=120)
     solver = TwoWaySolver(cutoff=1.0)
     with abtem.config.set({"precision": "float64"}):
         transmitted, reflected = solver.scatter(
@@ -552,7 +552,7 @@ def test_the_glide_gives_the_waves_of_the_full_basis_and_the_systematic_absences
     # beams (0, odd) that the glide extinguishes are zero in the full solution.
     atoms, gpts = glide_slab()
     potential = abtem.Potential(
-        atoms, gpts=gpts, slice_thickness=0.05, projection="finite", periodic=True
+        atoms, gpts=gpts, num_slices=160, projection="finite", periodic=True
     )
     amplitudes = {}
     for symmetry in (True, False):
@@ -576,7 +576,7 @@ def test_an_ensemble_of_energies_and_tilts_is_the_members_one_by_one():
     # Oracle: each member is the solution of its energy and tilt alone, in the order of
     # the axes of the ensemble (here the tilts first, then the energies).
     tilts, energies = [0.0, 40.0], [250.0, COARSE_ENERGY]
-    potential = coarse_graphene(slice_thickness=0.05)
+    potential = coarse_graphene(num_slices=120)
     solver = TwoWaySolver(cutoff=1.0)
     with abtem.config.set({"precision": "float64"}):
         transmitted, reflected = solver.scatter(
@@ -601,7 +601,7 @@ def test_an_ensemble_of_energies_and_tilts_is_the_members_one_by_one():
 def test_an_ensemble_of_energies_follows_the_wavelength():
     # Oracle: the reflection of graphene falls with the energy, 7 % at 200 eV and less
     # than 1 % at 1 keV, and the flux of every member is conserved.
-    potential = coarse_graphene(slice_thickness=0.015)
+    potential = coarse_graphene(num_slices=400)
     energies = [200.0, 1000.0]
     with abtem.config.set({"precision": "float64"}):
         transmitted, reflected = TwoWaySolver(cutoff=2.0).scatter(
@@ -748,7 +748,7 @@ def test_absorption_is_validated():
     other = abtem.Potential(
         graphene_atoms(vacuum=5.0),
         gpts=(24, 42),
-        slice_thickness=0.04,
+        num_slices=250,
         projection="finite",
     )
     with pytest.raises(ValueError, match="same atoms|grid"):
@@ -763,7 +763,7 @@ def test_symmetry_reduction_gives_the_same_waves_as_the_full_basis():
     potential = abtem.Potential(
         strontium_titanate(1),
         gpts=(24, 24),
-        slice_thickness=0.05,
+        num_slices=200,
         projection="finite",
         periodic=True,
     )
@@ -820,7 +820,7 @@ def test_the_symmetry_is_that_of_the_transformed_atoms(transform):
     )
     with abtem.config.set({"precision": "float64"}):
         potential = abtem.Potential(
-            atoms, gpts=30, slice_thickness=0.02, projection="finite", **transform
+            atoms, gpts=30, num_slices=150, projection="finite", **transform
         )
         assert_reduced_basis_gives_the_full_solution(potential, 1.5, 1e-9)
 
@@ -838,7 +838,7 @@ def test_the_symmetry_of_a_hexagonal_supercell(repetitions, gpts, tolerance):
     atoms.pbc = True
     with abtem.config.set({"precision": "float64"}):
         potential = abtem.Potential(
-            atoms, gpts=gpts, slice_thickness=0.02, projection="finite"
+            atoms, gpts=gpts, num_slices=150, projection="finite"
         )
         assert_reduced_basis_gives_the_full_solution(potential, 1.2, tolerance)
 
@@ -881,7 +881,7 @@ def test_the_reflection_converges_with_the_fourth_power_of_the_step():
 def test_the_solver_refuses_potentials_it_would_get_wrong(arguments, error, match):
     arguments = {"projection": "finite", **arguments}
     potential = abtem.Potential(
-        graphene_atoms(vacuum=1.5), gpts=(24, 42), slice_thickness=0.02, **arguments
+        graphene_atoms(vacuum=1.5), gpts=(24, 42), num_slices=150, **arguments
     )
     with pytest.raises(error, match=match):
         TwoWaySolver(cutoff=1.5).scatter(abtem.PlaneWave(energy=1000.0), potential)
@@ -891,7 +891,7 @@ def test_the_solver_refuses_a_normalized_wave():
     potential = abtem.Potential(
         graphene_atoms(vacuum=1.5),
         gpts=(24, 42),
-        slice_thickness=0.02,
+        num_slices=150,
         projection="finite",
     )
     with pytest.raises(NotImplementedError, match="normalize"):
@@ -914,7 +914,7 @@ def test_the_default_cutoff_gives_the_solution_of_that_cutoff():
     # Oracle: at 100 eV the default is the floor of 4.5 1/Å, so the solution equals the
     # one with that cutoff given.
     potential = abtem.Potential(
-        graphene_atoms(), gpts=(48, 84), slice_thickness=0.01, projection="finite"
+        graphene_atoms(), gpts=(48, 84), num_slices=1200, projection="finite"
     )
     wave = abtem.PlaneWave(energy=100.0)
     default = TwoWaySolver().scatter(wave, potential)
@@ -926,7 +926,7 @@ def test_the_default_cutoff_gives_the_solution_of_that_cutoff():
 def test_a_potential_too_coarse_for_the_default_cutoff_says_so():
     # At 1 keV the default cutoff is 5.15 1/Å, which needs a sampling of 0.0485 Å.
     coarse = abtem.Potential(
-        graphene_atoms(), gpts=(48, 84), slice_thickness=0.01, projection="finite"
+        graphene_atoms(), gpts=(48, 84), num_slices=1200, projection="finite"
     )
     with pytest.raises(ValueError, match="the default for this energy"):
         TwoWaySolver().scatter(abtem.PlaneWave(energy=1000.0), coarse)
@@ -939,7 +939,7 @@ def test_the_solver_refuses_unsupported_input(monkeypatch):
         raise AssertionError("the potential was built before the input was refused")
 
     monkeypatch.setattr(abtem.Potential, "build", refuse_to_build)
-    coarse = coarse_graphene(slice_thickness=0.0002)
+    coarse = coarse_graphene(num_slices=30000)
     with pytest.raises(ValueError, match="sampled too coarsely"):
         TwoWaySolver(cutoff=4.5).scatter(abtem.PlaneWave(energy=1000.0), coarse)
 
@@ -949,7 +949,7 @@ def test_the_solver_refuses_unsupported_input(monkeypatch):
             coarse_graphene(),
         )
 
-    uneven = coarse_graphene(slice_thickness=[2.0, 4.0])
+    uneven = coarse_graphene(num_slices=None, slice_thickness=[2.0, 4.0])
     with pytest.raises(ValueError, match="equal thickness"):
         TwoWaySolver(cutoff=1.0).scatter(abtem.PlaneWave(energy=1000.0), uneven)
 
@@ -1167,7 +1167,7 @@ def test_solve_columns_are_independent_and_checkpointing_does_not_change_them(
     # a function (called once per slice, in order) against the array.
     import abtem.twoway as twoway
 
-    potential = coarse_graphene(slice_thickness=0.05)
+    potential = coarse_graphene(num_slices=120)
     solver = TwoWaySolver(cutoff=1.5)
     beams = solver.beams(potential, COARSE_ENERGY)
     nb, nz = len(beams), potential.num_slices
@@ -1205,7 +1205,7 @@ def test_beams_is_cheap_and_solve_refuses_bad_input(monkeypatch):
         raise AssertionError("the potential was built")
 
     monkeypatch.setattr(abtem.Potential, "build", refuse_to_build)
-    potential = coarse_graphene(slice_thickness=0.05)
+    potential = coarse_graphene(num_slices=120)
     solver = TwoWaySolver(cutoff=1.5)
     beams = solver.beams(potential, COARSE_ENERGY, offset=(0.1, 0.0))
     assert len(beams) == len(beams.kz) == len(beams.indices)
@@ -1215,7 +1215,7 @@ def test_beams_is_cheap_and_solve_refuses_bad_input(monkeypatch):
     )
     with pytest.raises(ValueError, match="too coarsely"):
         TwoWaySolver(cutoff=4.5).solve(
-            coarse_graphene(slice_thickness=0.01), COARSE_ENERGY
+            coarse_graphene(num_slices=600), COARSE_ENERGY
         )
     with pytest.raises(ValueError, match="incident must have the shape"):
         solver.solve(potential, COARSE_ENERGY, incident=np.ones(3))
@@ -1226,7 +1226,7 @@ def test_beam_flux_is_what_the_solver_conserves():
     # transmitted and the reflected beams add up to 1 (the sums of |amplitude|^2 do
     # not), for a wave of any direction and for every member of an ensemble of tilts and
     # energies; the helper agrees with the weights that the tests compute separately.
-    potential = coarse_graphene(slice_thickness=0.015)
+    potential = coarse_graphene(num_slices=400)
     tilts, energies = [0.0, 80.0], [200.0, 300.0]
     solver = TwoWaySolver(cutoff=2.0)
     with abtem.config.set({"precision": "float64"}):
@@ -1260,7 +1260,7 @@ def test_beam_flux_is_what_the_solver_conserves():
 def test_flux_of_the_solution_beams():
     # Oracle: conservation of flux for a plane wave (the g = 0 incident beam), and the
     # weights kz / k for the evanescent beams (zero) and for a reference energy.
-    potential = coarse_graphene(slice_thickness=0.015)
+    potential = coarse_graphene(num_slices=400)
     solver = TwoWaySolver(cutoff=2.0)
     with abtem.config.set({"precision": "float64"}):
         solution = solver.solve(potential, 200.0)
@@ -1370,7 +1370,7 @@ def test_the_absorber_follows_the_energy_of_every_member():
     def mean_free_path(energy):
         return 1.0 + energy / 100.0
 
-    potential = coarse_graphene(slice_thickness=0.05)
+    potential = coarse_graphene(num_slices=120)
     energies = [250.0, COARSE_ENERGY]
     absorber = MeanFreePathAbsorber(mean_free_path)
     with abtem.config.set({"precision": "float64"}):
@@ -1427,7 +1427,7 @@ def test_members_in_parallel_are_the_members_in_sequence():
     # Oracle: the sequential solve (workers=1) of the same ensemble of tilts and
     # energies, to the rounding of the threads' BLAS; also with a memory limit that
     # lets only one member run at a time (the gate must not deadlock).
-    potential = coarse_graphene(slice_thickness=0.05)
+    potential = coarse_graphene(num_slices=120)
     wave = abtem.PlaneWave(energy=[250.0, COARSE_ENERGY], tilt=([0.0, 60.0], 10.0))
     with abtem.config.set({"precision": "float64"}):
         sequential = TwoWaySolver(cutoff=1.0, workers=1).scatter(wave, potential)
@@ -1479,7 +1479,7 @@ def test_parallel_members_wait_for_memory_and_still_finish(monkeypatch):
     import abtem.twoway as twoway
 
     monkeypatch.setattr(twoway, "_available_memory", lambda: 1.0)
-    potential = coarse_graphene(slice_thickness=0.05)
+    potential = coarse_graphene(num_slices=120)
     wave = abtem.PlaneWave(energy=COARSE_ENERGY, tilt=([0.0, 40.0, 80.0], 0.0))
     with abtem.config.set({"precision": "float64"}):
         starved = TwoWaySolver(cutoff=1.0, workers=3).scatter(wave, potential)
