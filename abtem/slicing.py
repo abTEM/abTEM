@@ -27,6 +27,13 @@ from abtem.core.utils import (
 # misplaced atom or a wrong cell height does.
 FACE_SLICE_WARNING_DISTANCE = 2.0
 
+# How far [Å] the atomic planes of a periodic crystal are kept from the cell faces
+# when the slicing translates the atoms along z (see `commensurate_slicing`), as far as
+# the planes allow: about five standard deviations of a thermal displacement of 0.1 Å,
+# so that frozen phonons do not displace an atom out of the cell and wrap it to the
+# other end.
+FACE_CLEARANCE = 0.5
+
 
 def crystal_slice_thicknesses(atoms: Atoms, tolerance: float = 0.2) -> np.ndarray:
     """
@@ -83,7 +90,7 @@ def commensurate_slice_thickness(
 
     Translation-equivalent atoms sit identically in their slices, which is what
     makes the slicing commensurate, except at the cell faces, which cut a plane that
-    sits on them.
+    sits on them. `commensurate_slicing` moves such a plane off the face.
 
     Parameters
     ----------
@@ -100,7 +107,90 @@ def commensurate_slice_thickness(
         Commensurate slice thicknesses.
     """
     cell_z = float(atoms.cell[2, 2])
-    z = atoms.positions[:, 2] % cell_z
+    planes = _planes(atoms.positions[:, 2], cell_z, tolerance)
+    return _thicknesses(planes, cell_z, target_thickness)
+
+
+def commensurate_slicing(
+    atoms: Atoms,
+    target_thickness: float = 1.0,
+    tolerance: float = 0.2,
+) -> tuple[tuple[float, ...], float]:
+    """
+    Find slice thicknesses commensurate with the crystal planes, and the translation
+    along z of the atoms that gives every plane a full slice.
+
+    A cell face that cuts a slice short puts an atomic plane in a short slice: the
+    multislice step transmits a slice at its entrance, so that plane acts closer to
+    the next than their spacing (every ASE ``bulk`` crystal has a plane on the
+    entrance face), and under frozen phonons the atoms displaced out of the cell are
+    wrapped to the other end, a whole cell too deep. The atoms are translated along z,
+    and wrapped, so that no plane is in such a slice. This is the one description of
+    the rule; the other docstrings refer to it.
+
+    - Planes on a lattice (step ``d``, base step ``s``, see
+      `commensurate_slice_thickness`) go to the middle of a base step, which makes the
+      slices at the faces whole. Of the ``d / s`` centres in the first lattice step
+      (the plane stays the first plane, and the specimen is the one given), the
+      allowed ones are at least ``FACE_CLEARANCE`` (0.5 Å, or ``s / 2`` if that is
+      more) from the faces, or the farthest from them where none is, which is
+      ``d / 4`` when ``d / s = 2`` (Si at 1 Å slices is 0.34 Å from a face, and a
+      displacement of that size wraps an atom). Of those the centre is taken that
+      puts the crystal nearest to the depth it was built at: it then acts
+      ``s / 2 - z_shift`` early (the transmission is at the entrance of a slice). That
+      is at most a base step where the nearest centre is allowed, and nothing for a
+      plane on the face when the first centre is. Where the clearance excludes the
+      nearest centres it is up to ``FACE_CLEARANCE`` plus two base steps: a plane on
+      the face acts 0.45 Å late at 0.5 Å and 0.25 Å slices of Si.
+    - Other planes (a slab with vacuum) are moved the least that puts the first
+      plane at least half a slice and ``FACE_CLEARANCE`` from the entrance face, and
+      the last plane as far from the exit face, so a slab that is not near a face
+      stays where it is. The distance is at most half the gap across the face, which
+      is all there is when the planes are closer than that.
+    - Planes within the tolerance of a lattice that is only partly occupied count as
+      on it, and follow the lattice rule: the planes of wurtzite GaN (0, 0.644, 2.595
+      and 3.239 Å) are on a lattice of step 0.649 Å, so at 0.5 Å slices they are
+      0.162 Å from the entrance face (``d / 4``), although the gap across the face
+      (1.95 Å) would allow 0.5 Å, and a displacement of 0.1 Å wraps 4.5 % of the
+      atoms of the face plane.
+
+    A single plane (a monolayer) is a lattice of step ``d`` the height of the cell,
+    and is moved to the middle of a slice: by at most ``s / 2`` when the clearance
+    allows the first centre, and by more where it needs a centre further in (graphene
+    on the face moves 0.75 Å at 0.5 Å slices).
+
+    Parameters
+    ----------
+    atoms : Atoms
+        The atoms to be sliced, which must be periodic along z. Must have an
+        orthogonal cell.
+    target_thickness : float
+        Largest slice thickness [Å].
+    tolerance : float
+        Tolerance for identifying distinct crystal planes [Å].
+
+    Returns
+    -------
+    slice_thickness : tuple of float
+        Slice thicknesses [Å] of the atoms translated by `z_shift`. They sum to the
+        height of the cell.
+    z_shift : float
+        The translation of the atoms along z [Å], to be applied before slicing and
+        followed by a wrap into the cell. Zero when no plane is cut by a cell face.
+    """
+    cell_z = float(atoms.cell[2, 2])
+    z = atoms.positions[:, 2]
+    planes = _planes(z, cell_z, tolerance)
+    z_shift = _frame_shift(planes, cell_z, target_thickness)
+    if z_shift != 0.0:
+        planes = _planes(z + z_shift, cell_z, tolerance)
+    return _thicknesses(planes, cell_z, target_thickness), z_shift
+
+
+def _planes(z: np.ndarray, cell_z: float, tolerance: float) -> np.ndarray:
+    """The sorted heights of the atomic planes in a cell of height `cell_z` that is
+    periodic along z."""
+    z = z % cell_z
 
     # Wrap values within tolerance below cell_z to just below 0 before
     # deduplicating, so planes near the periodic boundary merge with planes near 0
@@ -115,7 +205,13 @@ def commensurate_slice_thickness(
     new_plane = np.concatenate([[True], np.diff(z) > tolerance])[: len(z)]
     labels = np.cumsum(new_plane) - 1
     planes = np.bincount(labels, weights=z) / np.bincount(labels)
+    return planes
 
+
+def _thicknesses(
+    planes: np.ndarray, cell_z: float, target_thickness: float
+) -> tuple[float, ...]:
+    """The slice thicknesses for atomic planes in a cell that is periodic along z."""
     pieces = _lattice_pieces(planes, cell_z, target_thickness)
     if pieces is None:
         pieces = _plane_pieces(planes, cell_z, target_thickness)
@@ -143,18 +239,16 @@ def commensurate_slice_thickness(
     return result
 
 
-def _lattice_pieces(
+def _lattice_steps(
     planes: np.ndarray, cell_z: float, target_thickness: float
-) -> list[float] | None:
+) -> tuple[float, float, float] | None:
     """
-    Thicknesses of the pieces the cell is cut into when the planes lie on a lattice
-    along z, or None when they do not.
+    The lattice step d, the base step s and the slice width of planes that lie on a
+    lattice along z, or None when they do not.
 
     With a lattice step d between planes, the base step is s = d if d fits the target
-    and else d divided into the fewest equal parts that fit. Every slice is as many
-    whole base steps as fit the target, and the slice limits lie half a base step off
-    the lattice, so every limit is at least s / 2 from every plane and all slices but
-    the two at the cell faces have the same thickness, bit for bit.
+    and else d divided into the fewest equal parts that fit. The slice width is as
+    many whole base steps as fit the target.
     """
     if len(planes) == 0:
         return None
@@ -172,7 +266,74 @@ def _lattice_pieces(
     q = 1 if d <= limit else safe_ceiling_int(d / target_thickness)
     s = d / q
     m = max(1, int(limit // s))
-    width = m * s
+    return d, s, m * s
+
+
+def _frame_shift(planes: np.ndarray, cell_z: float, target_thickness: float) -> float:
+    """The translation along z [Å] of the planes of a crystal that is periodic along z
+    that leaves no plane in a slice that a cell face cuts short; the rule is described
+    in `commensurate_slicing`."""
+    if len(planes) == 0:
+        return 0.0
+
+    steps = _lattice_steps(planes, cell_z, target_thickness)
+    if steps is not None:
+        return _lattice_frame_shift(float(planes[0]), *steps[:2])
+
+    # The planes as they are in the cell (`_planes` puts those just below the exit face
+    # just below the entrance face), the gap from the last across the cell face to the
+    # image of the first, and how far the first is from the entrance face.
+    z = np.sort(planes % cell_z)
+    first = float(z[0])
+    gap = cell_z - float(z[-1]) + first
+    clearance = min(max(min(target_thickness, gap) / 2, FACE_CLEARANCE), gap / 2)
+    return _snap(min(max(first, clearance), gap - clearance) - first)
+
+
+def _lattice_frame_shift(first: float, d: float, s: float) -> float:
+    """The translation of planes at `first` + j d, a lattice of step d and base step s,
+    into the middle of a base step; see `commensurate_slicing`."""
+    q = int(round(d / s))
+    offset = first % d
+    if d - offset < 1e-9:
+        # A plane within rounding of the exit face is on the entrance face.
+        offset = 0.0
+    # The centres in the first lattice step, with no wrap across a face: the lowest
+    # plane stays the lowest, so the crystal keeps its termination.
+    centres = (np.arange(q) + 0.5) * s
+    clearances = np.minimum(centres, d - centres)
+    required = min(max(s / 2, FACE_CLEARANCE), d / 2)
+    allowed = clearances >= min(required, clearances.max()) - 1e-9
+    # How early the crystal then acts: s / 2 for the transmission at the entrance of
+    # a slice, less the depth the plane is moved by. Ties are by the lowest centre
+    # (rounded, as the tied values differ in the last bit).
+    early = np.round(np.abs(offset + s / 2 - centres), 9)
+    early = np.where(allowed, early, np.inf)
+    return _snap(float(centres[int(np.argmin(early))]) - offset)
+
+
+def _snap(shift: float) -> float:
+    """`shift`, or exactly zero when it is below rounding."""
+    return shift if abs(shift) > 1e-9 else 0.0
+
+
+def _lattice_pieces(
+    planes: np.ndarray, cell_z: float, target_thickness: float
+) -> list[float] | None:
+    """
+    Thicknesses of the pieces the cell is cut into when the planes lie on a lattice
+    along z, or None when they do not.
+
+    With a lattice step d between planes, the base step is s = d if d fits the target
+    and else d divided into the fewest equal parts that fit. Every slice is as many
+    whole base steps as fit the target, and the slice limits lie half a base step off
+    the lattice, so every limit is at least s / 2 from every plane and all slices but
+    the two at the cell faces have the same thickness, bit for bit.
+    """
+    steps = _lattice_steps(planes, cell_z, target_thickness)
+    if steps is None:
+        return None
+    _, s, width = steps
 
     # First limit: half a base step off the lattice, within the first base step.
     first = (planes[0] + s / 2) % s

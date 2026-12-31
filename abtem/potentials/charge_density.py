@@ -344,6 +344,8 @@ class ChargeDensityPotential(_PotentialBuilder):
         `z`-height of the cell. The slice thickness may be given as a sequence of values
         for each slice, in which case an error will be thrown if the sum of slice
         thicknesses is not equal to the height of the atoms.
+        The atoms are not translated along z: to use the slices of a `Potential`,
+        make it with ``z_shift=0.0``.
     exit_planes : int or tuple of int, optional
         The `exit_planes` argument can be used to calculate thickness series.
         Providing `exit_planes` as a tuple of int indicates that the tuple contains the
@@ -608,6 +610,7 @@ class ChargeDensityPotential(_PotentialBuilder):
             sampling=self.sampling,
             parametrization=ewald_parametrization,
             slice_thickness=self.slice_thickness,
+            z_shift=0.0,  # the charge density is not translated
             projection="finite",
             plane=self.plane,
             box=self.box,
@@ -659,6 +662,7 @@ class ChargeDensityPotential(_PotentialBuilder):
                 sampling=self.sampling,
                 parametrization=ewald_parametrization,
                 slice_thickness=self.slice_thickness,
+                z_shift=0.0,
                 projection="finite",
                 plane=self.plane,
                 box=self.box,

@@ -655,6 +655,19 @@ def test_bloch_waves_match_multislice(device):
         friedel = np.array([intensity[h, k] - intensity[-h, -k] for h, k in orders])
         return values, friedel
 
+    potential = abtem.Potential(
+        cell * (1, 1, repetitions), gpts=gpts, slice_thickness=0.2,
+        projection="finite", parametrization="lobato", device=device,
+    )
+    plane_wave = abtem.PlaneWave(energy=energy, device=device).match_grid(potential)
+    multislice, multislice_friedel = beams(plane_wave.multislice(potential, lazy=False))
+
+    # The potential translates the crystal along z, so that the wave does not enter in
+    # the middle of a plane of atoms. Bloch waves enter at z = 0 of their cell: give them
+    # the translated one, since another entrance face is another specimen (R1 2.0e-2).
+    cell.positions[:, 2] += potential.z_shift
+    cell.wrap()
+
     structure_factor = StructureFactor(
         cell, g_max=8.0, parametrization="lobato", thermal_sigma=0.0, device=device
     )
@@ -668,13 +681,6 @@ def test_bloch_waves_match_multislice(device):
             lazy=False,
         )
     )
-
-    potential = abtem.Potential(
-        cell * (1, 1, repetitions), gpts=gpts, slice_thickness=0.2,
-        projection="finite", parametrization="lobato", device=device,
-    )
-    plane_wave = abtem.PlaneWave(energy=energy, device=device).match_grid(potential)
-    multislice, multislice_friedel = beams(plane_wave.multislice(potential, lazy=False))
 
     r1 = np.abs(bloch - multislice).sum() / multislice.sum()
     assert r1 < 1.5e-2, r1
