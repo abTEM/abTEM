@@ -125,6 +125,16 @@ Bugfixes:
   each axis, and the signal agrees with that of the same atoms in one `Potential`. A `UserWarning` is given when
   there is no such gap. Results of 1.0.10 to 1.1.0 with a mosaic of frozen phonons should be recalculated;
   `Potential(FrozenPhonons(atoms * repetitions, ...))` was right
+- The automatic cropping window of C-PRISM (`SMatrix(upsample=True)`) is widened for the aberrations of the `ctf` of
+  a scan or reduction. It held only the probe in focus and cut off a defocused or aberrated one: at 200 kV and
+  22 mrad the ADF signal was 23 % too low at a defocus of −600 Å and 80 % at 1000 Å, where it is now within 0.1 %.
+  Such scans take longer and more memory; a given `window_gpts` is used as before
+- A CTF with a larger `semiangle_cutoff` than the S-matrix it reduces raises a `ValueError`. The S-matrix holds no
+  plane waves beyond its own cutoff, so the results were those of the smaller aperture (for 25 mrad on a 20 mrad
+  S-matrix, bright field 37 % too high and HAADF 10 % too low)
+- `SMatrixArray.multislice` raises a `ValueError` for an S-matrix that was downsampled when it was built, as it is by
+  default; the electrons scattered beyond the smaller grid were lost, 15 % of the signal at 40–70 mrad. Build it
+  with `downsample=False` to propagate it through another potential
 
 ## 1.1.0
 

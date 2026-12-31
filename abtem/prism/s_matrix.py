@@ -349,6 +349,14 @@ class BaseSMatrix(BaseWaves):
 
         if ctf.semiangle_cutoff == np.inf:
             ctf.semiangle_cutoff = self.semiangle_cutoff
+        cutoff = ctf.semiangle_cutoff
+        largest = float(np.max(getattr(cutoff, "values", cutoff)))
+        if largest > self.semiangle_cutoff * (1 + 1e-6):
+            raise ValueError(
+                f"The semiangle cutoff of the CTF ({largest:g} mrad) is larger than that of "
+                f"the S-matrix ({self.semiangle_cutoff:g} mrad), which holds no plane waves "
+                "beyond it. Build the S-matrix with the largest cutoff needed."
+            )
         return ctf
 
     def dummy_probes(
@@ -1210,16 +1218,26 @@ class SMatrixArray(BaseSMatrix, ArrayObject):
 
     def multislice(self, potential: BasePotential = None) -> "SMatrixArray":
         """
-
+        Propagate the plane waves of the S-matrix through another potential.
 
         Parameters
         ----------
-        potential :
+        potential : BasePotential
+            The potential to propagate through. The S-matrix must have been built
+            with `downsample=False`: on a downsampled grid the waves scattered
+            beyond its cutoff are lost.
 
         Returns
         -------
-
+        s_matrix_array : SMatrixArray
         """
+        full = self.metadata.get("antialias_sampling", self.sampling)
+        if not np.allclose(full, self.sampling, rtol=1e-6):
+            raise ValueError(
+                "This S-matrix was downsampled when it was built, so it cannot be "
+                "propagated through another potential. Build it with "
+                "downsample=False, or call multislice on the SMatrix before building."
+            )
         waves = self.waves.multislice(potential)
         return self._copy_with_new_waves(waves)
 
@@ -1914,6 +1932,33 @@ class _FullGridPixelatedDetector(PixelatedDetector):
         return super()._calculate_new_array(self._padded(waves))
 
 
+def _aberration_radius(ctf: CTF | None, semiangle_cutoff: float) -> float:
+    """The largest distance [Å] by which the aberrations of ``ctf`` displace a ray of
+    the probe within its aperture, at most ``semiangle_cutoff`` [mrad]. It is the
+    gradient of the phase aberrations, bounded by the sum of those of every
+    coefficient, C_nm alpha^n."""
+    if ctf is None:
+        return 0.0
+    cutoff = np.max(getattr(ctf.semiangle_cutoff, "values", ctf.semiangle_cutoff))
+    alpha = min(float(cutoff), semiangle_cutoff) * 1e-3
+    return sum(
+        float(np.abs(getattr(value, "values", value)).max()) * alpha ** int(symbol[1])
+        for symbol, value in ctf.aberration_coefficients.items()
+        if symbol.startswith("C")
+    )
+
+
+def _widened_window(window_gpts, gpts, sampling, radius):
+    """The cropping window ``window_gpts`` with ``radius`` [Å] added on every side, in
+    steps of 16 grid points, at most the full grid ``gpts``."""
+    if radius == 0.0:
+        return tuple(window_gpts)
+    return tuple(
+        min(int(np.ceil((n + 2.0 * radius / d) / 16.0)) * 16, m)
+        for n, m, d in zip(window_gpts, gpts, sampling)
+    )
+
+
 def _padded_pattern_detectors(detectors, gpts, window_gpts):
     """The detectors as a compressed reduction on ``window_gpts`` applies them: the
     diffraction patterns of a cropped window are detected on the full grid ``gpts``
@@ -1974,6 +2019,10 @@ class CompressedSMatrixArray(BaseSMatrix, CopyMixin, EqualityMixin):
         The device used for the reduction ('cpu' or 'gpu').
     metadata : dict
         A dictionary defining wave function metadata.
+    widen_window : bool, optional
+        If True, a reduction widens the cropping window by the displacements that the
+        aberrations of its CTF give the probe, as for the automatic window of
+        :class:`.SMatrix`, which holds the probe in focus. Default is False.
     """
 
     def __init__(
@@ -1994,6 +2043,7 @@ class CompressedSMatrixArray(BaseSMatrix, CopyMixin, EqualityMixin):
         metadata: dict = None,
         singular_values: np.ndarray = None,
         reference_depth: float = 0.0,
+        widen_window: bool = False,
     ):
         self._u = u
         self._sigma = sigma
@@ -2010,6 +2060,7 @@ class CompressedSMatrixArray(BaseSMatrix, CopyMixin, EqualityMixin):
         self._semiangle_cutoff = semiangle_cutoff
         self._interpolation = interpolation
         self._window_gpts = tuple(window_gpts)
+        self._widen_window = widen_window
         self._position_quantization = position_quantization
         self._device = validate_device(device)
         self._metadata = {} if metadata is None else metadata
@@ -2114,6 +2165,11 @@ class CompressedSMatrixArray(BaseSMatrix, CopyMixin, EqualityMixin):
     def position_quantization(self) -> int | None:
         """Quantization of the probe positions, as given to the constructor."""
         return self._position_quantization
+
+    @property
+    def widen_window(self) -> bool:
+        """Whether a reduction widens the window for the aberrations of its CTF."""
+        return self._widen_window
 
     @property
     def reference_depth(self) -> float:
@@ -3467,7 +3523,17 @@ class CompressedSMatrixArray(BaseSMatrix, CopyMixin, EqualityMixin):
         -------
         measurements : BaseMeasurements or Waves or list of BaseMeasurements or Waves
         """
-        measurements = self._reduce(
+        s_matrix = self
+        if self._widen_window:
+            s_matrix = self._with_window(
+                _widened_window(
+                    self.window_gpts,
+                    self.gpts,
+                    self.sampling,
+                    _aberration_radius(ctf, self.semiangle_cutoff),
+                )
+            )
+        measurements = s_matrix._reduce(
             scan=scan,
             ctf=ctf,
             detectors=detectors,
@@ -4265,8 +4331,9 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
         functions reduced from the compressed scattering matrix. Only used when
         ``upsample=True``. If None (default), the window is inferred from the
         specimen and the probe (the probe tails plus the beam spreading over
-        the thickness), falling back to the full grid when there is no
-        potential; 'full' disables cropping. Unlike the PRISM cropping window,
+        the thickness), and widened by the displacements that the aberrations of
+        the `ctf` of a reduction give the probe, falling back to the full grid
+        when there is no potential; 'full' disables cropping. Unlike the PRISM cropping window,
         this window is decoupled from the interpolation factor. Diffraction
         patterns of a :class:`.PixelatedDetector` are detected on the
         downsampled grid, at its angular sampling, whatever the window.
@@ -4798,10 +4865,34 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
             window += (min(n, gpts),)
         return window
 
+    def _with_window_widened_for(self, ctf: CTF | dict | None) -> SMatrix:
+        """This S-matrix with its automatic window widened for the aberrations of
+        ``ctf``, itself when that changes nothing."""
+        if isinstance(ctf, dict):
+            ctf = CTF(semiangle_cutoff=self.semiangle_cutoff, **ctf)
+        gpts = self.downsampled_gpts
+        window = _widened_window(
+            self.window_gpts,
+            gpts,
+            tuple(extent / n for extent, n in zip(self.extent, gpts)),
+            _aberration_radius(ctf, self.semiangle_cutoff),
+        )
+        if window == tuple(self.window_gpts):
+            return self
+        widened = self.copy()
+        if window == tuple(gpts):
+            widened._window_gpts = "full"
+        else:
+            widened._window_gpts = window
+            # ignored with a cropping window, and refused with one that is given
+            widened._max_batch_expansion = "auto"
+        return widened
+
     @property
     def window_gpts(self):
         """The number of grid points describing the cropping window of the reduced
-        wave functions."""
+        wave functions. The automatic one is that of a probe in focus; a reduction
+        widens it for the aberrations of its CTF."""
         # the C-PRISM window belongs to the compressed reduction; at an
         # interpolation of (1, 1) there is no compression and the plain PRISM
         # reduction, which does not rescale a cropped window, is used instead
@@ -5690,6 +5781,7 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
             metadata=metadata,
             singular_values=singular_values,
             reference_depth=self._reference_depth,
+            widen_window=self._window_gpts is None,
         )
 
     def scan(
@@ -6429,6 +6521,20 @@ class SMatrix(BaseSMatrix, Ensemble, CopyMixin, EqualityMixin):
         Waves
             The detected measurement (if detector(s) given).
         """
+
+        if self._upsample_enabled and self._window_gpts is None:
+            widened = self._with_window_widened_for(ctf)
+            if widened is not self:
+                return widened.reduce(
+                    scan=scan,
+                    detectors=detectors,
+                    ctf=ctf,
+                    max_batch_multislice=max_batch_multislice,
+                    max_batch_reduction=max_batch_reduction,
+                    reduction_scheme=reduction_scheme,
+                    disable_s_matrix_chunks=disable_s_matrix_chunks,
+                    lazy=lazy,
+                )
 
         if self._upsample_enabled:
             detectors = _padded_pattern_detectors(
