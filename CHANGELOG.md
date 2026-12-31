@@ -54,7 +54,8 @@ Features:
 - `GPAWPotential(..., exchange_correlation=True)` adds the exchange-correlation potential of the all-electron density, in the
   local density approximation, for electrons of about 100 eV and below. The potential of the pseudo density is calculated on
   the grid, and the rest as a radial function around each atom, projected with the electrostatic core correction, so the
-  peaks of the potential at the nuclei do not depend on the grid.
+  peaks of the potential at the nuclei do not depend on the grid
+  ([PR #756](https://github.com/abTEM/abTEM/pull/756))
 
 Bugfixes:
 
@@ -63,7 +64,8 @@ Bugfixes:
   slices, which weakens the component of wave number `q` by about `(pi q dz)^2 / 6` for a plane spacing `dz`: for four layers
   of graphite on 0.01 Å slices with planes 0.105 Å apart, by up to 1.3 % of the whole potential at the wave numbers of
   low-energy backscattering (1.2 to 1.8 1/Å). Thicker slices, and cells that are transformed to an orthogonal one, are
-  unchanged.
+  unchanged
+  ([PR #756](https://github.com/abTEM/abTEM/pull/756))
 - EBSD: the errors of a missing spglib or h5py carry the import error, and an EBSD reference pattern or an EMsoft
   master pattern made without an importable spglib warns or raises that spglib "could not be imported", with the
   cause, where it said spglib was not installed. An error of the symmetry search of an EBSD reference pattern other
