@@ -39,11 +39,18 @@ Features:
   A plane wave of any direction, and ensembles of tilts and energies, in single or double precision (the `precision` of the
   configuration), on the CPU and on CUDA devices, with or without absorption (`absorption`, the imaginary part as a fraction of
   the potential, `absorptive_potential`, and `MeanFreePathAbsorber`, an absorbing layer of a given inelastic mean free
-  path, `V_i = 1 / (2 sigma lambda)`, that follows the energy of each member of an ensemble)
+  path, `V_i = 1 / (2 sigma lambda)`, that follows the energy of each member of an ensemble).
+  `TwoWaySolver.solve` is the lower-level entry point: any incident beams (evanescent ones included) and sources inside the
+  slab, many right-hand sides on one factorisation, an in-plane offset instead of a tilt, and the interior wave on every
+  slice; `beam_flux` and `BeamSolution.reflected_flux` give the flux per beam, `|amplitude|^2 kz / k`, which the solver conserves.
+  The members of an ensemble of tilts and energies are solved in parallel on the CPU (`workers`)
+  The beam cutoff follows the energy by default, twice 1 / wavelength and at least 4.5 1/Å, which converges the propagating beams to
+  about a percent of their intensity (the outermost couple to the evanescent beams beyond them); that is expensive and needs a
+  potential sampled at wavelength / 8, and `cutoff` takes a smaller value for a cheaper solution
   The potential needs the finite projection; the infinite one is refused, as are potentials with exit planes and normalized
   waves. The averages of the potential over the slices are converted to its values at the slice centres, so that the error
   falls with the fourth power of the slice thickness
-  ([PR #633](https://github.com/abTEM/abTEM/pull/633), [PR #634](https://github.com/abTEM/abTEM/pull/634), [PR #636](https://github.com/abTEM/abTEM/pull/636), [PR #637](https://github.com/abTEM/abTEM/pull/637), [PR #638](https://github.com/abTEM/abTEM/pull/638))
+  ([PR #633](https://github.com/abTEM/abTEM/pull/633), [PR #634](https://github.com/abTEM/abTEM/pull/634), [PR #636](https://github.com/abTEM/abTEM/pull/636), [PR #637](https://github.com/abTEM/abTEM/pull/637), [PR #638](https://github.com/abTEM/abTEM/pull/638), [PR #641](https://github.com/abTEM/abTEM/pull/641))
 
 Bugfixes:
 
