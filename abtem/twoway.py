@@ -36,6 +36,7 @@ from abtem.core import config
 from abtem.core.axes import EnergyAxis
 from abtem.core.backend import asnumpy, cp, get_array_module
 from abtem.core.energy import energy2sigma, energy2wavelength
+from abtem.integrals import ScatteringFactorProjectionIntegrals
 from abtem.potentials.iam import PotentialArray
 
 if TYPE_CHECKING:
@@ -135,6 +136,57 @@ _CHECKPOINT_BYTES = 4e9  # store every elimination block below this size
 _MINIMUM_CUTOFF = 4.5  # the default cutoff [1/Å] is at least this ...
 _CUTOFF_WAVENUMBERS = 2.0  # ... and this many times 1 / wavelength
 _COUPLING_CACHE_BYTES = 2e9  # precompute every slice's coupling matrix below this size
+
+
+def _transformed_atoms(potential) -> Atoms | None:
+    """The atoms of the potential in the frame of its grid, after its ``plane``,
+    ``origin`` and ``box``; None for a potential that cannot give them (a built array,
+    or one that is not made from atoms alone), which is solved in the full basis."""
+    get_atoms = getattr(potential, "get_transformed_atoms", None)
+    return None if get_atoms is None else get_atoms()
+
+
+def _check_potential(potential) -> None:
+    """Raise for a potential that the solver would silently get wrong."""
+    unit = potential
+    while unit is not None:
+        atoms = getattr(getattr(unit, "frozen_phonons", None), "atoms", ())
+        infinite = isinstance(
+            getattr(unit, "integrator", None), ScatteringFactorProjectionIntegrals
+        )
+        if infinite and len(atoms) > 0:
+            raise ValueError(
+                "TwoWaySolver needs the potential per unit thickness, but the infinite "
+                "projection (the default of Potential) puts the whole potential of an "
+                "atom in one slice. Use projection='finite'."
+            )
+        unit = getattr(unit, "potential_unit", None)
+    if tuple(potential.exit_planes) != (len(potential) - 1,):
+        raise NotImplementedError(
+            "TwoWaySolver gives the waves outside the slab only; use a potential "
+            "without exit_planes."
+        )
+
+
+def _is_uniform_in_plane(potential) -> bool:
+    """Whether the potential is a built array with one value in every slice, which has
+    the symmetry of any structure."""
+    if not isinstance(potential, PotentialArray):
+        return False
+    array = potential.array
+    return bool((array == array[:, :1, :1]).all())
+
+
+def _at_slice_centres(averages):
+    """The values at the slice centres of a quantity given by its averages over the
+    slices (the first axis), to fourth order in the thickness: the average exceeds the
+    value at the centre by 1/24 of the second difference. The ends continue with their
+    own value, which leaves a uniform slab unchanged."""
+    correction = (averages[1:] - averages[:-1]) / 24
+    values = averages.copy()
+    values[:-1] -= correction
+    values[1:] += correction
+    return values
 
 
 def _candidate_operations():
@@ -387,6 +439,17 @@ class _BeamBasis:
         self.sizes = np.array([len(m) for m in members], dtype=float)
         self.reduced = len(usable) > 1 and self.number_of_orbits < len(self.indices)
 
+    def incident_index(self) -> int:
+        """The position in the basis of the incident beam, g = 0. It cannot be found by
+        its wave number, which other beams share at a Bragg tilt."""
+        zero = np.flatnonzero((self.indices == 0).all(axis=1))
+        if len(zero) == 0:
+            raise ValueError(
+                "the incident beam is outside the cutoff: the in-plane wave vector of "
+                "the tilt must be smaller than the cutoff."
+            )
+        return int(self.orbit[zero[0]] if self.reduced else zero[0])
+
     def coupling_function(self, fourier_coefficients, wave_number, sigma, xp=np):
         """The coupling matrix U_{g - h}(z_n) in the basis of orbits, for slice n,
         an array of the module ``xp``."""
@@ -614,7 +677,7 @@ def _fourier_coefficients(projected, h, sampling, origin, xp, dtype):
     fx = np.fft.fftfreq(nx, sampling[0])[:, None]
     fy = np.fft.fftfreq(ny, sampling[1])[None, :]
     shift = np.exp(2j * np.pi * (fx * origin[0] + fy * origin[1]))
-    fourier = xp.fft.fft2(projected / h, axes=(1, 2)) / (nx * ny)
+    fourier = xp.fft.fft2(_at_slice_centres(projected / h), axes=(1, 2)) / (nx * ny)
     return (fourier * xp.asarray(shift.astype(dtype))[None]).astype(dtype)
 
 
@@ -932,7 +995,7 @@ def _with_absorber(coupling, absorber, energy, h, nz, size, xp, dtype):
     damping = np.where(
         absorber.slices(nz, h), 1j * wave_number / absorber._mean_free_path(energy), 0.0
     ).astype(dtype)
-    damping = xp.asarray(damping)
+    damping = _at_slice_centres(xp.asarray(damping))
     identity = xp.eye(size, dtype=dtype)
     return lambda n: coupling(n) + damping[n] * identity
 
@@ -952,13 +1015,13 @@ class TwoWaySolver:
     without absorption.
 
     The potential must be given on slices of equal thickness and consist of finite
-    projections, the slices thin enough to resolve the cores (about 0.01 to 0.02 Å;
-    check by halving) and sampled finely enough for the cutoff: 1 / (2 sampling) at
-    least 2 cutoff (a sampling of at most wavelength / 8 for the default cutoff). The
-    slab must start and end in vacuum. The phases of the beams carry
-    the dispersion error of the Numerov step inside the material (the part in vacuum is
-    corrected), which falls with the fourth power of the step; intensities converge
-    faster.
+    projections (the infinite projection is refused), the slices thin enough to resolve
+    the cores (about 0.01 to 0.02 Å; check by halving) and sampled finely enough for the
+    cutoff: 1 / (2 sampling) at least 2 cutoff (a sampling of at most wavelength / 8 for
+    the default cutoff). The slab must start and end in vacuum. The phases of the beams
+    carry the dispersion error of the Numerov step inside the material (the part in
+    vacuum is corrected), which falls with the fourth power of the step; intensities
+    converge faster.
 
     Parameters
     ----------
@@ -981,7 +1044,7 @@ class TwoWaySolver:
         unchanged. The results agree with the full
         basis to the asymmetry of the sampled potential; a distorted structure is not
         symmetrised. A built :class:`.PotentialArray` carries no atoms and is solved in
-        the full basis.
+        the full basis, like the potentials from a charge density.
     symmetry_tolerance : float, optional
         Largest displacement [Å] by which a symmetry operation may miss an atom (default
         1e-4).
@@ -1170,6 +1233,9 @@ class TwoWaySolver:
         BeamSolution
             The reflected and transmitted amplitudes and, with ``interior``, ``phi``.
         """
+        _check_potential(potential)
+        if absorptive_potential is not None:
+            _check_potential(absorptive_potential)
         thicknesses = np.asarray(potential.slice_thickness, dtype=float)
         h = float(thicknesses.mean())
         if not np.allclose(thicknesses, h, rtol=1e-6):
@@ -1271,7 +1337,9 @@ class TwoWaySolver:
         absorptive_potential : BasePotential, optional
             The imaginary part of the potential, of the same atoms, grid and slices as
             ``potential`` and nowhere negative: the potential of the solver is
-            ``V (1 + i absorption) + i V_absorptive``. See also ``absorption``.
+            ``V (1 + i absorption) + i V_absorptive``. See also ``absorption``. Its
+            symmetry is known from its atoms: with an array that varies in the plane,
+            which carries none, the wave is solved in the full basis.
 
         Returns
         -------
@@ -1285,6 +1353,14 @@ class TwoWaySolver:
         """
         from abtem.waves import Waves
 
+        _check_potential(potential)
+        if absorptive_potential is not None:
+            _check_potential(absorptive_potential)
+        if plane_wave.normalize:
+            raise NotImplementedError(
+                "TwoWaySolver solves for an incident wave of unit amplitude; use a "
+                "plane wave with normalize=False."
+            )
         waves = plane_wave.match_grid(potential).build(lazy=False)
         if any(
             not (hasattr(axis, "tilt") or isinstance(axis, EnergyAxis))
@@ -1328,13 +1404,8 @@ class TwoWaySolver:
             [],
         )
         if self.symmetry:
-            try:
-                atoms = potential.frozen_phonons.atoms  # type: ignore[attr-defined]
-            except AttributeError:
-                atoms = None
-            other = getattr(
-                getattr(absorptive_potential, "frozen_phonons", None), "atoms", None
-            )
+            atoms = _transformed_atoms(potential)
+            other = _transformed_atoms(absorptive_potential)
             if (
                 atoms is not None
                 and other is not None
@@ -1348,6 +1419,12 @@ class TwoWaySolver:
                     "the absorptive potential must be of the same atoms as the "
                     "potential"
                 )
+            if (
+                absorptive_potential is not None
+                and other is None
+                and not _is_uniform_in_plane(absorptive_potential)
+            ):
+                atoms = None  # its symmetry is unknown: solve in the full basis
             if atoms is not None and len(atoms) > 0:
                 origin, point_operations, translations = structure_symmetry(
                     atoms, self.symmetry_tolerance
@@ -1425,7 +1502,7 @@ class TwoWaySolver:
                 coupling, self.absorber, energy, h, nz, len(kz2), xp, complex_dtype
             )
             incident = np.zeros(len(kz2), np.complex128)
-            incident[int(np.argmin(np.abs(exact - incident_kz)))] = 1.0
+            incident[basis.incident_index()] = 1.0
 
             phi = asnumpy(
                 _solve_blocks(coupling, kz2, kappa, h, nz, incident, xp, complex_dtype)
@@ -1485,9 +1562,11 @@ class TwoWaySolver:
         if workers == 1:
             results = [solve(member) for member in members]
         else:
-            # the members are independent: one thread each (NumPy's solve and matmul
-            # release the GIL)
-            with ThreadPoolExecutor(workers) as pool:
+            # The members are independent: one thread each (NumPy's solve and matmul
+            # release the GIL). For a BLAS whose limit belongs to the process, such as
+            # OpenBLAS, the threads would restore each other's limit: the outer one
+            # restores that of the caller when they are done.
+            with threadpool_limits(limits=threads), ThreadPoolExecutor(workers) as pool:
                 results = list(pool.map(solve, members))
         module = get_array_module(waves.device)
 
