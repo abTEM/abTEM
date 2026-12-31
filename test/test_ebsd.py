@@ -140,6 +140,8 @@ def lightings(atoms):
 # A single patch of 200 mrad covers only the directions about its pole, and
 # says so; the tests that use one ignore that.
 PARTIAL = "ignore:.*farther than max_angle:UserWarning"
+# Directions far from a slab's axis, used on purpose, are warned about.
+STEEP = "ignore:directions up to .* from the slab's axis:UserWarning"
 
 
 def tiny_reference(atoms=SILICON, cls=None, **kwargs):
@@ -181,7 +183,7 @@ def direct_patch(builder, directions, atoms=None):
             gpts=builder.potential_gpts,
             slice_thickness=1.0,
             commensurate=False,  # as the builder slices its slabs
-            projection="finite",
+            projection="infinite",
         ),
         BackscatterDetector(directions=-directions @ rotation.T),
         energy=30e3,
@@ -359,6 +361,39 @@ class TestOrientations:
         assert len(slab) > 0
         assert np.all((slab.positions >= 0.0) & (slab.positions <= np.array(cell)))
         assert np.allclose(rotation @ zone_axis / np.linalg.norm(zone_axis), [0, 0, 1])
+
+    def test_a_slab_can_be_turned_about_its_axis(self):
+        zone_axis, x_axis = np.array([1.0, 2.0, 3.0]), np.array([1.0, 0.0, 0.0])
+        cell = (10.0, 10.0, 12.0)
+        slab, rotation = rotated_slab(SILICON, zone_axis, cell, x_axis=x_axis)
+        assert np.allclose(rotation @ rotation.T, np.eye(3))
+        assert np.allclose(rotation @ zone_axis / np.linalg.norm(zone_axis), [0, 0, 1])
+        # x_axis, made perpendicular to the zone axis, along +x
+        assert (rotation @ x_axis)[1] == pytest.approx(0.0, abs=1e-12)
+        assert (rotation @ x_axis)[0] > 0.0
+        # the same atoms as the default cut, turned about z
+        default, _ = rotated_slab(SILICON, zone_axis, cell)
+        assert abs(len(slab) - len(default)) < 0.1 * len(default)
+        with pytest.raises(ValueError, match="parallel"):
+            rotated_slab(SILICON, zone_axis, cell, x_axis=2 * zone_axis)
+
+    def test_warns_of_a_block_too_small_for_the_slab(self):
+        zone_axis, cell = np.array([1.0, 2.0, 3.0]), (10.0, 10.0, 20.0)
+        with pytest.warns(UserWarning, match="beyond the block .* vacuum"):
+            rotated_slab(SILICON, zone_axis, cell, repetitions=(2, 2, 2))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            rotated_slab(SILICON, zone_axis, cell)
+        assert not any("beyond the block" in str(w.message) for w in caught)
+
+    def test_a_commensurate_slab_keeps_one_of_two_opposite_faces(self):
+        # Cut through an atom, 4 cells of fcc Cu fit the box exactly, with atoms
+        # on both of each pair of faces: one face keeps them, 4^3 cells of 4.
+        cu = ase.build.bulk("Cu", "fcc", a=3.6, cubic=True)
+        slab, _ = rotated_slab(
+            cu, (0.0, 0.0, 1.0), (14.4, 14.4, 14.4), origin=cu.positions[0]
+        )
+        assert len(slab) == 256
 
     def test_a_slab_has_the_crystals_density(self):
         # A slab this small holds a whole number of atomic planes, so its count
@@ -644,28 +679,29 @@ class TestDetectorGeometry:
             bunge_rotation(np.zeros(4))
 
     def test_detector_directions_match_kikuchipy(self):
-        # From kikuchipy's _get_direction_cosines_for_fixed_pc, which is
-        # validated against EMsoft; pinned so that the convention cannot drift
-        # without kikuchipy being a test dependency.
+        # From kikuchipy 0.15's _get_direction_cosines_from_detector with the
+        # "emsoft" (EMsoft 5) projection centre and azimuthal = -omega; pinned
+        # so that the convention cannot drift without kikuchipy being a test
+        # dependency.
         expected = np.array(
             [
                 [
-                    [0.411739949235, -0.150712623042, 0.898752423896],
-                    [0.411949717925, -0.147416940529, 0.899202800010],
-                    [0.412154921799, -0.144119437244, 0.899643211638],
-                    [0.412355553407, -0.140820222859, 0.900073642769],
+                    [0.412355553407, 0.140820222859, 0.900073642769],
+                    [0.412154921799, 0.144119437244, 0.899643211638],
+                    [0.411949717925, 0.147416940529, 0.899202800010],
+                    [0.411739949235, 0.150712623042, 0.898752423896],
                 ],
                 [
-                    [0.414767614101, -0.150715134529, 0.897358776921],
-                    [0.414977487428, -0.147419397260, 0.897809114589],
-                    [0.415182762154, -0.144121839127, 0.898249502920],
-                    [0.415383430825, -0.140822569810, 0.898679925907],
+                    [0.415383430825, 0.140822569810, 0.898679925907],
+                    [0.415182762154, 0.144121839127, 0.898249502920],
+                    [0.414977487428, 0.147419397260, 0.897809114589],
+                    [0.414767614101, 0.150715134529, 0.897358776921],
                 ],
                 [
-                    [0.417790738425, -0.150715971719, 0.895955129878],
-                    [0.418000713757, -0.147420216198, 0.896405423430],
-                    [0.418206056856, -0.144122639782, 0.896845783126],
-                    [0.418406760259, -0.140823352153, 0.897276192963],
+                    [0.418406760259, 0.140823352153, 0.897276192963],
+                    [0.418206056856, 0.144122639782, 0.896845783126],
+                    [0.418000713757, 0.147420216198, 0.896405423430],
+                    [0.417790738425, 0.150715971719, 0.895955129878],
                 ],
             ]
         )
@@ -679,6 +715,39 @@ class TestDetectorGeometry:
             azimuthal_angle=8.0,
         )
         assert np.allclose(geometry.directions, expected, atol=1e-11)
+
+    def test_detector_directions_match_emsoft_5(self):
+        # EMsoft 5's GenerateEBSDDetector (EMsoftLib/detectors.f90), written
+        # out: rg(j, elp - i) is the pixel in row elp - i and column j.
+        numsy, numsx, xpc, ypc = 5, 7, 2.5, -1.5
+        L, delta, sig, thetac, omega = 16000.0, 70.0, 70.0, 6.0, 4.0
+
+        scin_x = -(-xpc - (1.0 - numsx) * 0.5 - np.arange(numsx)) * delta
+        scin_y = (ypc - (1.0 - numsy) * 0.5 - np.arange(numsy)) * delta
+        alp = 0.5 * np.pi - np.radians(sig - thetac)
+        ca, sa = np.cos(alp), np.sin(alp)
+        cw, sw = np.cos(np.radians(omega)), np.sin(np.radians(omega))
+        Ls = -sw * scin_x[None, :] + L * cw
+        Lc = cw * scin_x[None, :] + L * sw
+        y = scin_y[:, None]
+        rg = np.stack(np.broadcast_arrays(y * ca + sa * Ls, Lc, -sa * y + ca * Ls), -1)
+        expected = rg[::-1] / np.linalg.norm(rg, axis=-1, keepdims=True)[::-1]
+
+        geometry = EBSDGeometry(
+            shape=(numsy, numsx),
+            detector_distance=L,
+            pattern_center=(xpc, ypc),
+            pixel_size=delta,
+            sample_tilt=sig,
+            camera_tilt=thetac,
+            azimuthal_angle=omega,
+        )
+        assert np.allclose(geometry.directions, expected, atol=1e-12)
+
+        # a positive xpc puts the pattern centre left of the detector centre
+        centred = EBSDGeometry(shape=(101, 101)).directions[50, 50]
+        shifted = EBSDGeometry(shape=(101, 101), pattern_center=(3.0, 0.0))
+        assert np.allclose(shifted.directions[50, 47], centred)
 
     def test_detector_geometry(self):
         # With the pattern centre on axis, the middle of the detector looks
@@ -810,6 +879,72 @@ class TestSphericalPattern:
         assert images.array[1].max() == pytest.approx(2.0)
         assert [axis.units for axis in images.base_axes_metadata] == ["", ""]
         assert images.metadata["projection"] == "stereographic"
+
+    def test_indexes_and_averages_its_ensemble(self):
+        base = sampled_in("lambert", 21)
+        energies, weights = (30e3, 26e3), (0.75, 0.25)
+        pattern = SphericalPattern(
+            np.stack([base.array, 3.0 * base.array]),
+            base.directions,
+            ensemble_axes_metadata=[
+                BackscatterEnergyAxis(values=energies, weights=weights)
+            ],
+            metadata={"energy": 30e3},
+        )
+
+        # an integer removes the axis and records the energy
+        second = pattern[1]
+        assert second.ensemble_shape == ()
+        assert second.metadata["backscatter_energy"] == 26e3
+        assert np.allclose(second.array, 3.0 * base.array)
+        swapped = pattern[[1, 0]]
+        assert swapped.ensemble_axes_metadata[0].values == (26e3, 30e3)
+        assert np.allclose(swapped.array[0], 3.0 * base.array)
+        with pytest.raises(IndexError):
+            pattern[0, 0]
+
+        # weighted by the axis; a kept axis only when asked
+        assert pattern.reduce_ensemble() is pattern
+        mean = pattern.reduce_ensemble(axis=0)
+        assert mean.ensemble_shape == ()
+        assert np.allclose(mean.array, 1.5 * base.array)
+        assert mean.metadata["backscatter_energy"] == pytest.approx(29e3)
+
+    def test_images_span_the_projection_square(self):
+        # pixel centres of a binned image, nodes of an interpolated one
+        pattern = sampled_in("lambert", 41)
+        binned = pattern.bin(4, projection="lambert")
+        nodes = pattern.interpolate(5, projection="lambert")
+        for images, expected in (
+            (binned, [-0.75, -0.25, 0.25, 0.75]),
+            (nodes, [-1.0, -0.5, 0.0, 0.5, 1.0]),
+        ):
+            for axis in images.base_axes_metadata:
+                assert np.allclose(axis.coordinates(len(expected)), expected)
+
+    def test_bins_either_hemisphere(self):
+        # a southern pattern falls where its mirror image (x, y, -z) does
+        north = sampled_in("lambert", 41, lambda d: 1.0 + d[:, 0] * d[:, 2])
+        south = SphericalPattern(north.array, north.directions * [1, 1, -1])
+        assert np.allclose(
+            south.bin(8, "lambert", hemisphere="south").array,
+            north.bin(8, "lambert").array,
+        )
+        assert south.bin(8, "lambert", hemisphere="south").metadata["hemisphere"] == (
+            "south"
+        )
+        with pytest.raises(ValueError, match="hemisphere"):
+            north.bin(8, hemisphere="up")
+
+    def test_interpolates_directions_of_any_length(self):
+        pattern = sampled_in("lambert", 41, lambda d: 1.0 + d[:, 0])
+        directions = fibonacci_hemisphere(9)
+        assert np.allclose(
+            pattern.interpolate_directions(3.0 * directions),
+            pattern.interpolate_directions(directions),
+        )
+        with pytest.raises(ValueError, match="zero"):
+            pattern.interpolate_directions(np.zeros((1, 3)))
 
     def test_binning_warns_about_holes(self):
         # An even grid in one projection is uneven in the other, so binning
@@ -1084,6 +1219,35 @@ class TestEmission:
         cross_section = backscatter_cross_section(np.array([14, 6, 14]), 30e3)
         assert cross_section[0] == cross_section[2] > cross_section[1]
 
+    def test_reads_the_waves_at_the_nuclei(self):
+        # Waves within half the grid's band have |psi|^2 the grid holds, so
+        # the overlap is the cross-section times |psi|^2 at each atom exactly.
+        # Band-limited to the waves' antialias aperture, the emission dropped
+        # the upper part of |psi|^2.
+        rng = np.random.default_rng(4)
+        extent, n = 8.0, 64
+        atoms = ase.Atoms(
+            "CuSiCu",
+            positions=np.c_[rng.uniform(0, extent, (3, 2)), np.full(3, 0.5)],
+            cell=(extent, extent, 1.0),
+        )
+        emitted = EmissionSlices(atoms, [1.0], (n, n), (extent, extent), 30e3)[0][0]
+
+        k = np.fft.fftfreq(n, extent / n)
+        kx, ky = np.meshgrid(k, k, indexing="ij")
+        held = np.hypot(kx, ky) < 0.45 * np.abs(k).max()
+        spectrum = rng.normal(size=(2, n, n)) + 1j * rng.normal(size=(2, n, n))
+        waves = np.fft.ifft2(spectrum * held)
+
+        x, y = atoms.positions[:, None, None, 0], atoms.positions[:, None, None, 1]
+        phases = np.exp(2j * np.pi * (x * kx + y * ky))
+        at_atoms = (np.fft.fft2(waves)[:, None] * phases).sum((-2, -1)) / n**2
+        cross_section = backscatter_cross_section(atoms.numbers, 30e3)
+        expected = np.abs(at_atoms) ** 2 @ cross_section
+
+        overlap = (np.abs(waves) ** 2 * emitted).sum((-2, -1)) * (extent / n) ** 2
+        assert np.allclose(overlap, expected, rtol=1e-4)
+
     def test_every_atom_emits_once_in_its_own_slice(self):
         slab = silicon_slab()
         slices = self.emission(slab)
@@ -1129,6 +1293,20 @@ class TestEmission:
 
 
 class TestEBSD:
+    def test_warns_of_directions_far_from_the_slab_axis(self):
+        # the transmission function lacks the 1 / cos(theta) of a steep path
+        def direction(degrees):
+            angle = np.radians(degrees)
+            return BackscatterDetector(directions=[[np.sin(angle), 0.0, np.cos(angle)]])
+
+        slab = silicon_slab()
+        with pytest.warns(UserWarning, match="up to 20 degrees from the slab's axis"):
+            make_ebsd(slab, direction(20.0))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            make_ebsd(slab, direction(14.0))
+        assert not any("slab's axis" in str(w.message) for w in caught)
+
     def test_vacuum_generates_nothing(self):
         # Nothing is there to emit, which must come out as zero, not 0/0.
         vacuum = ase.Atoms(cell=(10.0, 10.0, 8.0), pbc=True)
@@ -1284,9 +1462,11 @@ class TestEBSD:
         assert isinstance(from_grid, abtem.DiffractionPatterns)
         assert from_grid.array.shape == (4, 4)
         assert isinstance(from_explicit, SphericalPattern)
-        assert np.allclose(from_explicit.directions, grid.directions)
+        # as a reference pattern, where the electrons leave: against the waves
+        assert np.allclose(from_explicit.directions, -grid.directions)
         assert np.allclose(from_grid.array.ravel(), from_explicit.array, rtol=1e-6)
 
+    @pytest.mark.filterwarnings(STEEP)
     def test_steep_waves_are_not_cut_off_by_the_aperture(self):
         # a wave's direction uses none of the antialias aperture: at this
         # sampling, 250 and 300 mrad lie outside it
@@ -1470,6 +1650,7 @@ class TestPropagator:
                 atol=1e-5,
             ), order
 
+    @pytest.mark.filterwarnings(STEEP)
     @devices
     def test_every_order_yields_one_for_a_featureless_specimen(
         self, featureless, device
@@ -1485,6 +1666,7 @@ class TestPropagator:
             ).build()
             assert np.allclose(to_host_array(patterns), 1.0, atol=1e-5), order
 
+    @pytest.mark.filterwarnings(STEEP)
     @devices
     def test_the_orders_differ_away_from_the_axis(self, device):
         slab = silicon_slab()
@@ -1583,6 +1765,7 @@ class TestECP:
         assert "backscatter_energy" not in ecp.metadata
         assert "source" not in ecp.metadata
 
+    @pytest.mark.filterwarnings(STEEP)
     @devices
     def test_takes_directions_as_unit_vectors(self, device):
         directions = random_hemisphere_directions(7) * 2.0
@@ -1831,6 +2014,18 @@ class TestDepth:
             for t in (0.0, 1e-3)
         )
         assert np.allclose(exact, truncated, rtol=1e-2)
+
+        # each depth bin is divided by its own reference, so the propagation
+        # goes on while any bin has weight left: the deep bins were 0
+        exact, truncated = (
+            make_ebsd(slab, detector, depth_weight=4.0, depth_bins=4, depth_tolerance=t)
+            .build()
+            .array
+            for t in (0.0, 1e-3)
+        )
+        assert (np.asarray(exact) > 0).all()
+        assert np.allclose(exact, truncated, rtol=1e-2)
+
         # and under uniform weighting there is nothing to stop for
         slab = silicon_slab()
         assert np.array_equal(
@@ -2171,6 +2366,7 @@ _LAZY_BUILDS = {
 }
 
 
+@pytest.mark.filterwarnings(STEEP)
 @devices
 @pytest.mark.filterwarnings(PARTIAL)
 @pytest.mark.parametrize("build", list(_LAZY_BUILDS))
@@ -2410,6 +2606,7 @@ class TestHemispheres:
         assert len(both.directions) == 2 * len(north.directions)
         assert len(both.zone_axes) == 2 * len(north.zone_axes)
 
+    @pytest.mark.filterwarnings(STEEP)
     def test_opposite_directions_differ_only_by_inversion(self):
         # The south is the north of the crystal inverted about the slabs'
         # centre. Silicon cut about a bond centre, one of its inversion
@@ -2438,6 +2635,7 @@ class TestHemispheres:
             np.sqrt(np.mean((north / north.mean() - south / south.mean()) ** 2)) > 1e-3
         )
 
+    @pytest.mark.filterwarnings(STEEP)
     def test_the_symmetry_is_searched_for_once_unless_given(self, monkeypatch):
         calls = []
 
@@ -2460,6 +2658,7 @@ class TestHemispheres:
             assert pattern.metadata["centrosymmetric"] is given
         assert len(calls) == 1
 
+    @pytest.mark.filterwarnings(STEEP)
     def test_without_spglib_the_symmetry_is_unknown(self, monkeypatch):
         # without spglib, or when it cannot find the symmetry, the pattern is
         # still built, and records the symmetry as unknown; an spglib that cannot
@@ -2496,8 +2695,87 @@ class TestHemispheres:
 # --------------------------------------------------------------------------
 
 
+@pytest.mark.filterwarnings(PARTIAL)
+@pytest.mark.parametrize("builder", ["reference", "detector"])
+def test_the_yield_converges_with_thinner_slices(builder):
+    # In a finite projection, part of each atom acts a slice early and focuses
+    # the wave onto its own nucleus: the yield of thermal Cu rose by about 8%
+    # from 0.5 to 0.25 Å slices. In the infinite projection it is within 0.1%.
+    cu = abtem.FrozenPhonons(
+        ase.build.bulk("Cu", "fcc", a=3.615, cubic=True),
+        num_configs=1,
+        sigmas=0.085,
+        seed=2,
+    )
+
+    def mean_yield(slice_thickness):
+        if builder == "reference":
+            pattern = EBSDReferencePattern(
+                cu,
+                20e3,
+                slab_cell=(7.2, 7.2, 30.0),
+                n_patches=1,
+                direction_gpts=30,
+                max_angle=200.0,
+                centrosymmetric=True,
+                slice_thickness=slice_thickness,
+            ).build(pbar=False)
+        else:
+            pattern = EBSDDetectorPattern(
+                cu,
+                EBSDGeometry(shape=(3, 3), pixel_size=300.0),
+                (10.0, 20.0, 30.0),
+                (7.2, 7.2, 30.0),
+                20e3,
+                n_patches=None,
+                slice_thickness=slice_thickness,
+            ).build()
+        return np.mean(pattern.array)
+
+    assert mean_yield(0.25) == pytest.approx(mean_yield(0.5), rel=1e-2)
+
+
 class TestEBSDDetectorPattern:
     """One orientation's pattern, calculated at the detector's own pixels."""
+
+    def test_the_scan_frame_is_the_samples_whatever_the_orientation(self, monkeypatch):
+        # x along the tilt axis, the sample's y, and y down the slope, so that
+        # the probe's positions, tilt and aberrations do not turn with the
+        # crystal; they ran 92, 56, 38, -52 or 75 degrees from the tilt axis
+        import abtem.ebsd.detector_pattern as detector_pattern
+
+        class Cut(Exception):
+            pass
+
+        frames = []
+
+        def incident_slab(*args, x_axis=None, **kwargs):
+            slab, rotation = rotated_slab(*args, x_axis=x_axis, **kwargs)
+            if x_axis is None:
+                return slab, rotation
+            frames.append(rotation)
+            raise Cut
+
+        monkeypatch.setattr(detector_pattern, "rotated_slab", incident_slab)
+        tilt = np.radians(70.0)
+        for euler in [(0.0, 0.0, 0.0), (30.0, 54.7, 45.0), (120.0, 80.0, 10.0)]:
+            builder = EBSDDetectorPattern(
+                SILICON,
+                EBSDGeometry(shape=(4, 4), sample_tilt=70.0),
+                euler,
+                (6.0, 6.0, 4.0),
+                30e3,
+                n_patches=None,
+                sampling=0.25,
+            )
+            with pytest.raises(Cut):
+                builder.scan(abtem.PlaneWave(energy=30e3), lazy=False)
+
+            # sample frame to the incident slab's
+            frame = frames[-1] @ bunge_rotation(euler)
+            assert np.allclose(frame @ [0.0, 1.0, 0.0], [1.0, 0.0, 0.0])
+            assert np.allclose(frame @ [np.sin(tilt), 0.0, -np.cos(tilt)], [0, 0, 1])
+            assert np.allclose(frame @ [np.cos(tilt), 0.0, np.sin(tilt)], [0, 1, 0])
 
     def test_geometry(self):
         builder = detector_builder()
@@ -2555,7 +2833,7 @@ class TestEBSDDetectorPattern:
                     gpts=builder.potential_gpts,
                     slice_thickness=1.0,
                     commensurate=False,  # as the builder slices its slabs
-                    projection="finite",
+                    projection="infinite",
                 ),
                 BackscatterDetector(directions=(rotation @ -directions[i])[None]),
                 energy=30e3,
@@ -2746,7 +3024,7 @@ class TestECPPatterns:
             gpts=builder.potential_gpts,
             slice_thickness=1.0,
             commensurate=False,
-            projection="finite",
+            projection="infinite",
         )
         local = -geometry.directions.reshape(-1, 3) @ zone_axis_rotation(axis).T
         expected = ECP(potential, local, 30e3).build()
@@ -2838,6 +3116,52 @@ class TestECPPatterns:
             pattern.interpolate_directions(read.directions[northern]),
             atol=1e-6,
         )
+
+    def test_reads_back_every_energy_bin(self, tmp_path):
+        h5py = pytest.importorskip("h5py")
+        pytest.importorskip("spglib")
+        pattern = sampled_in("lambert", 41, metadata={"energy": 30e3})
+        energies = (30e3, 26e3, 28e3)
+        pattern = SphericalPattern(
+            np.stack([pattern.array * (1.0 + e / 1e5) for e in energies]),
+            pattern.directions,
+            ensemble_axes_metadata=[BackscatterEnergyAxis(values=energies)],
+            metadata=pattern.metadata,
+        )
+        path = str(tmp_path / "ebsd.h5")
+        pattern.to_emsoft(path, SILICON, npx=20)
+
+        # in EMsoft's rising, even bins
+        with h5py.File(path) as f:
+            master = f["EMData/EBSDmaster"]
+            assert master["mLPNH"].shape == (1, 3, 41, 41)
+            assert master["EkeVs"][()] == pytest.approx([26.0, 28.0, 30.0])
+            assert f["NMLparameters/MCCLNameList/Ebinsize"][()] == pytest.approx(2.0)
+
+        read = SphericalPattern.from_emsoft(path)
+        assert read.ensemble_axes_metadata[0].values == pytest.approx(
+            (26e3, 28e3, 30e3)
+        )
+        northern = read.directions[:, 2] >= 0.0
+        for i, energy in enumerate((26e3, 28e3, 30e3)):
+            single = read[i]
+            assert single.metadata["backscatter_energy"] == pytest.approx(energy)
+            written = pattern[energies.index(energy)]
+            assert np.allclose(
+                np.asarray(single.array)[northern],
+                written.interpolate_directions(read.directions[northern]),
+                atol=1e-6,
+            )
+
+        uneven = pattern[[0, 1]]
+        uneven = SphericalPattern(
+            np.concatenate([uneven.array, pattern.array[:1]]),
+            pattern.directions,
+            ensemble_axes_metadata=[BackscatterEnergyAxis(values=(30e3, 26e3, 25e3))],
+            metadata=pattern.metadata,
+        )
+        with pytest.raises(ValueError, match="evenly spaced"):
+            uneven.to_emsoft(str(tmp_path / "uneven.h5"), SILICON, npx=20)
 
 
 class TestEMsoftWriter:

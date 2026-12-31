@@ -142,7 +142,10 @@ def _patch_intensities(
                 # Uniform slices: the slab is displaced per configuration, and
                 # slices that followed its atoms would differ between them.
                 commensurate=False,
-                projection="finite",
+                # the whole of each atom in the slice of its centre: in a finite
+                # projection, the core above a slice limit acts a slice early and
+                # focuses the wave onto its own nucleus
+                projection="infinite",
                 device=builder._device,
             ),
             BackscatterDetector(directions=local),
@@ -555,7 +558,10 @@ class EBSDReferencePattern(BaseReferencePattern):
         Real-space sampling of the potentials [Å]. Defaults to
         :func:`~abtem.ebsd.sampling.potential_sampling` for `atoms`.
     slice_thickness : float, optional
-        Multislice slice thickness [Å] (default 1.0).
+        Multislice slice thickness [Å] (default 1.0). Each atom acts in the
+        slice of its centre, which converges the yield to about 0.3% at 1 Å
+        for thermally displaced atoms; a static crystal of heavy atoms needs
+        0.5 Å or less (Cu: 6% low at 1 Å, 2% at 0.5 Å).
     direction_gpts : int, optional
         Number of points per axis of the grid the directions are drawn from.
         Defaults to ``ceil(1.15 * gpts)``, made odd, so that a Lambert grid is

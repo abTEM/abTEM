@@ -225,12 +225,46 @@ def bulk_block(
     return atoms * repetitions
 
 
+def _framed_rotation(zone_axis: np.ndarray, x_axis: np.ndarray) -> np.ndarray:
+    """The rotation turning `zone_axis` onto ``z`` and `x_axis`, made
+    perpendicular to it, onto ``x``."""
+    z = zone_axis / np.linalg.norm(zone_axis)
+    x = x_axis.ravel() - np.dot(x_axis.ravel(), z) * z
+    if np.linalg.norm(x) < 1e-8 * np.linalg.norm(x_axis):
+        raise ValueError("x_axis must not be parallel to zone_axis")
+    x = x / np.linalg.norm(x)
+    return np.array([x, np.cross(z, x), z])
+
+
+def _warn_if_beyond_block(
+    block_cell: np.ndarray, anchor: np.ndarray, rotation: np.ndarray, cell: np.ndarray
+) -> None:
+    """Warn if a slab of `cell` about `anchor` reaches beyond the block's cell,
+    where it holds no atoms."""
+    if abs(np.linalg.det(block_cell)) < 1e-12:
+        return
+
+    signs = np.array(np.meshgrid(*[[-0.5, 0.5]] * 3, indexing="ij")).reshape(3, -1)
+    corners = (rotation.T @ (signs * cell[:, None])).T + anchor
+    fractional = corners @ np.linalg.inv(block_cell)
+    beyond = np.maximum(fractional - 1.0, -fractional).max(axis=0)
+    overshoot = float((beyond * np.linalg.norm(block_cell, axis=1)).max())
+    if overshoot > 0.01:
+        warnings.warn(
+            f"the slab reaches up to {overshoot:.1f} Å beyond the block of atoms it "
+            f"is cut from, so part of it is vacuum; give more repetitions "
+            f"(estimate_repetitions gives enough)",
+            stacklevel=3,
+        )
+
+
 def rotated_slab(
     atoms: Atoms,
     zone_axis: np.ndarray,
     cell: tuple[float, float, float],
     repetitions: tuple[int, int, int] | None = None,
     origin: np.ndarray | None = None,
+    x_axis: np.ndarray | None = None,
 ) -> tuple[Atoms, np.ndarray]:
     """Cut an orthogonal slab with the given zone axis along ``z``.
 
@@ -260,6 +294,11 @@ def rotated_slab(
         block. When the block is built here, the origin is moved to its central
         copy with :func:`central_origin`; with ``repetitions=(1, 1, 1)`` it is
         used as given.
+    x_axis : np.ndarray, optional
+        Direction in the crystal frame to turn onto the slab's ``+x``, taken
+        perpendicular to `zone_axis`. By default the slab is turned by the
+        shortest rotation of `zone_axis` onto ``z``, which leaves its ``x`` and
+        ``y`` to the zone axis.
 
     Returns
     -------
@@ -267,7 +306,8 @@ def rotated_slab(
         The cut slab, with its cell set to `cell`.
     rotation : np.ndarray
         The rotation of shape ``(3, 3)`` taking the crystal frame to the slab
-        frame, as returned by :func:`zone_axis_rotation`.
+        frame: :func:`zone_axis_rotation`, or the one with `x_axis` along
+        ``+x``.
     """
     cell_array = np.asarray(cell, dtype=float)
 
@@ -275,7 +315,10 @@ def rotated_slab(
         raise ValueError(f"cell must have shape (3,), got {cell_array.shape}")
 
     zone_axis = np.asarray(zone_axis, dtype=float).ravel()
-    rotation = zone_axis_rotation(zone_axis)
+    if x_axis is None:
+        rotation = zone_axis_rotation(zone_axis)
+    else:
+        rotation = _framed_rotation(zone_axis, np.asarray(x_axis, dtype=float))
 
     if origin is not None:
         origin = np.asarray(origin, dtype=float).ravel()
@@ -293,25 +336,22 @@ def rotated_slab(
             origin = central_origin(atoms, repetitions, origin)
 
     anchor = np.mean(block.positions, axis=0) if origin is None else origin
+    _warn_if_beyond_block(block.cell.array, anchor, rotation, cell_array)
 
-    # the same rotation as `rotation`, about the anchor
-    block.rotate(
-        zone_axis / np.linalg.norm(zone_axis), "z", center=anchor, rotate_cell=True
-    )
-
-    positions = block.positions - anchor
+    if x_axis is None:
+        # the same rotation as `rotation`, about the anchor
+        block.rotate(
+            zone_axis / np.linalg.norm(zone_axis), "z", center=anchor, rotate_cell=True
+        )
+        positions = block.positions - anchor
+    else:
+        positions = (block.positions - anchor) @ rotation.T
     half = cell_array / 2.0
 
-    inside = np.logical_and.reduce(
-        (
-            positions[:, 0] > -half[0],
-            positions[:, 0] < half[0],
-            positions[:, 1] > -half[1],
-            positions[:, 1] < half[1],
-            positions[:, 2] > -half[2],
-            positions[:, 2] < half[2],
-        )
-    )
+    # half-open, so that of two opposite faces through atoms one keeps them;
+    # shifted by more than the rotation's round-off
+    eps = 1e-6
+    inside = np.all((positions >= -half - eps) & (positions < half - eps), axis=1)
 
     block.positions = positions
     slab = block[inside]

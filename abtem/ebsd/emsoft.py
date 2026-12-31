@@ -227,11 +227,12 @@ def write_emsoft_master_pattern(
         of points per side, as a reference pattern's has by default.
     energy : float, optional
         Beam energy [eV], recorded as the Monte Carlo ``EkeV``. Defaults to
-        ``metadata["energy"]``. The energy bin of an EBSD master pattern,
-        ``EkeVs``, is its backscattered electrons' energy,
-        ``metadata["backscatter_energy"]`` (their mean, for a pattern averaged
-        over energies), or the beam energy if it has none. An ECP master
-        pattern has the beam energy alone.
+        ``metadata["energy"]``. The energy bins of an EBSD master pattern,
+        ``EkeVs``, are its backscattered electrons' energies: those of
+        its backscatter-energy axis, evenly spaced, or
+        ``metadata["backscatter_energy"]`` (their mean, for a pattern
+        averaged over energies), or the beam energy if it has none. An ECP
+        master pattern has the beam energy alone.
     space_group : int, optional
         Space group number. Determined with spglib if not given.
     sample_tilt : float, optional
@@ -258,20 +259,39 @@ def write_emsoft_master_pattern(
             "'pip install h5py', or install abtem[ebsd]"
         ) from error
 
-    if pattern.ensemble_shape != ():
-        raise ValueError(
-            f"only a single pattern can be written, but this one has ensemble "
-            f"shape {pattern.ensemble_shape}"
-        )
-
     if energy is None:
         energy = pattern.metadata.get("energy")
         if energy is None:
             raise ValueError(
                 "the pattern carries no beam energy in its metadata; pass energy=..."
             )
-    # the energy bin of the master pattern is that of the backscattered electrons
-    backscatter_energy = float(pattern.metadata.get("backscatter_energy", energy))
+
+    # the energy bins of the master pattern are those of the backscattered
+    # electrons: an EBSD pattern's backscatter-energy axis, in EMsoft's even,
+    # rising steps, or its one energy
+    axes = pattern.ensemble_axes_metadata
+    if pattern.ensemble_shape == ():
+        energies = np.array([float(pattern.metadata.get("backscatter_energy", energy))])
+    elif (
+        pattern.technique == "EBSD"
+        and len(axes) == 1
+        and isinstance(axes[0], BackscatterEnergyAxis)
+    ):
+        energies = np.asarray(axes[0].values, dtype=float)
+        order = np.argsort(energies)
+        pattern, energies = pattern[order], energies[order]
+        steps = np.diff(energies)
+        if len(steps) and not np.allclose(steps, steps[0], rtol=1e-6):
+            raise ValueError(
+                f"EMsoft's energy bins are evenly spaced, but these are not: "
+                f"{energies.tolist()} eV; index or reduce_ensemble() the pattern"
+            )
+    else:
+        raise ValueError(
+            f"only a single pattern, or an EBSD pattern with a backscatter-energy "
+            f"axis, can be written, but this one has ensemble axes "
+            f"{[a.label for a in axes]}; index or reduce_ensemble() the pattern"
+        )
 
     if npx is None:
         npx = _default_npx(pattern)
@@ -290,7 +310,7 @@ def write_emsoft_master_pattern(
         # (CalcEBSDPatternSingleFull) and stores arrays in Fortran order.
         return pattern._interpolate_nodes(
             2 * npx + 1, validate_projection(projection), hemisphere, rotation
-        ).T
+        ).swapaxes(-1, -2)
 
     northern = nodes("lambert", "north")
     southern = nodes("lambert", "south")
@@ -308,7 +328,12 @@ def write_emsoft_master_pattern(
             "should not; check the calculation before indexing against it"
         )
 
-    energies_kev = np.array([backscatter_energy / 1e3], dtype=np.float32)
+    energies_kev = (energies / 1e3).astype(np.float32)
+    # (numEbins, ny, nx)
+    northern, southern, stereographic_n, stereographic_s = (
+        array.reshape((-1,) + array.shape[-2:])
+        for array in (northern, southern, stereographic_n, stereographic_s)
+    )
     atom_data, atom_types = _atom_data(scaled, numbers, debye_waller)
 
     conventional = Cell(lattice)
@@ -343,14 +368,10 @@ def write_emsoft_master_pattern(
             master = f.create_group("EMData/ECPmaster")
             master.create_dataset("EkeV", data=_scalar(energy / 1e3, np.float64))
             # (numset, ny, nx)
-            master.create_dataset("mLPNH", data=northern[None].astype(np.float32))
-            master.create_dataset("mLPSH", data=southern[None].astype(np.float32))
-            master.create_dataset(
-                "masterSPNH", data=stereographic_n[None].astype(np.float32)
-            )
-            master.create_dataset(
-                "masterSPSH", data=stereographic_s[None].astype(np.float32)
-            )
+            master.create_dataset("mLPNH", data=northern.astype(np.float32))
+            master.create_dataset("mLPSH", data=southern.astype(np.float32))
+            master.create_dataset("masterSPNH", data=stereographic_n.astype(np.float32))
+            master.create_dataset("masterSPSH", data=stereographic_s.astype(np.float32))
             master.create_dataset("numset", data=_scalar(1, np.int32))
             master.create_dataset("xtalname", data=_string(f"{name}.xtal"))
 
@@ -371,18 +392,14 @@ def write_emsoft_master_pattern(
         )
         master.create_dataset("EkeVs", data=energies_kev)
         # (numset, numEbins, ny, nx)
-        master.create_dataset("mLPNH", data=northern[None, None].astype(np.float32))
-        master.create_dataset("mLPSH", data=southern[None, None].astype(np.float32))
+        master.create_dataset("mLPNH", data=northern[None].astype(np.float32))
+        master.create_dataset("mLPSH", data=southern[None].astype(np.float32))
         # (numEbins, ny, nx)
-        master.create_dataset(
-            "masterSPNH", data=stereographic_n[None].astype(np.float32)
-        )
-        master.create_dataset(
-            "masterSPSH", data=stereographic_s[None].astype(np.float32)
-        )
-        master.create_dataset("numEbins", data=_scalar(1, np.int32))
+        master.create_dataset("masterSPNH", data=stereographic_n.astype(np.float32))
+        master.create_dataset("masterSPSH", data=stereographic_s.astype(np.float32))
+        master.create_dataset("numEbins", data=_scalar(len(energies), np.int32))
         master.create_dataset("numset", data=_scalar(1, np.int32))
-        master.create_dataset("lastEnergy", data=_scalar(1, np.int32))
+        master.create_dataset("lastEnergy", data=_scalar(len(energies), np.int32))
         master.create_dataset("xtalname", data=_string(f"{name}.xtal"))
 
         master_nml = nml.create_group("EBSDMasterNameList")
@@ -394,7 +411,8 @@ def write_emsoft_master_pattern(
         master_nml.create_dataset("energyfile", data=_string(path))
 
         mc_nml = nml.create_group("MCCLNameList")
-        mc_nml.create_dataset("Ebinsize", data=_scalar(1.0, np.float64))
+        step = float(energies[1] - energies[0]) / 1e3 if len(energies) > 1 else 1.0
+        mc_nml.create_dataset("Ebinsize", data=_scalar(step, np.float64))
         mc_nml.create_dataset(
             "Ehistmin", data=_scalar(float(energies_kev[0]), np.float64)
         )

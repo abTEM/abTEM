@@ -10,7 +10,12 @@ import numpy as np
 import zarr
 
 from abtem.array import _compute
-from abtem.core.axes import AxisMetadata, OrdinalAxis, RealSpaceAxis
+from abtem.core.axes import (
+    AxisMetadata,
+    BackscatterEnergyAxis,
+    OrdinalAxis,
+    RealSpaceAxis,
+)
 from abtem.core.utils import CopyMixin, EqualityMixin
 from abtem.ebsd.projections import (
     HemisphereProjection,
@@ -42,18 +47,22 @@ class ReferencePatternImages(Images):
     """An EBSD reference pattern projected onto a square image.
 
     Like :class:`~abtem.measurements.Images`, with the dimensionless projection
-    coordinates in ``[-1, 1]`` as base axes.
+    coordinates in ``[-1, 1]`` as base axes, from ``metadata["offset"]``: the
+    first node or pixel centre.
     """
 
     @property
     def base_axes_metadata(self) -> list[AxisMetadata]:
+        offset = float(self.metadata.get("offset", -1.0))
         return [
             RealSpaceAxis(
-                label="x", sampling=self.sampling[0], units="", tex_label="$x$"
-            ),
-            RealSpaceAxis(
-                label="y", sampling=self.sampling[1], units="", tex_label="$y$"
-            ),
+                label=label,
+                sampling=sampling,
+                offset=offset,
+                units="",
+                tex_label=f"${label}$",
+            )
+            for label, sampling in zip(("x", "y"), self.sampling)
         ]
 
 
@@ -337,6 +346,82 @@ class SphericalPattern(CopyMixin, EqualityMixin):
     def __len__(self) -> int:
         return len(self._directions)
 
+    def __getitem__(self, items) -> "SphericalPattern":
+        """Index the ensemble axes, keeping the directions.
+
+        An integer removes its axis and records its item's metadata, as for
+        abTEM's measurements: a backscattered energy as
+        ``metadata["backscatter_energy"]``.
+        """
+        items = items if isinstance(items, tuple) else (items,)
+        if len(items) > len(self.ensemble_shape):
+            raise IndexError(
+                f"too many indices for a pattern of ensemble shape "
+                f"{self.ensemble_shape}"
+            )
+
+        axes, metadata = [], dict(self._metadata)
+        for i, axis in enumerate(self._ensemble_axes_metadata):
+            item = items[i] if i < len(items) else slice(None)
+            if isinstance(item, (int, np.integer)):
+                metadata.update(axis.item_metadata(item, metadata))
+            else:
+                axes.append(axis[item])
+
+        return self.__class__(
+            self._array[items],
+            self._directions,
+            ensemble_axes_metadata=axes,
+            metadata=metadata,
+        )
+
+    def reduce_ensemble(
+        self, axis: Optional[int | tuple[int, ...]] = None
+    ) -> "SphericalPattern":
+        """The probability-weighted mean over ensemble axes.
+
+        As :meth:`abtem.measurements.BaseMeasurements.reduce_ensemble`: each
+        axis is weighted by its metadata's weights, or evenly without, and an
+        averaged backscattered energy is recorded as their weighted mean.
+
+        Parameters
+        ----------
+        axis : int or tuple of int, optional
+            The ensemble axes to reduce. By default, those flagged for averaging
+            (``ensemble_mean=True``); pass an axis kept apart to reduce it.
+        """
+        n = len(self.ensemble_shape)
+        if axis is None:
+            axis = tuple(
+                i
+                for i, metadata in enumerate(self._ensemble_axes_metadata)
+                if getattr(metadata, "_ensemble_mean", False)
+            )
+        axis = tuple(sorted({int(i) % n for i in np.atleast_1d(axis)})) if n else ()
+        if not axis:
+            return self
+
+        array, metadata = self._array, dict(self._metadata)
+        for i in reversed(axis):
+            axis_metadata = self._ensemble_axes_metadata[i]
+            weights = getattr(axis_metadata, "weights", None)
+            if weights is None:
+                weights = np.ones(self.ensemble_shape[i])
+            weights = np.asarray(weights, dtype=float) / np.sum(weights)
+            shape = [1] * array.ndim
+            shape[i] = len(weights)
+            dtype = np.result_type(array.dtype, np.float32)
+            array = (array * weights.astype(dtype).reshape(shape)).sum(axis=i)
+            if isinstance(axis_metadata, BackscatterEnergyAxis):
+                metadata["backscatter_energy"] = float(
+                    np.dot(weights, axis_metadata.values)
+                )
+
+        axes = [a for i, a in enumerate(self._ensemble_axes_metadata) if i not in axis]
+        return self.__class__(
+            array, self._directions, ensemble_axes_metadata=axes, metadata=metadata
+        )
+
     @property
     def hemisphere(self) -> str:
         """Which hemispheres the pattern covers: 'north', 'south' or 'both'.
@@ -413,8 +498,9 @@ class SphericalPattern(CopyMixin, EqualityMixin):
         Parameters
         ----------
         directions : np.ndarray
-            Unit vectors of shape ``(M, 3)``, anywhere on the sphere. Each is
-            evaluated in its own hemisphere (see :attr:`southern`).
+            Vectors of shape ``(M, 3)``, anywhere on the sphere, normalized
+            here. Each is evaluated in its own hemisphere (see
+            :attr:`southern`).
 
         Returns
         -------
@@ -433,6 +519,10 @@ class SphericalPattern(CopyMixin, EqualityMixin):
             raise ValueError(
                 f"directions must have shape (M, 3), got {directions.shape}"
             )
+        norms = np.linalg.norm(directions, axis=1, keepdims=True)
+        if not np.all(norms > 0.0):
+            raise ValueError("directions must not be zero")
+        directions = directions / norms
 
         values = np.empty(self.ensemble_shape + (len(directions),))
         south = np.signbit(directions[:, 2])
@@ -526,6 +616,7 @@ class SphericalPattern(CopyMixin, EqualityMixin):
                 **self._metadata,
                 "projection": projection.name,
                 "hemisphere": hemisphere,
+                "offset": -1.0,
             },
         )
 
@@ -568,6 +659,7 @@ class SphericalPattern(CopyMixin, EqualityMixin):
         self,
         gpts: int,
         projection: str | HemisphereProjection = "stereographic",
+        hemisphere: str = "north",
     ) -> ReferencePatternImages:
         """Bin the intensities into a square image.
 
@@ -581,6 +673,10 @@ class SphericalPattern(CopyMixin, EqualityMixin):
             Number of pixels along each axis of the output image.
         projection : str or HemisphereProjection, optional
             ``'stereographic'`` (default) or ``'lambert'``.
+        hemisphere : {'north', 'south'}, optional
+            Which hemisphere's directions to bin (default 'north'). As in
+            EMsoft, a southern direction ``(x, y, -z)`` falls where the northern
+            ``(x, y, z)`` does.
 
         Returns
         -------
@@ -588,6 +684,10 @@ class SphericalPattern(CopyMixin, EqualityMixin):
             Pixels no direction falls into are zero.
         """
         projection = validate_projection(projection)
+        if hemisphere not in ("north", "south"):
+            raise ValueError(
+                f"hemisphere must be 'north' or 'south', got {hemisphere!r}"
+            )
 
         if self.is_lazy:
             raise RuntimeError(
@@ -595,11 +695,14 @@ class SphericalPattern(CopyMixin, EqualityMixin):
                 "not built as a dask graph"
             )
 
-        flat = self._array.reshape(-1, len(self._directions))
+        south = hemisphere == "south"
+        held = np.signbit(self._directions[:, 2]) == south
+        directions = self._directions[held] * np.array(
+            [1.0, 1.0, -1.0 if south else 1.0]
+        )
+        flat = self._array.reshape(-1, len(self._directions))[:, held]
         binned = [
-            bin_directions(
-                self._directions, values, gpts, projection, return_counts=True
-            )
+            bin_directions(directions, values, gpts, projection, return_counts=True)
             for values in flat
         ]
         images = np.stack([image for image, _ in binned])
@@ -611,7 +714,12 @@ class SphericalPattern(CopyMixin, EqualityMixin):
             images,
             sampling=2.0 / gpts,
             ensemble_axes_metadata=self.ensemble_axes_metadata,
-            metadata={**self._metadata, "projection": projection.name},
+            metadata={
+                **self._metadata,
+                "projection": projection.name,
+                "hemisphere": hemisphere,
+                "offset": -1.0 + 1.0 / gpts,
+            },
         )
 
     @staticmethod
@@ -793,8 +901,9 @@ class SphericalPattern(CopyMixin, EqualityMixin):
             default.
         energy : float, optional
             Beam energy [eV], recorded as the Monte Carlo ``EkeV``. Defaults to
-            ``metadata["energy"]``. The energy bin of an EBSD master pattern,
-            ``EkeVs``, is its backscattered electrons' energy,
+            ``metadata["energy"]``. The energy bins of an EBSD master pattern,
+            ``EkeVs``, are its backscattered electrons' energies: those of
+            its backscatter-energy axis, evenly spaced, or
             ``metadata["backscatter_energy"]`` (their mean, for a pattern
             averaged over energies), or the beam energy if it has none. An ECP
             master pattern has the beam energy alone.

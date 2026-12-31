@@ -129,10 +129,12 @@ def potential_sampling(atoms: Atoms, tolerance: float = 0.01) -> float:
     targets about a percent; treat the result as an estimate and check
     convergence for production runs.
 
-    The yield of static atoms converges slowly with the sampling, since a finer
-    grid resolves the channelled waves at the emitting atoms ever more sharply:
-    along [001] in silicon it changes by 2% between 0.063 and 0.032 Å. With
-    :class:`~abtem.FrozenPhonons` it changes by 0.3%.
+    The estimate holds for thermally displaced atoms, as from
+    :class:`~abtem.FrozenPhonons`: exactly along [001], the yield of Si and Cu
+    at the returned sampling is within about 1% of a converged one. Static atoms
+    focus a channelled wave onto their nuclei far more sharply than a grid this
+    coarse resolves: along [001] the yield is then 11% low for Si and 23% for
+    Cu, and half the sampling brings both within about 3%.
 
     Parameters
     ----------

@@ -31,9 +31,14 @@ direction, which abTEM carries as periodic envelopes in Bloch's form
 :math:`u` periodic in the cell for any direction. They are propagated by
 :class:`~abtem.multislice.FreeSpacePropagator` in the frame co-moving with each
 wave: exactly, or, at orders 1 and 2, with the paraxial expansion about the
-slab's axis applied to each wave as a whole. With the exact propagator, every
-direction is exact for a specimen periodic in the cell, and a wave's direction
-uses none of the antialias aperture.
+slab's axis applied to each wave as a whole. With the exact propagator, the
+free-space propagation of every direction is exact for a specimen periodic in
+the cell, and a wave's direction uses none of the antialias aperture. The
+transmission function, though, holds the potential projected along ``z``,
+which a wave at angle ``theta`` crosses along a path ``1 / cos(theta)`` longer:
+its contrast is too weak, by under 1% within the 8 degrees the pattern builders
+keep each wave of its slab's axis, but by a quarter at 35 degrees. Directions
+beyond 15 degrees are warned about.
 """
 
 from __future__ import annotations
@@ -299,17 +304,21 @@ def _collect_emission(
     numerator = xp.zeros((n_bins, emission.n_sources, n_waves), dtype=sum_dtype)
     denominator = None
 
-    # weight still to be collected at and below each slice
-    collected = weights * (slice_bins >= 0)
-    remaining = np.cumsum(collected[::-1])[::-1]
-    tolerance = depth_tolerance * collected.sum()
+    # weight still to be collected at and below each slice, per depth bin: each
+    # bin is divided by its own reference, so each is collected to the tolerance
+    in_bins = np.nonzero(slice_bins >= 0)[0]
+    collected = np.zeros((n_bins, len(weights)))
+    collected[slice_bins[in_bins], in_bins] = weights[in_bins]
+    remaining = np.cumsum(collected[:, ::-1], axis=1)[:, ::-1]
+    tolerance = depth_tolerance * collected.sum(axis=1)
 
     # paraxial orders expand each wave as a whole, whose error falls with order
     propagator = FreeSpacePropagator(paraxial_tilt="expansion")
     antialias_aperture = AntialiasAperture()
 
     for index, potential_slice in enumerate(potential.generate_slices()):
-        if remaining[index] < tolerance:
+        left = remaining[:, index]
+        if np.all((left < tolerance) | (left == 0.0)):
             break
 
         potential_slice = potential_slice.copy_to_device(device)
@@ -575,6 +584,25 @@ def _reciprocity_waves(
     )
 
 
+#: Steepest direction from the slab's axis [degrees] before the transmission
+#: function's missing obliquity is warned about.
+STEEP_DIRECTION = 15.0
+
+
+def _warn_if_steep(directions: np.ndarray) -> None:
+    """Warn of directions so far from ``z`` that their contrast is too weak."""
+    steepest = float(np.degrees(np.arccos(np.clip(directions[:, 2].min(), -1, 1))))
+    if steepest > STEEP_DIRECTION:
+        warnings.warn(
+            f"directions up to {steepest:.0f} degrees from the slab's axis: the "
+            f"transmission function holds the potential projected along z, which "
+            f"a wave at angle theta crosses along a path 1 / cos(theta) longer, so "
+            f"its contrast is too weak (by a quarter at 35 degrees); cut the slab "
+            f"along them, as the pattern builders do",
+            stacklevel=3,
+        )
+
+
 class BaseBackscatterYield(CopyMixin, EqualityMixin):
     """The backscattered yield of plane waves sent into one slab.
 
@@ -630,6 +658,8 @@ class BaseBackscatterYield(CopyMixin, EqualityMixin):
             _warn_if_undersampled(
                 frozen_phonons.atoms, max(potential.sampling), "the potential's"
             )
+
+        _warn_if_steep(detector.directions)
 
         self._potential = potential
         self._detector = detector
@@ -720,10 +750,12 @@ class BaseBackscatterYield(CopyMixin, EqualityMixin):
         -------
         patterns : DiffractionPatterns or SphericalPattern
             :class:`~abtem.measurements.DiffractionPatterns` if the detector is
-            a grid, otherwise a
+            a grid, at the angles of the waves, otherwise a
             :class:`~abtem.ebsd.measurements.SphericalPattern` holding one
-            value per direction. Leading axes are backscattered energy, depth
-            and illumination, where present.
+            value per direction. As a reference pattern, its directions point
+            away from the sample, against the waves: where EBSD electrons
+            leave, where an ECP beam comes from. Leading axes are
+            backscattered energy, depth and illumination, where present.
         """
         lazy = validate_lazy(lazy)
 
@@ -1036,9 +1068,11 @@ class BaseBackscatterYield(CopyMixin, EqualityMixin):
                 metadata=metadata,
             )
 
+        # as a reference pattern: away from the sample, the opposite of the
+        # waves (where EBSD electrons leave, where an ECP beam comes from)
         return SphericalPattern(
             array,
-            directions=self._detector.directions,
+            directions=-self._detector.directions,
             ensemble_axes_metadata=ensemble_axes_metadata,
             metadata=metadata,
         )
@@ -1058,7 +1092,10 @@ class EBSD(BaseBackscatterYield):
         :class:`~abtem.Potential` of either. A ``PotentialArray`` does not
         carry the atoms, which are the emitters. The reciprocity waves travel
         along ``z`` (see :func:`abtem.ebsd.rotated_slab`). Frozen phonons smear
-        the emitters as well as the scattering.
+        the emitters as well as the scattering. Use the infinite projection,
+        abTEM's default: with ``projection="finite"``, part of each atom acts
+        a slice before its own and focuses the wave onto its nucleus, which
+        raises the yield as the slices get thinner.
     detector : BackscatterDetector
         The directions of the reciprocity waves in the slab's frame, ``+z``
         pointing into the slab. Each gives the electrons leaving in the

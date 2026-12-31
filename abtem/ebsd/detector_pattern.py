@@ -104,7 +104,10 @@ def _detector_patch(
                 # Uniform slices: the slab is displaced per configuration, and
                 # slices that followed its atoms would differ between them.
                 commensurate=False,
-                projection="finite",
+                # the whole of each atom in the slice of its centre: in a finite
+                # projection, the core above a slice limit acts a slice early and
+                # focuses the wave onto its own nucleus
+                projection="infinite",
                 device=builder._device,
             ),
             BackscatterDetector(directions=local),
@@ -398,7 +401,10 @@ class EBSDDetectorPattern(BaseOrientationPattern):
         Real-space sampling of the potentials [Å]. Defaults to
         :func:`~abtem.ebsd.sampling.potential_sampling` for `atoms`.
     slice_thickness : float, optional
-        Multislice slice thickness [Å] (default 1.0).
+        Multislice slice thickness [Å] (default 1.0). Each atom acts in the
+        slice of its centre, which converges the yield to about 0.3% at 1 Å
+        for thermally displaced atoms; a static crystal of heavy atoms needs
+        0.5 Å or less (Cu: 6% low at 1 Å, 2% at 0.5 Å).
     repetitions : tuple of three int, optional
         Repetitions of `atoms` in the block every slab is cut from; see
         :func:`~abtem.ebsd.orientations.rotated_slab`.
@@ -466,12 +472,16 @@ class EBSDDetectorPattern(BaseOrientationPattern):
         within each slice, and the ensemble axes and shape of the sources.
         """
         xp = get_array_module(self._device)
+        # x along the sample's tilt axis, its y, and y down the slope, whatever
+        # the orientation: the frame of the probe's positions, tilt and
+        # aberrations
         slab, rotation = rotated_slab(
             block,
             self.beam_direction,
             self.incident_cell,
             repetitions=(1, 1, 1),
             origin=origin,
+            x_axis=bunge_rotation(self._euler, degrees=self._degrees) @ [0.0, 1.0, 0.0],
         )
 
         potential = Potential(
@@ -480,7 +490,7 @@ class EBSDDetectorPattern(BaseOrientationPattern):
             slice_thickness=self._slice_thickness,
             # uniform slices, as for the slabs of the patches
             commensurate=False,
-            projection="finite",
+            projection="infinite",
             device=self._device,
         )
 
@@ -611,7 +621,9 @@ class EBSDDetectorPattern(BaseOrientationPattern):
         The source is propagated along the beam direction through a slab of its
         own, cut about the same `origin`, and lights each atom by its intensity
         there, normalized within each slice; `depth_weight` sets how much each
-        depth counts.
+        depth counts. The slab's ``x`` is the sample's tilt axis, its ``y``,
+        and its ``y`` runs down the slope, whatever the orientation: the frame
+        of the probe's positions, tilt and aberrations.
 
         Parameters
         ----------
