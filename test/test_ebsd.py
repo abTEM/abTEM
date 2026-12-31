@@ -644,28 +644,29 @@ class TestDetectorGeometry:
             bunge_rotation(np.zeros(4))
 
     def test_detector_directions_match_kikuchipy(self):
-        # From kikuchipy's _get_direction_cosines_for_fixed_pc, which is
-        # validated against EMsoft; pinned so that the convention cannot drift
-        # without kikuchipy being a test dependency.
+        # From kikuchipy 0.15's _get_direction_cosines_from_detector with the
+        # "emsoft" (EMsoft 5) projection centre and azimuthal = -omega; pinned
+        # so that the convention cannot drift without kikuchipy being a test
+        # dependency.
         expected = np.array(
             [
                 [
-                    [0.411739949235, -0.150712623042, 0.898752423896],
-                    [0.411949717925, -0.147416940529, 0.899202800010],
-                    [0.412154921799, -0.144119437244, 0.899643211638],
-                    [0.412355553407, -0.140820222859, 0.900073642769],
+                    [0.412355553407, 0.140820222859, 0.900073642769],
+                    [0.412154921799, 0.144119437244, 0.899643211638],
+                    [0.411949717925, 0.147416940529, 0.899202800010],
+                    [0.411739949235, 0.150712623042, 0.898752423896],
                 ],
                 [
-                    [0.414767614101, -0.150715134529, 0.897358776921],
-                    [0.414977487428, -0.147419397260, 0.897809114589],
-                    [0.415182762154, -0.144121839127, 0.898249502920],
-                    [0.415383430825, -0.140822569810, 0.898679925907],
+                    [0.415383430825, 0.140822569810, 0.898679925907],
+                    [0.415182762154, 0.144121839127, 0.898249502920],
+                    [0.414977487428, 0.147419397260, 0.897809114589],
+                    [0.414767614101, 0.150715134529, 0.897358776921],
                 ],
                 [
-                    [0.417790738425, -0.150715971719, 0.895955129878],
-                    [0.418000713757, -0.147420216198, 0.896405423430],
-                    [0.418206056856, -0.144122639782, 0.896845783126],
-                    [0.418406760259, -0.140823352153, 0.897276192963],
+                    [0.418406760259, 0.140823352153, 0.897276192963],
+                    [0.418206056856, 0.144122639782, 0.896845783126],
+                    [0.418000713757, 0.147420216198, 0.896405423430],
+                    [0.417790738425, 0.150715971719, 0.895955129878],
                 ],
             ]
         )
@@ -679,6 +680,39 @@ class TestDetectorGeometry:
             azimuthal_angle=8.0,
         )
         assert np.allclose(geometry.directions, expected, atol=1e-11)
+
+    def test_detector_directions_match_emsoft_5(self):
+        # EMsoft 5's GenerateEBSDDetector (EMsoftLib/detectors.f90), written
+        # out: rg(j, elp - i) is the pixel in row elp - i and column j.
+        numsy, numsx, xpc, ypc = 5, 7, 2.5, -1.5
+        L, delta, sig, thetac, omega = 16000.0, 70.0, 70.0, 6.0, 4.0
+
+        scin_x = -(-xpc - (1.0 - numsx) * 0.5 - np.arange(numsx)) * delta
+        scin_y = (ypc - (1.0 - numsy) * 0.5 - np.arange(numsy)) * delta
+        alp = 0.5 * np.pi - np.radians(sig - thetac)
+        ca, sa = np.cos(alp), np.sin(alp)
+        cw, sw = np.cos(np.radians(omega)), np.sin(np.radians(omega))
+        Ls = -sw * scin_x[None, :] + L * cw
+        Lc = cw * scin_x[None, :] + L * sw
+        y = scin_y[:, None]
+        rg = np.stack(np.broadcast_arrays(y * ca + sa * Ls, Lc, -sa * y + ca * Ls), -1)
+        expected = rg[::-1] / np.linalg.norm(rg, axis=-1, keepdims=True)[::-1]
+
+        geometry = EBSDGeometry(
+            shape=(numsy, numsx),
+            detector_distance=L,
+            pattern_center=(xpc, ypc),
+            pixel_size=delta,
+            sample_tilt=sig,
+            camera_tilt=thetac,
+            azimuthal_angle=omega,
+        )
+        assert np.allclose(geometry.directions, expected, atol=1e-12)
+
+        # a positive xpc puts the pattern centre left of the detector centre
+        centred = EBSDGeometry(shape=(101, 101)).directions[50, 50]
+        shifted = EBSDGeometry(shape=(101, 101), pattern_center=(3.0, 0.0))
+        assert np.allclose(shifted.directions[50, 47], centred)
 
     def test_detector_geometry(self):
         # With the pattern centre on axis, the middle of the detector looks

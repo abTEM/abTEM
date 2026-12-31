@@ -5,10 +5,13 @@ through it, a gnomonic projection. The sample and camera tilts rotate these
 rays into the sample frame, and the crystal orientation rotates them into the
 crystal frame, where a reference pattern is defined.
 
-The parameters are EMsoft's, so a geometry calibrated for EMsoft or kikuchipy
-can be used unchanged. Lengths are in micrometres and angles in degrees. The
-arithmetic follows kikuchipy's ``_get_direction_cosines_for_fixed_pc``, which
-works in the sample frame throughout.
+The parameters are those of EMsoft 5's ``GenerateEBSDDetector``, so a geometry
+calibrated for EMsoft 5 can be used unchanged. In kikuchipy, they are the
+``"emsoft"`` projection centre, ``sample_tilt`` and ``tilt``, and ``-azimuthal``.
+EMsoft 4's ``xpc`` has the opposite sign. Lengths are in micrometres and angles
+in degrees. The arithmetic follows kikuchipy's
+``_get_direction_cosines_for_fixed_pc``, which works in the sample frame
+throughout.
 
 An electron channelling pattern (:class:`ECPGeometry`) has a beam direction in
 each pixel instead, laid out as by EMsoft's EMECP.
@@ -88,8 +91,9 @@ class EBSDGeometry(CopyMixin, EqualityMixin):
         Distance from the illuminated point to the scintillator [µm], EMsoft's
         ``L`` (default 15000.0).
     pattern_center : two float, optional
-        Pattern centre in pixels, EMsoft's ``(xpc, ypc)``, measured from the
-        centre of the detector (default ``(0.0, 0.0)``).
+        Pattern centre in pixels, EMsoft 5's ``(xpc, ypc)``, measured from the
+        centre of the detector (default ``(0.0, 0.0)``). A positive ``xpc``
+        puts it left of the centre in the image, a positive ``ypc`` above.
     pixel_size : float, optional
         Scintillator pixel size [µm], EMsoft's ``delta`` (default 50.0).
     sample_tilt : float, optional
@@ -99,7 +103,7 @@ class EBSDGeometry(CopyMixin, EqualityMixin):
         (default 0.0).
     azimuthal_angle : float, optional
         Angle between the sample normal and the detector [degrees], EMsoft's
-        ``omega`` (default 0.0).
+        ``omega``; kikuchipy's ``azimuthal`` is ``-omega`` (default 0.0).
     """
 
     def __init__(
@@ -181,7 +185,8 @@ class EBSDGeometry(CopyMixin, EqualityMixin):
         xpc, ypc = self._pattern_center
         delta = self._pixel_size
 
-        x = delta * (np.arange(columns) + 0.5 - columns / 2.0 - xpc)
+        # EMsoft 5's scin_x and scin_y
+        x = delta * (np.arange(columns) + 0.5 - columns / 2.0 + xpc)
         y = delta * (rows / 2.0 - 0.5 - np.arange(rows) - ypc)
 
         return x, y
@@ -199,7 +204,7 @@ class EBSDGeometry(CopyMixin, EqualityMixin):
         ca, sa = np.cos(angle), np.sin(angle)
         tilt = np.array([[0.0, -sa, ca], [1.0, 0.0, 0.0], [0.0, ca, sa]])
 
-        omega = np.radians(-self._azimuthal_angle)
+        omega = np.radians(self._azimuthal_angle)
         cw, sw = np.cos(omega), np.sin(omega)
         azimuth = np.array([[cw, 0.0, sw], [0.0, 1.0, 0.0], [-sw, 0.0, cw]])
 
