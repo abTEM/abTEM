@@ -423,14 +423,15 @@ class TwoWaySolver:
     small cells of crystals and 2D materials. A normally incident plane wave is
     supported, on the CPU, without absorption.
 
-    The potential must be given on slices of equal thickness and consist of finite
-    projections (the infinite projection is refused), the slices thin enough to resolve
-    the cores (about 0.01 to 0.02 Å; check by halving) and sampled finely enough for the
-    cutoff: 1 / (2 sampling) at least 2 cutoff (a sampling of at most wavelength / 8 for
-    the default cutoff). The slab must start and end in vacuum. The phases of the beams
-    carry the dispersion error of the Numerov step inside the material (the part in
-    vacuum is corrected), which falls with the fourth power of the step; intensities
-    converge faster.
+    The potential must be given on slices of equal thickness, which ``num_slices`` gives
+    (``slice_thickness`` fits the slices to the atoms, and they may differ), and consist
+    of finite projections (the infinite projection is refused), the slices thin enough
+    to resolve the cores (about 0.01 to 0.02 Å; check by halving) and sampled finely
+    enough for the cutoff: 1 / (2 sampling) at least 2 cutoff (a sampling of at most
+    wavelength / 8 for the default cutoff). The slab must start and end in vacuum. The
+    phases of the beams carry the dispersion error of the Numerov step inside the
+    material (the part in vacuum is corrected), which falls with the fourth power of the
+    step; intensities converge faster.
 
     Parameters
     ----------
@@ -522,7 +523,10 @@ class TwoWaySolver:
         thicknesses = np.asarray(built.slice_thickness, dtype=float)
         h = float(thicknesses.mean())
         if not np.allclose(thicknesses, h, rtol=1e-6):
-            raise ValueError("TwoWaySolver needs slices of equal thickness.")
+            raise ValueError(
+                "TwoWaySolver needs slices of equal thickness: give the potential "
+                "num_slices, because slice_thickness fits the slices to the atoms."
+            )
         projected = np.asarray(asnumpy(built.array), dtype=np.float64)
         nz, nx, ny = projected.shape
         sampling = tuple(waves._valid_sampling)
