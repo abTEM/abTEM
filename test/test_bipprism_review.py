@@ -197,7 +197,7 @@ def test_focal_propagators_are_built_once_per_slice(monkeypatch):
     # but were rebuilt for every atom in it.
     import abtem.multislice
 
-    propagator = abtem.multislice._fresnel_propagator_array
+    propagator = abtem.multislice._free_space_propagator_array
     distances = []
 
     def record(*args, **kwargs):
@@ -207,7 +207,7 @@ def test_focal_propagators_are_built_once_per_slice(monkeypatch):
             distances.append(args[0])
         return propagator(*args, **kwargs)
 
-    monkeypatch.setattr(abtem.multislice, "_fresnel_propagator_array", record)
+    monkeypatch.setattr(abtem.multislice, "_free_space_propagator_array", record)
     sm, tp, scan, det, atoms = _prism_eels_setup(reps=(1, 1, 2))
     driver(sm, tp, scan, det, sites=atoms, double_channel=False,
            partitions_s1=2, focal_backprop="centroid")

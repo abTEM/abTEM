@@ -12,6 +12,7 @@ from abtem.noise import (
     _apply_displacement_field,
     _make_displacement_field,
     _pixel_times,
+    _separable_sinusoid_sum,
     _single_axis_distortion,
 )
 from abtem.potentials.iam import Potential
@@ -33,7 +34,10 @@ def test_pixel_times_raster_model(shape):
     # shapes in both orientations catch a mix-up of shape[0] and shape[1].
     dwell, flyback = 1e-6, 3.7e-5
     n_fast, n_lines = shape
-    times = _pixel_times(dwell, flyback, shape)
+    fast_time, slow_time = _pixel_times(dwell, flyback, shape)
+    assert fast_time.shape == (n_fast,)
+    assert slow_time.shape == (n_lines,)
+    times = fast_time[:, None] + slow_time[None, :]
     assert times.shape == shape
 
     line_time = n_fast * dwell + flyback
@@ -70,6 +74,60 @@ def test_single_axis_distortion_shape_and_seed():
 def test_single_axis_distortion_zero_components():
     time = _pixel_times(1e-6, 1e-4, (8, 8))
     assert np.allclose(_single_axis_distortion(time, 500, 0, seed=0), 0.0)
+
+
+def _direct_single_axis_distortion(time, max_frequency, num_components, seed):
+    """Reference direct evaluation of the sinusoidal sum."""
+    t_x, t_y = time
+    time_2d = t_x[:, None] + t_y[None, :]
+    rng = np.random.RandomState(seed=seed)
+    frequencies = rng.rand(num_components, 1, 1) * max_frequency
+    amplitudes = rng.rand(num_components, 1, 1) / np.sqrt(frequencies)
+    displacements = rng.rand(num_components, 1, 1) / frequencies
+    return (
+        amplitudes * np.sin(2 * np.pi * (time_2d + displacements) * frequencies)
+    ).sum(axis=0)
+
+
+@pytest.mark.parametrize("shape", [(1, 1), (4, 32), (32, 4), (24, 24)])
+@pytest.mark.parametrize("num_components", [1, 200, 1000])
+def test_single_axis_distortion_matches_direct_sum(shape, num_components):
+    # The separable angle-addition GEMM must agree with the direct sinusoidal
+    # sum to machine precision for the same seed and component count.
+    time = _pixel_times(1e-6, 5e-4, shape)
+    actual = _single_axis_distortion(time, 500.0, num_components, seed=42)
+    expected = _direct_single_axis_distortion(time, 500.0, num_components, seed=42)
+    np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
+
+
+def test_single_axis_distortion_blocked_gemm_matches_single_block():
+    t_x, t_y = _pixel_times(1e-6, 5e-4, (24, 32))
+    rs = np.random.RandomState(seed=5)
+    f = rs.rand(250) * 500.0
+    a = rs.rand(250) / np.sqrt(f)
+    d = rs.rand(250) / f
+    single = _separable_sinusoid_sum(t_x, t_y, f, a, d, max_work_elements=8_000_000)
+    blocked = _separable_sinusoid_sum(t_x, t_y, f, a, d, max_work_elements=4_000)
+    np.testing.assert_allclose(blocked, single, rtol=1e-12, atol=1e-12)
+
+
+def test_single_axis_distortion_large_frame_bounded_memory():
+    # A 512x512 frame with 1000 components previously allocated a (1000, 512, 512)
+    # float64 array (~2.1 GB per intermediate, ~4 GB peak). The separable GEMM
+    # keeps peak allocations well under 100 MiB.
+    import tracemalloc
+
+    time = _pixel_times(1e-6, 5e-4, (512, 512))
+    tracemalloc.start()
+    try:
+        out = _single_axis_distortion(time, 500.0, 1000, seed=0)
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert out.shape == (512, 512)
+    assert np.all(np.isfinite(out))
+    assert peak_bytes < 100 * 1024 * 1024
 
 
 # ---------------------------------------------------------------------------
@@ -126,11 +184,14 @@ def test_make_displacement_field_pure_x_ramp(monkeypatch):
     # displacement_x = a * t: d/d(axis 0) = a * dwell everywhere (exact for a
     # linear ramp), no y displacement -> frame deviation is exactly a * dwell,
     # so the output is scaled to t * rms_power / (235.5 * dwell).
-    time = _pixel_times(DWELL, FLYBACK, SHAPE)
+    fast_time, slow_time = _pixel_times(DWELL, FLYBACK, SHAPE)
+    time = fast_time[:, None] + slow_time[None, :]
     rms_power = 3.0
     # slope 0.5 px/px keeps (1 + gx) - 1 free of float cancellation
     _plant_profiles(monkeypatch, 0.5 / DWELL * time, np.zeros_like(time))
-    dx, dy = _make_displacement_field(time, 500, 1, rms_power=rms_power)
+    dx, dy = _make_displacement_field(
+        (fast_time, slow_time), 500, 1, rms_power=rms_power
+    )
     np.testing.assert_allclose(dx, time * rms_power / (235.5 * DWELL), rtol=1e-12)
     assert np.all(dy == 0)
     frame = np.gradient(dx, axis=0)
@@ -139,10 +200,13 @@ def test_make_displacement_field_pure_x_ramp(monkeypatch):
 
 def test_make_displacement_field_pure_y_ramp(monkeypatch):
     # displacement_y = b * t: d/d(axis 1) = b * line_time everywhere.
-    time = _pixel_times(DWELL, FLYBACK, SHAPE)
+    fast_time, slow_time = _pixel_times(DWELL, FLYBACK, SHAPE)
+    time = fast_time[:, None] + slow_time[None, :]
     rms_power = 3.0
     _plant_profiles(monkeypatch, np.zeros_like(time), 0.5 / LINE_TIME * time)
-    dx, dy = _make_displacement_field(time, 500, 1, rms_power=rms_power)
+    dx, dy = _make_displacement_field(
+        (fast_time, slow_time), 500, 1, rms_power=rms_power
+    )
     assert np.all(dx == 0)
     np.testing.assert_allclose(dy, time * rms_power / (235.5 * LINE_TIME), rtol=1e-12)
     frame = np.gradient(dy, axis=1)
@@ -644,3 +708,19 @@ class TestLazyPoissonNoise:
         np.testing.assert_array_equal(
             _to_cpu_array(lazy.copy()), _to_cpu_array(lazy.copy())
         )
+
+
+def test_scan_noise_keeps_the_units_and_label_of_the_images():
+    # the transform only moves pixels; it used to relabel the values as counts
+    from abtem.measurements import Images
+
+    images = Images(
+        np.random.default_rng(0).random((16, 24)),
+        sampling=0.1,
+        metadata={"label": "intensity", "units": "arb. unit"},
+    )
+    transform = ScanNoiseTransform(1.0, 1e-6, 1e-4, num_components=10)
+
+    for source in (images, images.ensure_lazy()):
+        result = transform.apply(source).compute()
+        assert result.metadata == {"label": "intensity", "units": "arb. unit"}
