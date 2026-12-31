@@ -81,7 +81,7 @@ def fake_gpaw(monkeypatch):
     monkeypatch.setattr(
         gpaw_module,
         "get_core_correction_interpolators",
-        lambda setups, D_asp, Q_aL, rcgauss: [core],
+        lambda setups, D_asp, Q_aL, rcgauss, **kwargs: [core],
     )
     # A path is read with gpaw.io.Reader; stand in for that one call.
     monkeypatch.setattr(

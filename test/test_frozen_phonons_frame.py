@@ -771,7 +771,7 @@ class _GPAWStub:
 
         monkeypatch.setattr(gpaw_module, "GPAW", object)
         monkeypatch.setattr(
-            gpaw_module, "get_core_correction_interpolators", lambda *args: []
+            gpaw_module, "get_core_correction_interpolators", lambda *args, **kwargs: []
         )
         monkeypatch.setattr(gpaw_module, "_generate_slices", generate_slices)
         self.calculator_class = Calculator

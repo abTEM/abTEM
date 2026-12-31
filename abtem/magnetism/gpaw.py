@@ -29,7 +29,7 @@ from abtem.magnetism.utils import bohr_magneton, vacuum_permeability
 from abtem.potentials.charge_density import curl_fourier, integrate_gradient_fourier
 from abtem.potentials.gpaw import _GPAW_LOCK, GPAWPotential
 from abtem.potentials.iam import PotentialArray, _default_box, _FieldBuilder
-from abtem.slicing import _integrate_planes, is_number
+from abtem.slicing import _fourier_slice_integrals, _integrate_planes, is_number
 
 
 def _calculate_non_periodic_magnetic_vector_potential():
@@ -207,43 +207,6 @@ def _real_space_slicing(
             f"{depth:.6g} Å; the nearest are {tuple(float(n * dz) for n in planes)}."
         )
     return tuple(float(n * dz) for n in planes), tuple(int(n) for n in planes)
-
-
-def _fourier_slice_integrals(
-    array: np.ndarray, slice_limits: list[tuple[float, float]], depth: float
-) -> np.ndarray:
-    """
-    The integrals of `array` along its last axis between each pair of
-    `slice_limits` [Å], stacked along a new first axis.
-
-    The last axis holds evenly spaced samples of a field that is periodic over
-    `depth`, the first at height 0. The field between the samples is their
-    band-limited (trigonometric) interpolant, whose integral over a slice is exact
-    in Fourier space for any slice limits. The Nyquist term of an even number of
-    samples is taken as a cosine, as for a real field.
-    """
-    n = array.shape[-1]
-    q = (2 * np.pi * np.arange(n // 2 + 1) / depth)[:, None]
-    a, b = (np.array(limits, dtype=float) for limits in zip(*slice_limits))
-
-    # The field is real, so the half spectrum of `rfft` holds it: the term of each
-    # positive frequency stands for itself and its conjugate at the negative one,
-    # twice its real part. The zero frequency and the Nyquist term of an even
-    # number of samples stand for themselves.
-    weights = np.empty((len(q), len(a)), dtype=complex)
-    weights[0] = b - a
-    weights[1:] = (np.exp(1j * q[1:] * b) - np.exp(1j * q[1:] * a)) / (1j * q[1:])
-    weights[1:] *= 2
-    if n % 2 == 0:
-        q_nyquist = q[-1]
-        weights[-1] = (np.sin(q_nyquist * b) - np.sin(q_nyquist * a)) / q_nyquist
-    weights /= n
-
-    # One component at a time, so that only one of their spectra is held at once.
-    integrals = np.empty(array.shape[:-1] + (len(a),))
-    for component in np.ndindex(array.shape[:-3]):
-        integrals[component] = (np.fft.rfft(array[component], axis=-1) @ weights).real
-    return np.moveaxis(integrals, -1, 0)
 
 
 def _is_skewed(cell) -> bool:

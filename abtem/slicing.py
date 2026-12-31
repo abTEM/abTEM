@@ -1036,3 +1036,40 @@ def _integrate_planes(array, start: float, stop: float):
     if last > first + 1:
         summed = summed + _sum_planes(array, first + 1, last)
     return summed
+
+
+def _fourier_slice_integrals(
+    array: np.ndarray, slice_limits: list[tuple[float, float]], depth: float
+) -> np.ndarray:
+    """
+    The integrals of `array` along its last axis between each pair of
+    `slice_limits` [Å], stacked along a new first axis.
+
+    The last axis holds evenly spaced samples of a field that is periodic over
+    `depth`, the first at height 0. The field between the samples is their
+    band-limited (trigonometric) interpolant, whose integral over a slice is exact
+    in Fourier space for any slice limits. The Nyquist term of an even number of
+    samples is taken as a cosine, as for a real field.
+    """
+    n = array.shape[-1]
+    q = (2 * np.pi * np.arange(n // 2 + 1) / depth)[:, None]
+    a, b = (np.array(limits, dtype=float) for limits in zip(*slice_limits))
+
+    # The field is real, so the half spectrum of `rfft` holds it: the term of each
+    # positive frequency stands for itself and its conjugate at the negative one,
+    # twice its real part. The zero frequency and the Nyquist term of an even
+    # number of samples stand for themselves.
+    weights = np.empty((len(q), len(a)), dtype=complex)
+    weights[0] = b - a
+    weights[1:] = (np.exp(1j * q[1:] * b) - np.exp(1j * q[1:] * a)) / (1j * q[1:])
+    weights[1:] *= 2
+    if n % 2 == 0:
+        q_nyquist = q[-1]
+        weights[-1] = (np.sin(q_nyquist * b) - np.sin(q_nyquist * a)) / q_nyquist
+    weights /= n
+
+    # One component at a time, so that only one of their spectra is held at once.
+    integrals = np.empty(array.shape[:-1] + (len(a),))
+    for component in np.ndindex(array.shape[:-3]):
+        integrals[component] = (np.fft.rfft(array[component], axis=-1) @ weights).real
+    return np.moveaxis(integrals, -1, 0)

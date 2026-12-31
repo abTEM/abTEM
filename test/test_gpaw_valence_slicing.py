@@ -383,3 +383,79 @@ def test_gpaw_potential_in_plane_xz_is_that_of_the_calculation_rotated_by_hand(
     assert in_plane.array.shape == rotated.array.shape
     scale = np.abs(rotated.array).max()
     np.testing.assert_allclose(in_plane.array, rotated.array, rtol=0, atol=1e-4 * scale)
+
+
+@needs_gpaw
+def test_thin_slices_of_gpaw_potential_do_not_follow_the_planes(calculator):
+    # The valence potential of `calculator`, on planes DZ apart, in slices of DZ / 8.
+    # As steps, the slices within the heights of one plane would all be equal.
+    # The core corrections are subtracted with a valence potential of zero.
+    from abtem.potentials.gpaw import _DummyGPAW
+
+    dummy = _DummyGPAW.from_gpaw(calculator)
+    nz = dummy.valence_potential.shape[2]
+    kwargs = {"gpts": (16, 16), "slice_thickness": CELL[2] / nz / 8, "device": "cpu"}
+    with abtem.config.set({"precision": "float64"}):
+        full = GPAWPotential(dummy, **kwargs).build(lazy=False).array
+        valence = dummy.valence_potential
+        dummy.valence_potential = np.zeros_like(valence)
+        core = GPAWPotential(dummy, **kwargs).build(lazy=False).array
+    spectrum = np.abs(np.fft.rfft((core - full).mean((1, 2))))
+    # A band-limited potential has nothing above the Nyquist frequency of its planes;
+    # steps repeat its spectrum there.
+    assert spectrum[nz // 2 + 1 :].max() < 1e-8 * spectrum.max()
+    # The two slices that meet at a plane average to nearly its value.
+    profile = (core - full).mean((1, 2)) / (CELL[2] / nz / 8)
+    planes = valence.mean((0, 1))
+    np.testing.assert_allclose(
+        (profile[::8] + profile[7::8][np.arange(nz) - 1]) / 2,
+        planes,
+        rtol=0,
+        atol=0.02 * np.abs(planes).max(),
+    )
+
+
+@needs_gpaw
+def test_exchange_correlation_is_that_of_the_all_electron_density(
+    calculator, double_precision_numpy_fft
+):
+    # GPAW's all-electron density on a grid of about 0.05 A, and its LDA potential,
+    # are the reference for the difference between the potentials with and without
+    # exchange and correlation. The lowest Fourier components in the plane, which the
+    # grid of the reference resolves, are compared.
+    from ase.units import Bohr, Hartree
+    from gpaw.xc import XC
+
+    density = calculator.get_all_electron_density(gridrefinement=4) * Bohr**3
+    density = np.ascontiguousarray(density)[None]
+    reference = np.zeros_like(density)
+    XC("LDA").kernel.calculate(np.zeros_like(density[0]), density.copy(), reference)
+    reference = -reference[0].mean(-1) * Hartree * CELL[2]
+
+    kwargs = {"gpts": (64, 56), "slice_thickness": 0.6, "device": "cpu"}
+    without = GPAWPotential(calculator, **kwargs)
+    with_xc = GPAWPotential(calculator, exchange_correlation=True, **kwargs)
+    result = (with_xc.build(lazy=False).array - without.build(lazy=False).array).sum(0)
+
+    components = [np.fft.fft2(a)[:3, :3] / a.size for a in (result, reference)]
+    assert components[1][0, 0].real > 1.0
+    np.testing.assert_allclose(
+        *components, rtol=0, atol=0.005 * np.abs(components[1]).max()
+    )
+
+
+@needs_gpaw
+def test_exchange_correlation_reaches_the_tasks_of_an_ensemble(calculator):
+    kwargs = {"gpts": (32, 28), "slice_thickness": 1.2, "device": "cpu"}
+    frozen_phonons = abtem.FrozenPhonons(
+        calculator.atoms, num_configs=2, sigmas=0.05, seed=1
+    )
+    potential = GPAWPotential(
+        calculator, exchange_correlation=True, frozen_phonons=frozen_phonons, **kwargs
+    )
+    assert potential.copy().exchange_correlation
+    lazy = potential.build(lazy=True).compute().array
+    np.testing.assert_allclose(lazy, potential.build(lazy=False).array, rtol=1e-5)
+    plain = GPAWPotential(calculator, frozen_phonons=frozen_phonons, **kwargs)
+    # The exchange-correlation potential is attractive everywhere.
+    assert (lazy.sum(1) > plain.build(lazy=False).array.sum(1)).all()
