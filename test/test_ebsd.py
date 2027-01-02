@@ -185,7 +185,7 @@ def featureless(monkeypatch):
     def without_scattering(*args, **kwargs):
         potential, emission = prepare(*args, **kwargs)
         vacuum = abtem.PotentialArray(
-            np.zeros_like(np.asarray(potential.array)),
+            np.zeros((potential.num_slices, *potential.gpts), dtype=np.float32),
             slice_thickness=potential.slice_thickness,
             extent=potential.extent,
         )
@@ -1206,7 +1206,8 @@ class TestEBSD:
         # transforms them: the primitive cell is orthogonalized into copies of
         # its two atoms, each lit as the atom it came from.
         lit = make_ebsd(SILICON, detector, illumination=[1.0, 0.2]).build()
-        potential = abtem.Potential(SILICON, sampling=0.15)
+        # no translation along z, as in the potential `make_ebsd` makes
+        potential = abtem.Potential(SILICON, sampling=0.15, z_shift=0.0)
         source = potential._configuration()[0].arrays[SOURCE_INDEX]
         expected = make_ebsd(
             potential.get_transformed_atoms(),

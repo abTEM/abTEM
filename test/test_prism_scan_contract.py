@@ -381,6 +381,7 @@ def test_lazy_core_loss_prism_scan_with_a_slit_detector_matches_the_eager_scan()
     _assert_matches(list(measured), list(expected))
 
 
+@pytest.mark.usefixtures("normal_transmission_grid")
 @pytest.mark.parametrize("lazy", [False, True])
 @pytest.mark.parametrize("frozen_phonons", [None, False, True])
 @pytest.mark.parametrize("detector", ["pixelated", "flexible"])

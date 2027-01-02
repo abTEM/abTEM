@@ -6,6 +6,7 @@ import itertools
 import warnings
 from functools import reduce
 from itertools import accumulate
+from numbers import Integral
 from operator import mul
 from typing import Generator, Optional, TypeGuard, Union
 
@@ -307,18 +308,15 @@ def _auto_chunks(
 
         j = j % len(autodims)
 
-        current_chunks[autodims[j]] = min(
-            current_chunks[autodims[j]] + 1, shape[autodims[j]]
-        )
+        previous = current_chunks[autodims[j]]
+        current_chunks[autodims[j]] = min(previous + 1, shape[autodims[j]])
 
         total = reduce(mul, current_chunks)
 
         if total > max_elements:
-            current_chunks[autodims[j]] -= 1
-            if current_chunks[autodims[j]] == 0:
-                raise RuntimeError(
-                    "Object cannot be automatically chunked; consider increasing chunk-size parameter!"
-                )
+            # Chunks of one item are the smallest there are, also when they are above
+            # the limit. An axis of length one could not grow in the first place.
+            current_chunks[autodims[j]] = previous
             break
 
         if current_chunks == max_chunks:
@@ -465,6 +463,32 @@ def _effective_free_gpu_memory() -> int | None:
     return min(free_mem + pool.free_bytes(), total_mem - pool.used_bytes())
 
 
+def validate_slice_chunk_size(chunk_size: int | str) -> int | str:
+    """
+    Check the number of potential slices in a chunk: a positive integer, or
+    ``"auto"`` for the size ``estimate_potential_chunk_size`` gives.
+
+    Raises
+    ------
+    ValueError
+        For anything else, a bool and ``"AUTO"`` included.
+    """
+    if isinstance(chunk_size, str) and chunk_size == "auto":
+        return chunk_size
+
+    if (
+        isinstance(chunk_size, Integral)
+        and not isinstance(chunk_size, bool)
+        and chunk_size > 0
+    ):
+        return chunk_size
+
+    raise ValueError(
+        "the number of slices in a chunk must be a positive integer or "
+        f"'auto', got {chunk_size!r}"
+    )
+
+
 def estimate_potential_chunk_size(
     slice_shape: tuple[int, ...],
     device: str = "cpu",
@@ -473,10 +497,12 @@ def estimate_potential_chunk_size(
     """
     Estimate the number of potential slices that fit in the memory budget.
 
-    ``build()`` places the entire slice dimension into a single dask chunk, so
-    the full potential must fit in memory at once. This function calculates how
-    many slices can be held simultaneously when the potential is instead built
-    in smaller chunks via ``generate_chunked_slices()``.
+    This function calculates how many slices can be held simultaneously in one
+    chunk of a potential built in chunks: a dask chunk along the slice axis of a
+    lazy ``build(max_batch="auto")``, and a chunk of ``generate_chunked_slices()``.
+    A lazy multislice joins the chunks of a lazily built potential into one array,
+    as it does a single chunk, so only ``generate_chunked_slices()`` bounds the
+    memory of a multislice.
 
     On GPU the per-slice cost accounts for CuPy memory pool fragmentation —
     the pool may hold large contiguous blocks for live arrays (waves, probes)

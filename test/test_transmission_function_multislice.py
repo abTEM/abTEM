@@ -29,6 +29,8 @@ def _potential(kind, device="cpu"):
         slice_thickness=1.0,
         exit_planes=exit_planes,
         device=device,
+        # that of a built potential is on its grid
+        coarse_grid=True,
     )
     return potential.build(lazy=kind == "lazy")
 

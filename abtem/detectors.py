@@ -4,6 +4,7 @@ types."""
 from __future__ import annotations
 
 import numbers
+import warnings
 from abc import abstractmethod
 from copy import copy
 from functools import lru_cache, partial
@@ -11,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence, Type, TypeV
 
 import numpy as np
 
+from abtem.atoms import _stacklevel_outside_package
 from abtem.core.axes import (
     AxisMetadata,
     EnergyAxis,
@@ -299,6 +301,33 @@ def validate_radial_sensitivity(
     if sensitivity is None or isinstance(sensitivity, RadialSensitivity):
         return sensitivity
     return RadialSensitivity(sensitivity)
+
+
+def _warn_if_beyond_the_cutoff(outer: float, waves: WavesType) -> None:
+    """Warn that a detector up to ``outer`` [mrad] collects nothing beyond the
+    antialias cutoff of ``waves``, which is smallest for the highest of several
+    energies. Diffraction patterns do not know their cutoff."""
+    if not hasattr(waves, "cutoff_frequencies"):
+        return
+    energies = [
+        energy
+        for axis in waves.ensemble_axes_metadata
+        if isinstance(axis, EnergyAxis)
+        for energy in axis.values
+    ]
+    wavelength = energy2wavelength(max(energies)) if energies else waves.wavelength
+    to_angle = wavelength * 1e3
+    cutoff = min(waves.cutoff_frequencies) * to_angle
+    if outer <= cutoff + max(waves.reciprocal_space_sampling) * to_angle:
+        return
+    sampling = min(waves.sampling) * cutoff / outer
+    warnings.warn(
+        f"The outer angle of the detector, {outer:.0f} mrad, is beyond the antialias "
+        f"cutoff of the simulation, {cutoff:.0f} mrad. Electrons scattered further than "
+        "the cutoff are lost, so the signal is too low. A sampling of "
+        f"{sampling:.3f} Å or finer reaches the outer angle.",
+        stacklevel=_stacklevel_outside_package(),
+    )
 
 
 def validate_detectors(
@@ -607,6 +636,7 @@ class _AbstractRadialDetector(BaseDetector):
         """The ``outer`` used to detect ``waves`` [mrad]: the given one, or
         else the antialias cutoff angle of ``waves`` (see `_matched`)."""
         if self._outer_is_explicit:
+            _warn_if_beyond_the_cutoff(self.outer, waves)
             return self.outer
 
         if not self._sizes_outer_per_energy and any(

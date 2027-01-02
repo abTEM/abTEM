@@ -55,7 +55,13 @@ def _slab(atoms, repetitions, vacuum, slice_thickness, gpts):
     n_unit = len(slice_thickness) // repetitions
     thickness = tuple(slice_thickness[:n_unit]) * (repetitions + 2 * vacuum)
     array = (
-        Potential(slab, gpts=gpts, slice_thickness=thickness, projection="finite")
+        Potential(
+            slab,
+            gpts=gpts,
+            slice_thickness=thickness,
+            projection="finite",
+            z_shift=0.0,  # the slab is in the frame of these slices
+        )
         .build(lazy=False)
         .array
     )
@@ -171,8 +177,13 @@ def test_nonuniform_default_slicing_matches_a_slab(zinc_oxide, device):
     array = asnumpy(crystal.build(lazy=False).array)
     # the atoms are sliced as they are without the correction
     np.testing.assert_allclose(crystal.slice_thickness, np.tile(unit_slices, 3))
+    # the unit translates its atoms along z to give every plane a whole slice
     expected = _folded_slab(
-        zinc_oxide * (2, 1, 1), 3, 1, crystal.slice_thickness, crystal.gpts
+        unit.get_transformed_atoms(translate=True) * (2, 1, 1),
+        3,
+        1,
+        crystal.slice_thickness,
+        crystal.gpts,
     )
     np.testing.assert_allclose(array, expected, atol=1e-4 * expected.max())
 
@@ -283,7 +294,11 @@ def test_frozen_phonon_pool_without_displacements_matches_a_slab(silicon):
         crystal = CrystalPotential(unit, (2, 2, 2), seeds=1)
         array = crystal.build(lazy=False).array
     expected = _folded_slab(
-        silicon * (2, 2, 1), 2, 1, crystal.slice_thickness, crystal.gpts
+        unit.get_transformed_atoms(translate=True) * (2, 2, 1),
+        2,
+        1,
+        crystal.slice_thickness,
+        crystal.gpts,
     )
     np.testing.assert_allclose(array[0], expected, atol=1e-4 * expected.max())
 
@@ -310,6 +325,7 @@ def test_frozen_phonon_pool_at_the_surfaces(silicon, device):
     _assert_same(eager[:, 6:-6], plain[:, 6:-6], device)
 
 
+@pytest.mark.usefixtures("normal_transmission_grid")
 def test_surface_correction_moves_the_exit_wave_towards_the_slab(silicon):
     """The diffraction intensity of the crystal, with the correction, is closer to
     that of the slab with vacuum than that of the periodic stack."""

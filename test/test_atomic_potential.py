@@ -805,6 +805,7 @@ class TestInfiniteProjectionUsesRealFFTs:
         )
 
     @devices
+    @pytest.mark.usefixtures("normal_transmission_grid")
     @pytest.mark.parametrize("precision", ["float32", "float64"])
     @pytest.mark.parametrize("gpts", [(64, 64), (64, 48), (63, 64), (64, 63), (45, 45)])
     def test_matches_the_complex_transforms(self, device, precision, gpts, monkeypatch):
@@ -1347,6 +1348,7 @@ class TestGaussianProjectionIntegralsUsable:
             high.get_gaussians("Si", (64, 64), (0.1, 0.1)),
         )
 
+    @pytest.mark.usefixtures("normal_transmission_grid")
     def test_projection_weights_use_the_configured_parametrization(self):
         """Isolates the _integrate_gaussians wiring.
 
@@ -1643,6 +1645,7 @@ class TestGaussianProjectionIntegralsUsable:
             ],
         )
 
+    @pytest.mark.usefixtures("normal_transmission_grid")
     def test_the_parametrization_arrays_are_cached(self):
         """integrate_on_grid runs once per slice per species and recomputed
         both arrays each time -- 46x redundant on a 46-slice cell, and most of

@@ -128,9 +128,11 @@ def _sizeof_array_object(x: Any) -> int:
     where the bytes are, so this covers both.
     """
     total = sys.getsizeof(x)
-    array = getattr(x, "_array", None)
-    if array is not None:
-        total += int(sizeof(array))
+    # a built potential also holds its slices on a finer grid
+    for attr in ("_array", "_finer_array"):
+        array = getattr(x, attr, None)
+        if array is not None:
+            total += int(sizeof(array))
     return total
 
 

@@ -126,6 +126,14 @@ def _close_figures():
 
 
 @pytest.fixture
+def normal_transmission_grid():
+    # For a test that compares a potential with an array made by hand, which has the grid
+    # of the waves only, or that counts what a build calculates on that grid.
+    with config.set({"potential.transmission-oversampling": 1.0}):
+        yield
+
+
+@pytest.fixture
 def float64_config(device):
     # On 'mps' double precision is the emulation of abtem.core._double_float:
     # float64 on the host with the heavy loops on the Metal GPU, at the same

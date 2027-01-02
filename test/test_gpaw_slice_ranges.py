@@ -121,6 +121,18 @@ def test_generate_slices_of_a_range_with_frozen_phonons(calculator):
     )
 
 
+def test_a_lazy_build_in_chunks_equals_the_eager_build(calculator):
+    potential = _potential(calculator, (1, 1, 2))
+    assert len(potential) == 8
+
+    built = potential.build(lazy=True, max_batch=3)
+
+    assert built.array.chunks[0] == (2, 3, 3)
+    np.testing.assert_array_equal(
+        built.compute().array, potential.build(lazy=False).array
+    )
+
+
 def _chunked_potential(calculator, reps):
     # One frozen-phonon configuration without displacement: the multislice needs a
     # configuration count, which a GPAWPotential of a single calculator does not give.
@@ -142,6 +154,7 @@ def _built_array(potential):
 
 # 4 slices in chunks of 2, and 16 in chunks of 3, the last one short. Chunks of
 # one slice are taken by the configuration test below.
+@pytest.mark.usefixtures("normal_transmission_grid")
 @pytest.mark.parametrize("lazy", [False, True])
 def test_chunked_multislice_equals_the_multislice_of_the_built_potential(
     calculator, lazy
@@ -156,6 +169,7 @@ def test_chunked_multislice_equals_the_multislice_of_the_built_potential(
         assert _relative_difference(exit_wave, reference) < 1e-10, (reps, chunk_size)
 
 
+@pytest.mark.usefixtures("normal_transmission_grid")
 @pytest.mark.parametrize("chunk_size", [1, 3])
 def test_chunked_multislice_with_the_chunk_size_configuration(calculator, chunk_size):
     potential = _chunked_potential(calculator, (1, 1, 4))
@@ -173,3 +187,17 @@ def test_a_slice_range_outside_the_potential_raises(calculator):
     for first_slice, last_slice in ((-1, None), (0, len(potential) + 1)):
         with pytest.raises(ValueError, match="slice range"):
             list(potential.generate_slices(first_slice, last_slice))
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_the_built_potential_scatters_as_the_unbuilt_one_on_either_grid(
+    calculator, lazy
+):
+    waves = {}
+    for coarse_grid in (False, True):
+        potential = _potential(calculator, coarse_grid=coarse_grid)
+        built = potential.build(lazy=lazy)
+        assert (built._finer_array is None) == coarse_grid
+        waves[coarse_grid] = _exit_wave(potential, lazy)
+        assert _relative_difference(_exit_wave(built, lazy), waves[coarse_grid]) < 1e-10
+    assert _relative_difference(waves[True], waves[False]) > 1e-4

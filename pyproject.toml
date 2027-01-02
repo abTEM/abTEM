@@ -187,6 +187,8 @@ addopts = "--dist=loadgroup"
 testpaths = ["test"]
 filterwarnings = [
     "error",
+    # The core-loss tests use small cells to be fast; asserted in test_core_loss_physics.py.
+    "ignore:The cell of .* is small for a core loss:UserWarning",
     # Advice on faster grids for Metal; the tests choose their grids for coverage.
     "ignore::abtem.core.fft.SlowFFTSizeWarning",
     "ignore:Overspecified grid, the provided sampling:UserWarning",

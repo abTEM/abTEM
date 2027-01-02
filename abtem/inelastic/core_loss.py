@@ -29,6 +29,7 @@ except ImportError:
 
 
 from abtem.array import ArrayObject
+from abtem.atoms import _stacklevel_outside_package
 from abtem.core import backend
 from abtem.core.axes import AxisMetadata, OrdinalAxis
 from abtem.core.backend import (
@@ -880,6 +881,7 @@ class TransitionPotential(BaseTransitionPotential):
             (len(self._transitions),) + self.gpts, dtype=get_dtype(complex=True)
         )
         k0 = 1 / energy2wavelength(self.energy)
+        decay_length = 0.0
 
         for i, (bound, excited) in enumerate(self._transitions):
             energy_loss = bound.energy - excited.energy
@@ -887,6 +889,7 @@ class TransitionPotential(BaseTransitionPotential):
             kn = 1 / energy2wavelength(self.energy + energy_loss)
 
             kz = k0 - kn
+            decay_length = max(decay_length, 1 / (2 * np.pi * abs(kz)))
 
             kxy, phi = polar_spatial_frequencies(self.gpts, self.sampling)
             k = np.sqrt(kxy**2 + kz**2)
@@ -907,6 +910,17 @@ class TransitionPotential(BaseTransitionPotential):
 
             array[i] *= relativistic_mass_correction(self.energy) / (
                 2 * np.pi**2 * kn * k**2 * energy2sigma(self.energy)
+            )
+
+        if min(self.extent) < 3 * decay_length:
+            warnings.warn(
+                f"The cell of {min(self.extent):.1f} Å is small for a core loss of "
+                f"{abs(energy_loss):.0f} eV of Z = {self.Z}: the transition potential "
+                "reaches beyond it, and that of the periodic images is added. The signal "
+                "comes out too strong, by several times at losses near 100 eV in a "
+                "single unit cell. Repeat the cell to at least "
+                f"{3 * decay_length:.0f} Å along x and y.",
+                stacklevel=_stacklevel_outside_package(),
             )
 
         # In place: `array / np.prod(...)` divides by a float64 numpy scalar,
@@ -1686,6 +1700,16 @@ def _extract_scattering_sites(potential, sites):
             sites = sites.copy()
             _fold_far_outside_faces(sites)
 
+        if explicit:
+            # The potential slices its atoms translated along z by its `z_shift`.
+            # Explicit sites are given in the frame of the atoms before that
+            # translation, the frame of `get_transformed_atoms()` (and of the
+            # equilibrium atoms tiled for a `CrystalPotential`), and move with them.
+            z_shift = getattr(potential, "z_shift", 0.0)
+            if z_shift != 0.0:
+                sites = sites.copy()
+                sites.positions[:, 2] += z_shift
+
         sites = SliceIndexedAtoms(
             sites,
             slice_thickness=potential.slice_thickness,
@@ -1956,12 +1980,7 @@ def _prism_eels_common_setup(
     antialias_aperture = AntialiasAperture()
     propagator = FreeSpacePropagator()
 
-    transmissions = [
-        antialias_aperture.bandlimit(
-            s.transmission_function(energy=energy), in_place=False
-        )
-        for s in potential.generate_slices()
-    ]
+    transmissions = list(potential.generate_transmission_functions(energy))
 
     # Arrives as one graph node shared by every task on this worker, so
     # match on a private view rather than mutating it. See _task_local.
@@ -2110,7 +2129,10 @@ def prism_transition_potential_scan(
     sites : Atoms or SliceIndexedAtoms, optional
         Scattering sites. Auto-extracted from the potential if not given,
         following the same logic as
-        ``transition_potential_multislice_and_detect``.
+        ``transition_potential_multislice_and_detect``. Atoms are given in the
+        frame of the potential's ``get_transformed_atoms()``: the atoms it was made
+        from placed in its box, not translated along z by its ``z_shift``, which the
+        simulation applies to them (for a ``CrystalPotential`` its unit's atoms, tiled).
     inelastic_crop : float or tuple of float, optional
         Real-space side length [Å] of the window on which the transition
         potential ``H_n0`` and the scattered wave are evaluated, following
@@ -2929,7 +2951,11 @@ def prism_transition_potential_scan_beam_basis(
     detectors : BaseDetector or list, optional
         Detectors. Defaults to ``FlexibleAnnularDetector()``.
     sites : Atoms or SliceIndexedAtoms, optional
-        Scattering sites. Auto-extracted from the potential if not given.
+        Scattering sites. Auto-extracted from the potential if not given. Atoms are
+        given in the frame of the potential's ``get_transformed_atoms()``: the atoms
+        it was made from placed in its box, not translated along z by its
+        ``z_shift``, which the simulation applies to them (for a ``CrystalPotential``
+        its unit's atoms, tiled).
     double_channel : bool, optional
         If ``True`` (default), propagate the scattered state to the exit via
         a reverse-multislice ``S2`` before reducing. If ``False``, detect

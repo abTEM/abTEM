@@ -24,6 +24,7 @@ from abtem.transfer import (
     scherzer_defocus,
     soft_aperture,
 )
+from abtem.waves import Probe
 
 ENERGY = 100e3  # eV
 GPTS = (64, 64)
@@ -323,3 +324,32 @@ class TestCTF:
             energy=ENERGY, gpts=(32, 32), sampling=SAMPLING, defocus=defocus, Cs=Cs
         )._evaluate_kernel()
         assert k.shape == (32, 32) and np.all(np.isfinite(k))
+
+
+@pytest.mark.parametrize("cls", [CTF, Aberrations, Probe])
+@pytest.mark.parametrize("name", ["defoccus", "c10", "C_30", "tilts"])
+def test_unknown_parameters_are_refused(cls, name):
+    """They were ignored, so that a misspelt aberration gave a result in focus."""
+    with pytest.raises(TypeError, match=f"'{name}' is neither an aberration"):
+        cls(energy=ENERGY, **{name: 100.0})
+
+
+def test_a_probe_refuses_aberrations_given_twice():
+    with pytest.raises(TypeError, match="defocus. The aberrations are already given"):
+        Probe(energy=ENERGY, aberrations=Aberrations(C30=1e6), defocus=100.0)
+
+
+def test_the_aberrations_of_a_probe_can_be_assigned():
+    """`probe.defocus = 200` made a new attribute that nothing read."""
+    kwargs = dict(energy=ENERGY, semiangle_cutoff=20, gpts=GPTS, extent=15)
+    probe = Probe(**kwargs)
+    probe.defocus = 200.0
+    probe.C30 = 1e6
+    probe.astigmatism = 30.0
+    assert probe.aberrations.C10 == -200.0
+    assert (probe.C10, probe.Cs, probe.C12) == (-200.0, 1e6, 30.0)
+
+    expected = Probe(defocus=200.0, C30=1e6, C12=30.0, **kwargs)
+    np.testing.assert_array_equal(
+        probe.build(lazy=False).array, expected.build(lazy=False).array
+    )

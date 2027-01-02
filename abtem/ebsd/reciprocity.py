@@ -64,7 +64,11 @@ from abtem.ebsd.measurements import SphericalPattern
 from abtem.ebsd.sampling import AntialiasLossWarning, _warn_if_undersampled
 from abtem.measurements import DiffractionPatterns
 from abtem.multislice import FreeSpacePropagator, conventional_multislice_step
-from abtem.potentials.iam import BasePotential, validate_potential
+from abtem.potentials.iam import (
+    BasePotential,
+    _evaluate_shared_transmission_functions,
+    validate_potential,
+)
 from abtem.waves import Waves
 
 __all__ = ["EBSD", "AntialiasLossWarning"]
@@ -314,8 +318,10 @@ def _prepare(
     energy: float,
     illumination: Optional[np.ndarray],
     device: str,
+    backscatter_energies: Sequence[float],
 ) -> tuple[BasePotential, EmissionSlices]:
-    """One configuration's built potential and its emitting atoms."""
+    """One configuration's potential, holding what the propagation of every block of
+    directions needs of it, and its emitting atoms."""
     emission = EmissionSlices(
         configuration_atoms(configuration),
         configuration.slice_thickness,
@@ -325,7 +331,12 @@ def _prepare(
         illumination=illumination,
         device=device,
     )
-    return configuration.build(lazy=False), emission
+    if configuration._evaluates_finer_grid():
+        energies = tuple(float(e) for e in backscatter_energies)
+        return _evaluate_shared_transmission_functions(
+            configuration, energies
+        ), emission
+    return configuration._on_own_grid().build(lazy=False), emission
 
 
 def _potential_configurations(
@@ -764,7 +775,13 @@ class EBSD(CopyMixin, EqualityMixin):
         )
         try:
             for configuration, configuration_weight in configurations:
-                prepared = _prepare(configuration, energy, illumination, self._device)
+                prepared = _prepare(
+                    configuration,
+                    energy,
+                    illumination,
+                    self._device,
+                    backscatter_energies,
+                )
                 for i in range(n_energies):
                     for start, stop in blocks:
                         block = self._propagate_block(
@@ -841,7 +858,11 @@ class EBSD(CopyMixin, EqualityMixin):
         array = None
         for configuration, configuration_weight in configurations:
             prepared = dask.delayed(_prepare, pure=True, nout=2)(
-                configuration, energy, self._illumination, self._device
+                configuration,
+                energy,
+                self._illumination,
+                self._device,
+                backscatter_energies,
             )
 
             rows = []
@@ -925,15 +946,13 @@ class EBSD(CopyMixin, EqualityMixin):
         propagator = _EnvelopePropagator(wave_vectors)
         antialias_aperture = AntialiasAperture()
 
-        for index, potential_slice in enumerate(potential.generate_slices()):
+        for index, transmission in enumerate(
+            potential.generate_transmission_functions(backscatter_energy)
+        ):
             if remaining[index] < tolerance:
                 break
 
-            potential_slice = potential_slice.copy_to_device(self._device)
-            transmission = antialias_aperture.bandlimit(
-                potential_slice.transmission_function(energy=backscatter_energy),
-                in_place=True,
-            )
+            transmission = transmission.copy_to_device(self._device)
 
             # read before the step, at the plane the slice's atoms are placed on
             weight = float(weights[index])

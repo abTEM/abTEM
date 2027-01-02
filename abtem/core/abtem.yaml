@@ -128,6 +128,13 @@ potential:
   # nor `num_slices`; each atomic plane lies inside its own slice (except a plane on
   # a cell face, which the face cuts), and no slice is thicker than this.
   slice-thickness: 1.0
+  # How much finer than the waves' grid the grid is that the transmission functions of
+  # the Fourier multislice are evaluated on, from 1 (the grid of the waves). Near a
+  # heavy nucleus frequencies of the potential beyond the waves' grid change the
+  # transmission function inside the antialiasing aperture. A built potential holds its
+  # slices on this grid too, which takes four times the memory. Potentials made with
+  # `coarse_grid=True`, and the real-space multislice, use the grid of the waves.
+  transmission-oversampling: 1.75
 bloch:
   # How Bloch waves compute the beam amplitudes from the structure matrix.
   #   'eigh'  its eigendecomposition

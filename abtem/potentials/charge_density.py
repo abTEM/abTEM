@@ -155,7 +155,7 @@ def _superpose_deltas(positions, array, scale=1):
 
 
 def _add_point_charges_real_space(array, atoms):
-    pixel_volume = np.prod(np.diag(atoms.cell)) / np.prod(array.shape)
+    pixel_volume = atoms.cell.volume / np.prod(array.shape)
 
     inverse_cell = np.linalg.inv(np.array(atoms.cell))
     positions = np.dot(atoms.positions, inverse_cell)
@@ -201,7 +201,7 @@ def add_point_charges_fourier(
     density : numpy.ndarray
         3D charge density with added nuclear charges in reciprocal space.
     """
-    pixel_volume = np.prod(np.diag(atoms.cell)) / np.prod(array.shape)
+    pixel_volume = atoms.cell.volume / np.prod(array.shape)
 
     kx, ky, kz = _spatial_frequencies(array.shape, atoms.cell)
 
@@ -244,7 +244,10 @@ def _interpolate_between_cells(
 
 
 def _interpolate_slice(array, cell, gpts, sampling, a, b):
-    dz_charge = cell[2, 2] / array.shape[2]
+    # the smallest spacing along z of the points of the charge density; any of the
+    # lattice vectors can be the one with a component along z
+    dz_charge = np.abs(np.array(cell)[:, 2]) / array.shape
+    dz_charge = dz_charge[dz_charge > 1e-6].min()
     nz = max(safe_ceiling_int((b - a) / dz_charge), 2)
     slice_shape = gpts + (nz,)
 
@@ -344,6 +347,8 @@ class ChargeDensityPotential(_PotentialBuilder):
         `z`-height of the cell. The slice thickness may be given as a sequence of values
         for each slice, in which case an error will be thrown if the sum of slice
         thicknesses is not equal to the height of the atoms.
+        The atoms are not translated along z: to use the slices of a `Potential`,
+        make it with ``z_shift=0.0``.
     exit_planes : int or tuple of int, optional
         The `exit_planes` argument can be used to calculate thickness series.
         Providing `exit_planes` as a tuple of int indicates that the tuple contains the
@@ -389,6 +394,10 @@ class ChargeDensityPotential(_PotentialBuilder):
     device : str, optional
         The device used for calculating the potential. The default is determined by the
         user configuration file.
+    coarse_grid : bool, optional
+        If True, the transmission functions are evaluated on the grid of the potential.
+        If False (default), they are evaluated on a finer grid, which the built
+        potential also holds (see :class:`~abtem.potentials.iam.Potential`).
     """
 
     _supports_box_and_origin = False
@@ -407,7 +416,10 @@ class ChargeDensityPotential(_PotentialBuilder):
         exit_planes: int = None,
         repetitions: Tuple[int, int, int] = (1, 1, 1),
         device: str = None,
+        coarse_grid: bool = False,
     ):
+        self._coarse_grid = bool(coarse_grid)
+
         if hasattr(atoms, "randomize"):
             self._frozen_phonons = atoms
         elif isinstance(atoms, Atoms):
@@ -608,6 +620,7 @@ class ChargeDensityPotential(_PotentialBuilder):
             sampling=self.sampling,
             parametrization=ewald_parametrization,
             slice_thickness=self.slice_thickness,
+            z_shift=0.0,  # the charge density is not translated
             projection="finite",
             plane=self.plane,
             box=self.box,
@@ -659,6 +672,7 @@ class ChargeDensityPotential(_PotentialBuilder):
                 sampling=self.sampling,
                 parametrization=ewald_parametrization,
                 slice_thickness=self.slice_thickness,
+                z_shift=0.0,
                 projection="finite",
                 plane=self.plane,
                 box=self.box,
@@ -668,6 +682,10 @@ class ChargeDensityPotential(_PotentialBuilder):
             )
         else:
             ewald_potential = self._get_ewald_potential()
+
+        ewald_potential._integrator = self._finer_grid_integrator(
+            ewald_potential._integrator
+        )
 
         for slic in _generate_slices(
             array, ewald_potential, first_slice=first_slice, last_slice=last_slice

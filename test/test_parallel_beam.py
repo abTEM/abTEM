@@ -29,7 +29,7 @@ def potential():
 
 
 def _haadf(probe, potential, scan):
-    detector = abtem.AnnularDetector(70, 220)
+    detector = abtem.AnnularDetector(70, 160)
     measurement = probe.scan(potential, scan=scan, detectors=detector)
     return measurement.compute().array
 

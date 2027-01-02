@@ -44,6 +44,7 @@ from abtem.inelastic.phonons import (
     FrozenPhonons,
     _safe_read_atoms,
 )
+from abtem.integrals import FinerGridIntegrator
 from abtem.parametrizations import LobatoParametrization
 from abtem.potentials.charge_density import _interpolate_slice
 from abtem.potentials.iam import Potential, PotentialArray, _PotentialBuilder
@@ -382,6 +383,7 @@ def _generate_slices(
     last_slice=None,
     device=None,
     repetitions=(1, 1, 1),
+    coarse_gpts=None,
 ):
     # `atoms` is the calculator's atoms or whole copies of them one after another
     # (`atoms * repetitions`), so atom i of every copy, atoms[i::n], takes the core
@@ -398,9 +400,15 @@ def _generate_slices(
                 atoms=atoms[i::n],
                 parametrization=parametrization,
                 slice_thickness=slice_thickness,
+                z_shift=0.0,  # the valence potential is not translated
                 projection="finite",
                 plane=plane,
                 device=device,
+            )
+        if coarse_gpts is not None:
+            # `gpts` is the finer grid of the transmission functions
+            potential._integrator = FinerGridIntegrator(
+                potential._integrator, coarse_gpts
             )
         potentials.append(potential)
 
@@ -491,6 +499,8 @@ class GPAWPotential(_PotentialBuilder):
         thickness into the `z`-height of supercell. The slice thickness may be given as
         a sequence of values for each slice, in which case an error will be thrown if
         the sum of slice thicknesses is not equal to the height of the atoms.
+        The atoms are not translated along z: to use the slices of a `Potential`,
+        make it with ``z_shift=0.0``.
     exit_planes : int or tuple of int, optional
         The `exit_planes` argument can be used to calculate thickness series.
         Providing `exit_planes` as a tuple of int indicates that the tuple contains the
@@ -553,9 +563,15 @@ class GPAWPotential(_PotentialBuilder):
     device : str, optional
         The device used for calculating the potential, 'cpu' or 'gpu'. The default is
         determined by the user configuration file.
+    coarse_grid : bool, optional
+        If True, the transmission functions are evaluated on the grid of the potential.
+        If False (default), they are evaluated on a finer grid, which the built
+        potential also holds (see :class:`~abtem.potentials.iam.Potential`).
     """
 
     _supports_box_and_origin = False
+    # the calculator is read and its density processed for both
+    _builds_grids_together = True
 
     def __init__(
         self,
@@ -572,7 +588,10 @@ class GPAWPotential(_PotentialBuilder):
         repetitions: Tuple[int, int, int] = (1, 1, 1),
         gridrefinement: int = 4,
         device: str = None,
+        coarse_grid: bool = False,
     ):
+        self._coarse_grid = bool(coarse_grid)
+
         if GPAW is None:
             raise RuntimeError(
                 "This functionality of abTEM requires GPAW, see https://wiki.fysik.dtu.dk/gpaw/."
@@ -743,6 +762,7 @@ class GPAWPotential(_PotentialBuilder):
             last_slice=last_slice,
             device=self.device,
             repetitions=self.repetitions,
+            coarse_gpts=self._coarse_gpts,
         ):
             yield slic
         # for slic in _generate_slices(

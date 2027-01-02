@@ -736,7 +736,7 @@ class VectorPotentialArray(BaseVectorPotential, FieldArray):
 
         e_over_hbar = units._e / (units._hplanck / (2 * np.pi)) * 1e-10
         unit_conversion = e_over_hbar / energy2sigma(energy) * 1e-10
-        adjusted_potential = potential_array.copy()
+        adjusted_potential = potential_array._on_own_grid().copy()
         adjusted_potential.array[:] -= self.array[:, 2] * unit_conversion
         return adjusted_potential
 
@@ -745,9 +745,10 @@ class MagneticField(_FieldBuilderFromAtoms, BaseMagneticField):
     """
     The magnetic field of a set of atoms in the independent atom model.
 
-    `gpts`, `sampling`, `slice_thickness`, `num_slices` and `commensurate` choose
-    the grid and the slices as for `abtem.Potential`, so a `Potential` given the
-    same atoms and the same arguments has the same grid and slices.
+    `gpts`, `sampling`, `slice_thickness`, `num_slices`, `commensurate` and
+    `z_shift` choose the grid, the slices and the translation of the atoms along z as
+    for `abtem.Potential`, so a `Potential` given the same atoms and the same
+    arguments has the same grid, slices and translation.
     """
 
     _exclude_from_copy = ("parametrization",)
@@ -769,6 +770,7 @@ class MagneticField(_FieldBuilderFromAtoms, BaseMagneticField):
         device: Optional[str] = None,
         num_slices: Optional[int] = None,
         commensurate: bool = True,
+        z_shift: Optional[float] = None,
     ):
         if integrator is None:
             integrator = QuasiDipoleMagneticFieldProjections(
@@ -790,6 +792,7 @@ class MagneticField(_FieldBuilderFromAtoms, BaseMagneticField):
             integrator=integrator,
             num_slices=num_slices,
             commensurate=commensurate,
+            z_shift=z_shift,
         )
 
 
@@ -797,9 +800,10 @@ class VectorPotential(_FieldBuilderFromAtoms, BaseVectorPotential):
     """
     The magnetic vector potential of a set of atoms in the independent atom model.
 
-    `gpts`, `sampling`, `slice_thickness`, `num_slices` and `commensurate` choose
-    the grid and the slices as for `abtem.Potential`, so a `Potential` given the
-    same atoms and the same arguments has the same grid and slices.
+    `gpts`, `sampling`, `slice_thickness`, `num_slices`, `commensurate` and
+    `z_shift` choose the grid, the slices and the translation of the atoms along z as
+    for `abtem.Potential`, so a `Potential` given the same atoms and the same
+    arguments has the same grid, slices and translation.
     """
 
     _exclude_from_copy = ("parametrization",)
@@ -821,6 +825,7 @@ class VectorPotential(_FieldBuilderFromAtoms, BaseVectorPotential):
         device: Optional[str] = None,
         num_slices: Optional[int] = None,
         commensurate: bool = True,
+        z_shift: Optional[float] = None,
     ):
         if integrator is None:
             integrator = QuasiDipoleVectorPotentialProjections(
@@ -842,4 +847,5 @@ class VectorPotential(_FieldBuilderFromAtoms, BaseVectorPotential):
             integrator=integrator,
             num_slices=num_slices,
             commensurate=commensurate,
+            z_shift=z_shift,
         )

@@ -32,6 +32,13 @@ from abtem.core.grid import (
 )
 from abtem.core.utils import CopyMixin, EqualityMixin, get_dtype
 from abtem.parametrizations import PengParametrization, validate_parametrization
+from abtem.potentials.finer_grid import (
+    TAPER_START,
+    host_irfft2,
+    host_rfft2,
+    pad_half_spectrum,
+    taper,
+)
 
 if cp is not None:
     from abtem.core._cuda import (
@@ -279,6 +286,18 @@ class FieldIntegrator(EqualityMixin, CopyMixin, metaclass=ABCMeta):
             The device used for calculating the potential, 'cpu' or 'gpu'. The default
             is determined by the user configuration file.
         """
+
+    def _integrate_on_finer_grid(
+        self, atoms: Atoms, a: float, b: float, gpts, sampling, finer, device: str
+    ):
+        """The integrals on the grid `finer` over the extent of `gpts`, for the
+        transmission functions of the multislice: a half spectrum (the layout of
+        ``rfft2``) and a real-space field that add up to them, either of which may be
+        None. An integrator that can do it with less work overrides this."""
+        finer_sampling = tuple(d * n / m for d, n, m in zip(sampling, gpts, finer))
+        return None, self.integrate_on_grid(
+            atoms, a=a, b=b, gpts=finer, sampling=finer_sampling, device=device
+        )
 
     @property
     def periodic(self) -> bool:
@@ -782,6 +801,10 @@ def superpose_deltas(
 # `delta_spectrum` spreads each atom with, by the precision. Its error up to
 # `_KERNEL_ACCURATE_UP_TO` is below 1e-6 in single and 1e-12 in double precision.
 _SPREADING_KERNELS = {"float32": (10, 2.0), "float64": (18, 2.0625)}
+# The same for the finer grid of the transmission functions, whose potential reaches
+# nearly to its Nyquist frequency: an error of the transmission function below 1e-4 in
+# single and 1e-5 in double precision.
+_FINER_GRID_KERNELS = {"float32": (12, 1.75), "float64": (16, 1.6)}
 # fraction of the Nyquist frequency of each axis
 _KERNEL_ACCURATE_UP_TO = 2 / 3
 # Atoms spread at once, which bounds the memory of their weights
@@ -835,12 +858,15 @@ def _spread_delta_spectrum(
     gpts: tuple[int, int],
     weights: Optional[np.ndarray],
     xp,
+    finer_grid: bool = False,
 ) -> np.ndarray:
     """`delta_spectrum` by spreading the atoms over a few pixels each with a smooth
-    kernel, transforming, and dividing by the transform of the kernel."""
+    kernel, transforming, and dividing by the transform of the kernel. On a finer grid
+    `ScatteringFactorProjectionIntegrals._finer_factor` holds that division."""
     n, m = gpts
     fp_dtype = get_dtype(complex=False)
-    width, shape = _SPREADING_KERNELS[np.dtype(fp_dtype).name]
+    kernels = _FINER_GRID_KERNELS if finer_grid else _SPREADING_KERNELS
+    width, shape = kernels[np.dtype(fp_dtype).name]
     beta = shape * width
 
     # A GPU adds the kernels in no fixed order, and floating-point numbers then round
@@ -891,6 +917,9 @@ def _spread_delta_spectrum(
         grid = (flat.astype(fp_dtype) / scale).reshape((n, m))
     else:
         grid = xp.asarray(grid)
+
+    if finer_grid:
+        return host_rfft2(grid) if xp is np else half_spectrum(grid)
 
     kx = _kernel_fourier_transform(n, n, width, beta)
     ky = _kernel_fourier_transform(m, m // 2 + 1, width, beta)
@@ -1043,6 +1072,23 @@ def _cached_band_limit(cache, gpts, spectrum) -> np.ndarray:
     return window
 
 
+@lru_cache(maxsize=2)
+def _finer_grid_window(gpts, sampling, kernel: tuple[int, float]):
+    """The squared frequencies of the finer grid `gpts` up to its Nyquist frequencies,
+    and what each scattering factor is multiplied by there: the taper of the grid, over
+    the area of a pixel and the transform of the spreading `kernel` (its width and
+    shape). Both are even along the two axes, so this is one quadrant of the grid."""
+    n, m = gpts
+    i, j = np.arange(n // 2 + 1), np.arange(m // 2 + 1)
+    k2 = (i[:, None] / (n * sampling[0])) ** 2 + (j[None] / (m * sampling[1])) ** 2
+    fraction = np.hypot(2 * i[:, None] / n, 2 * j[None] / m)
+    window = taper(fraction, TAPER_START) / np.prod(sampling)
+    width, shape = kernel
+    window /= _kernel_fourier_transform(n, n // 2 + 1, width, shape * width)[:, None]
+    window /= _kernel_fourier_transform(m, m // 2 + 1, width, shape * width)[None]
+    return k2, window
+
+
 class ScatteringFactorProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
     """
     A FieldIntegrator calculating infinite projections of radial potential
@@ -1065,12 +1111,13 @@ class ScatteringFactorProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
     doi:10.1016/j.ultramic.2015.07.005.
     """
 
-    _cache_attributes = ("_scattering_factors", "_band_limits")
+    _cache_attributes = ("_scattering_factors", "_band_limits", "_finer_factors")
 
     def __init__(self, parametrization: str | Parametrization = "lobato"):
         self._parametrization = validate_parametrization(parametrization)
         # See _DeviceArrayCache for why this is not a functools.lru_cache.
         self._scattering_factors = _DeviceArrayCache()
+        self._finer_factors = _DeviceArrayCache()
         self._band_limits = _DeviceArrayCache()
         super().__init__(periodic=True, finite=False)
 
@@ -1193,6 +1240,53 @@ class ScatteringFactorProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
 
         return spectrum
 
+    def _finer_factor(self, symbol: str, gpts, sampling, xp, like) -> np.ndarray:
+        """The scattering factor over the area of a pixel on the half spectrum of the
+        finer grid `gpts`, tapered to zero at its Nyquist frequency, and divided by the
+        transform of the kernel that spreads the atoms."""
+        key = (
+            symbol,
+            tuple(gpts),
+            tuple(sampling),
+            _device_cache_key(like, like),
+            _precision_key(),
+        )
+        factor = self._finer_factors.get(key)
+        if factor is None:
+            fp_dtype = get_dtype(complex=False)
+            kernel = _FINER_GRID_KERNELS[np.dtype(fp_dtype).name]
+            k2, window = _finer_grid_window(tuple(gpts), tuple(sampling), kernel)
+            quadrant = self.parametrization.projected_scattering_factor(symbol)(k2)
+            quadrant = quadrant * window
+            sigma = self.parametrization.sigmas.get(symbol, 0.0)
+            if sigma:
+                quadrant *= _displacement_window(k2, sigma)
+            quadrant = xp.asarray(quadrant, dtype=fp_dtype)
+            rows = np.arange(gpts[0])
+            factor = quadrant[xp.asarray(np.minimum(rows, gpts[0] - rows))]
+            self._finer_factors.put(key, factor)
+        return factor
+
+    def _integrate_on_finer_grid(
+        self, atoms: Atoms, a: float, b: float, gpts, sampling, finer, device: str
+    ):
+        if len(atoms) == 0:
+            return None, None
+        xp = get_array_module(device)
+        finer_sampling = tuple(d * n / m for d, n, m in zip(sampling, gpts, finer))
+        spectrum = None
+        for number in np.unique(atoms.numbers):
+            positions = atoms.positions[atoms.numbers == number, :2] / finer_sampling
+            deltas = _spread_delta_spectrum(positions, finer, None, xp, True)
+            deltas *= self._finer_factor(
+                chemical_symbols[number], finer, finer_sampling, xp, like=deltas
+            )
+            if spectrum is None:
+                spectrum = deltas
+            else:
+                spectrum += deltas
+        return spectrum, None
+
     def _integrate_on_grid_emulated(self, atoms: Atoms, gpts, sampling) -> np.ndarray:
         """The same projection as :meth:`integrate_on_grid` on the host, with the
         inverse transform run in emulated double precision on the Metal GPU. The
@@ -1282,6 +1376,8 @@ _interpolation_pool: Optional[ThreadPoolExecutor] = None
 # count is reduced so the buffers stay below this size, degrading gracefully
 # to the serial kernel.
 _INTERPOLATION_BUFFER_BUDGET = 256 * 1024**2
+# A single thread interpolates fewer pixels than this for each pixel of the grid.
+_MIN_PIXELS_PER_BUFFER_PIXEL = 2
 
 
 def _interpolation_threads() -> int:
@@ -1330,6 +1426,9 @@ def _threaded_interpolate_radial_functions(
         len(positions),
         max(int(_INTERPOLATION_BUFFER_BUDGET // max(array.nbytes, 1)), 1),
     )
+    if int(np.sum(disk_counts)) < _MIN_PIXELS_PER_BUFFER_PIXEL * array.size:
+        # filling and adding the buffers would take longer than the interpolation
+        num_chunks = 1
 
     if num_chunks <= 1:
         interpolate_radial_functions(
@@ -1624,7 +1723,7 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         25 times this factor. Default is 2.
     """
 
-    _cache_attributes = ("_tables", "_sorted_disks", "_device_arrays")
+    _cache_attributes = ("_tables", "_sorted_disks", "_device_arrays", "_corrections")
 
     def __init__(
         self,
@@ -1646,6 +1745,8 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
         # reusing one integrator across a sampling sweep served the first
         # sampling's table and built a potential ~54 % wrong.
         self._tables = _DeviceArrayCache()
+        # the integrators of `_integrate_on_finer_grid`, by the grids
+        self._corrections = _DeviceArrayCache(maxsize=4)
         # Host-side sorted disk, keyed by (symbol, sampling) -- correct, but
         # previously unbounded, so a sampling sweep accumulated it without
         # limit while its device-resident twin below was capped.
@@ -1800,6 +1901,40 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
             )
 
         return table
+
+    def _integrate_on_finer_grid(
+        self, atoms: Atoms, a: float, b: float, gpts, sampling, finer, device: str
+    ):
+        """The integrals on the grid `gpts`, interpolated to the finer one by Fourier
+        transforms, and the frequencies beyond it from a small disk around each atom."""
+        xp = get_array_module(device)
+        if float(config.get("antialias.cutoff")) >= 1.0:
+            # nothing is tapered, so the grid is not free of its Nyquist frequency
+            return super()._integrate_on_finer_grid(
+                atoms, a, b, gpts, sampling, finer, device
+            )
+        if len(atoms) == 0:
+            return None, None
+
+        coarse = self.integrate_on_grid(atoms, a, b, gpts, sampling, device)
+        spectrum = host_rfft2(coarse) if xp is np else half_spectrum(coarse)
+        spectrum = pad_half_spectrum(spectrum, gpts, finer, xp)
+
+        key = (tuple(gpts), tuple(sampling), tuple(finer))
+        correction = self._corrections.get(key)
+        if correction is None:
+            correction = self._corrections.put(
+                key, _FinerGridCorrection(self, sampling)
+            )
+        z = atoms.positions[:, 2]
+        reach = _CORRECTION_RADIUS * max(sampling)
+        near = atoms[(z > a - reach) & (z < b + reach)]
+        if len(near) == 0:
+            return spectrum, None
+        finer_sampling = tuple(d * n / m for d, n, m in zip(sampling, gpts, finer))
+        return spectrum, correction.integrate_on_grid(
+            near, a, b, finer, finer_sampling, device
+        )
 
     def integrate_on_grid(
         self,
@@ -2010,3 +2145,124 @@ class QuadratureProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
                 )
 
         return array
+
+
+# The radius [pixels of the waves' grid] within which an atom has frequencies beyond the
+# grid's: 0.6 Å at 0.05 Å sampling. The transmission function is then within 3e-4 of the
+# one from the potential interpolated on the whole finer grid.
+_CORRECTION_RADIUS = 12.0
+# The potential within this radius [Å] of the nucleus makes the correction: cut off
+# smoothly from half of it, what is beyond holds no frequency that the grid does not.
+_CORRECTION_CUTOFF = 2.0
+# The order of the quadrature along z between two limits of the table, which are close
+# together this near to the nucleus.
+_CORRECTION_ORDER = 6
+
+
+@lru_cache(maxsize=4)
+def _gauss_legendre(order: int) -> tuple[np.ndarray, np.ndarray]:
+    return np.polynomial.legendre.leggauss(order)
+
+
+
+class _FinerGridCorrection(QuadratureProjectionIntegrals):
+    """What `integrator` leaves out on the grid of sampling `sampling` and a finer grid
+    holds: the integrals between the band limits of the two grids.
+
+    The frequencies beyond a grid come from close to the nucleus, in the plane and along
+    z, so this is interpolated in a small disk around each atom near the slice.
+    """
+
+    def __init__(self, integrator: QuadratureProjectionIntegrals, sampling):
+        super().__init__(
+            parametrization=integrator.parametrization,
+            cutoff_tolerance=integrator.cutoff_tolerance,
+            inner_cutoff_factor=integrator._inner_cutoff_factor,
+            taper=integrator._taper,
+            integration_step=integrator.integration_step,
+            quad_order=integrator._quad_order,
+        )
+        self._coarse_sampling = tuple(sampling)
+
+    def _calculate_integral_table(self, symbol, sampling) -> ProjectionIntegralTable:
+        radius = min(
+            _CORRECTION_RADIUS * max(self._coarse_sampling), self.cutoff(symbol)
+        )
+        cutoff = min(max(_CORRECTION_CUTOFF, 2 * radius), self.cutoff(symbol))
+        k_max = 0.5 / max(sampling)
+        k_coarse = 0.5 / max(self._coarse_sampling)
+        k_start = min(float(config.get("antialias.cutoff")), 1.0) * k_coarse
+
+        x, w = _gauss_legendre(max(400, int(8 * k_max * cutoff)))
+        x, w = (x + 1) / 2, w / 2
+        rho, rho_weights = cutoff * x**2, 2 * cutoff * x * w
+        limits = self._integral_limits(self.cutoff(symbol))
+        # beyond these the integrals of what is corrected no longer change
+        limits = limits[np.abs(limits) <= cutoff]
+        values = _integrals_along_z(
+            self.parametrization.potential(symbol), rho, limits, _CORRECTION_ORDER
+        )
+        values *= self._taper_values(rho, cutoff, 0.5)[:, None]
+
+        x, w = _gauss_legendre(max(400, int(7 * k_max * cutoff)))
+        k = k_start + (k_max - k_start) * (x + 1) / 2
+        k_weights = (k_max - k_start) * w / 2
+        window = taper(k / k_max, TAPER_START)
+        window -= taper(k / k_coarse, k_start / k_coarse)
+        window *= _displacement_window(
+            k**2, self.parametrization.sigmas.get(symbol, 0.0)
+        )
+
+        inner = min(sampling) / (25 * self._inner_cutoff_factor)
+        count = int(np.ceil(np.log(radius / inner) / (_RADIAL_STEP / 2))) + 1
+        radial_gpts = np.geomspace(inner, radius, count)
+        forward = 2 * np.pi * j0(2 * np.pi * np.outer(k, rho)) * (rho * rho_weights)
+        backward = 2 * np.pi * j0(2 * np.pi * np.outer(radial_gpts, k))
+        backward *= k * k_weights * window
+        table = backward @ (forward @ values)
+        table *= self._taper_values(radial_gpts, radius, 0.8)[:, None]
+        return ProjectionIntegralTable(radial_gpts, limits, table.T)
+
+
+class FinerGridIntegrator(FieldIntegrator):
+    """`integrator` on the finer grid that the transmission functions of a potential
+    with `gpts` grid points are evaluated on: `integrate_on_grid` gives what
+    `_integrate_on_finer_grid` does, as one real-space field."""
+
+    def __init__(self, integrator: FieldIntegrator, gpts: tuple[int, int]):
+        self._integrator = integrator
+        self._gpts = tuple(gpts)
+        super().__init__(periodic=integrator.periodic, finite=integrator.finite)
+
+    @property
+    def parametrization(self):
+        return self._integrator.parametrization  # type: ignore[attr-defined]
+
+    def cutoff(self, symbol: str) -> float:
+        return self._integrator.cutoff(symbol)
+
+    def integrate_on_grid(
+        self,
+        atoms: Atoms,
+        a: float,
+        b: float,
+        gpts: tuple[int, int],
+        sampling: tuple[float, float],
+        device: str = "cpu",
+    ) -> np.ndarray:
+        coarse_sampling = tuple(
+            d * m / n for d, m, n in zip(sampling, gpts, self._gpts)
+        )
+        spectrum, field = self._integrator._integrate_on_finer_grid(
+            atoms, a, b, self._gpts, coarse_sampling, tuple(gpts), device
+        )
+        if spectrum is None:
+            if field is None:
+                xp = get_array_module(device)
+                return xp.zeros(gpts, dtype=get_dtype(complex=False))
+            return field
+        if isinstance(spectrum, np.ndarray):
+            array = host_irfft2(spectrum, gpts)
+        else:
+            array = real_from_half_spectrum(spectrum, gpts)
+        return array if field is None else array + field

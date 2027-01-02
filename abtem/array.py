@@ -7,7 +7,9 @@ import importlib
 import json
 import numbers
 import operator
+import os
 import warnings
+import zipfile
 from abc import ABCMeta, abstractmethod
 from contextlib import contextmanager, nullcontext
 from functools import partial
@@ -34,6 +36,7 @@ from dask.diagnostics import Profiler, ProgressBar, ResourceProfiler
 from tqdm.dask import TqdmCallback
 
 from abtem._version import __version__
+from abtem.atoms import _stacklevel_outside_package
 from abtem.core import backend, config
 from abtem.core.axes import (
     AxesMetadataList,
@@ -484,6 +487,35 @@ def _safe_zarr_chunks(
     return tuple(chunks)
 
 
+def _check_zarr_target(url: str, overwrite: bool) -> None:
+    """Refuse to replace anything that is not a zarr store, and warn when one is
+    replaced that the caller did not ask to overwrite. Checked before the arrays are
+    computed."""
+    if not os.path.exists(url) or (os.path.isdir(url) and not os.listdir(url)):
+        return
+
+    markers = ("zarr.json", ".zgroup", ".zarray")
+    if os.path.isdir(url):
+        names = os.listdir(url)
+    elif zipfile.is_zipfile(url):
+        with zipfile.ZipFile(url) as file:
+            names = file.namelist()
+    else:
+        names = []
+
+    if not any(marker in names for marker in markers):
+        raise FileExistsError(
+            f"'{url}' exists and is not a zarr store, so it is not replaced. Give the "
+            "location of a new file or an empty directory."
+        )
+    if not overwrite:
+        warnings.warn(
+            f"The zarr store '{url}' exists and is replaced. Give overwrite=True to "
+            "replace it without this warning; a later version will raise an error.",
+            stacklevel=_stacklevel_outside_package(),
+        )
+
+
 class ComputableList(list):
     """A list with methods for conveniently computing its items."""
 
@@ -500,7 +532,7 @@ class ComputableList(list):
 
         Parameters
         ----------
-        url : str
+        url : str or path
             Location of the data. For Zarr 3 zip stores, use a .zip extension.
             For directory stores, use .zarr extension or a directory path.
         compute : bool
@@ -511,8 +543,9 @@ class ComputableList(list):
             synchronous GPU scheduler apply only to ``compute=True``. On GPU,
             prefer ``compute=True`` or compute the result before saving.
         overwrite : bool
-            If given array already exists, overwrite=False will cause an error, where
-            overwrite=True will replace the existing data.
+            If True, an existing zarr store at `url` is replaced. If False (default), it
+            is replaced with a warning, which will become an error. Any other existing
+            file, or directory that is not empty, always raises a `FileExistsError`.
         progress_bar : bool
             Display a progress bar in the terminal or notebook during computation. The
             progress bar is only displayed with a local scheduler.
@@ -522,8 +555,6 @@ class ComputableList(list):
         kwargs :
             Keyword arguments passed to `dask.array.to_zarr`.
         """
-        import os
-
         import zarr
 
         # Validate compression level
@@ -574,16 +605,19 @@ class ComputableList(list):
             else:
                 return obj
 
+        url = os.fspath(url)
+        _check_zarr_target(url, overwrite)
+
         # Determine if this is a zip file
         is_zip = url.endswith(".zip")
 
         arrays_to_write = []
         metadata_list = []
-        base_dims_by_index = {}
+        base_dims_by_name = {}
 
         for i, has_array in enumerate(self):
             has_array = has_array.ensure_lazy()
-            array = has_array.copy_to_device("cpu").array
+            arrays = has_array.copy_to_device("cpu")._arrays
 
             metadata_dict = has_array._metadata_to_dict()
 
@@ -595,9 +629,11 @@ class ComputableList(list):
 
             metadata_dict = encode_types(metadata_dict)
 
-            arrays_to_write.append((i, array))
+            # the second, if any, is that of a built potential on its finer grid
+            for name, array in zip((f"array{i}", f"finer_array{i}"), arrays):
+                arrays_to_write.append((name, array))
+                base_dims_by_name[name] = has_array._base_dims
             metadata_list.append({f"metadata{i}": metadata_dict})
-            base_dims_by_index[i] = has_array._base_dims
 
         if is_zip:
             # Use ZipStore for .zip files
@@ -628,14 +664,14 @@ class ComputableList(list):
                             for key, value in metadata_dict.items():
                                 root.attrs[key] = _json_safe(value)
 
-                        for i, computed_array in computed_arrays:
+                        for name, computed_array in computed_arrays:
                             root.create_array(
-                                name=f"array{i}",
+                                name=name,
                                 data=asnumpy(computed_array),
                                 chunks=_safe_zarr_chunks(
                                     computed_array.shape,
                                     computed_array.dtype.itemsize,
-                                    n_fixed_trailing_axes=base_dims_by_index[i],
+                                    n_fixed_trailing_axes=base_dims_by_name[name],
                                 ),
                                 overwrite=True,
                                 compressors=compressors,
@@ -681,14 +717,14 @@ class ComputableList(list):
                         for key, value in metadata_dict.items():
                             root.attrs[key] = _json_safe(value)
 
-                    for i, computed_array in computed_arrays:
+                    for name, computed_array in computed_arrays:
                         root.create_array(
-                            name=f"array{i}",
+                            name=name,
                             data=asnumpy(computed_array),
                             chunks=_safe_zarr_chunks(
                                 computed_array.shape,
                                 computed_array.dtype.itemsize,
-                                n_fixed_trailing_axes=base_dims_by_index[i],
+                                n_fixed_trailing_axes=base_dims_by_name[name],
                             ),
                             overwrite=True,
                         )
@@ -712,7 +748,8 @@ class ComputableList(list):
             # workers, which must then hold the configuration of this call.
             _push_config_to_active_client()
             delayed_arrays = [
-                (i, dask.delayed(array.compute)()) for i, array in arrays_to_write
+                (name, dask.delayed(array.compute)())
+                for name, array in arrays_to_write
             ]
             return dask.delayed(write_func)(
                 delayed_arrays, url, metadata_list, overwrite
@@ -749,7 +786,7 @@ class ComputableList(list):
             arrays = dask.compute(arrays, **kwargs)[0]
 
         output = write_func(
-            [(i, array) for (i, _), array in zip(arrays_to_write, arrays)],
+            [(name, array) for (name, _), array in zip(arrays_to_write, arrays)],
             url,
             metadata_list,
             overwrite,
@@ -1123,7 +1160,12 @@ def _compute(
     elif is_mps:
         kwargs = _resolve_mps_scheduler(kwargs)
 
-    arrays = [wrapper.array for wrapper in array_objects]
+    # not every object computed here is an `ArrayObject`
+    groups = [
+        getattr(wrapper, "_arrays", None) or (wrapper.array,)
+        for wrapper in array_objects
+    ]
+    arrays = [array for group in groups for array in group]
     with _nested_compute_guard(kwargs), _keep_annotations_guard(
         arrays, kwargs
     ), _compute_context(
@@ -1131,8 +1173,13 @@ def _compute(
     ) as (_, profiler, resource_profiler):
         arrays = dask.compute(arrays, **kwargs)[0]
 
-    for array, wrapper in zip(arrays, array_objects):
-        wrapper._replace_array(array)
+    computed = iter(arrays)
+    for wrapper, group in zip(array_objects, groups):
+        results = tuple(next(computed) for _ in group)
+        if hasattr(wrapper, "_replace_arrays"):
+            wrapper._replace_arrays(results)
+        else:
+            wrapper._replace_array(results[0])
 
     profilers = tuple(p for p in (profiler, resource_profiler) if p is not None)
 
@@ -1475,6 +1522,16 @@ class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
         here. A subclass that derives state from the array in `__init__` overrides
         this to derive it again from the new array."""
         self._array = array
+
+    @property
+    def _arrays(self) -> tuple:
+        """The arrays that `compute` computes together: the array, and any other that a
+        subclass holds."""
+        return (self.array,)
+
+    def _replace_arrays(self, arrays: tuple):
+        """Replace the `_arrays` in place by what they were computed to."""
+        self._replace_array(arrays[0])
 
     @property
     def _lazy_array(self) -> da.core.Array:
@@ -2272,8 +2329,9 @@ class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
         compute : bool
             If true compute immediately; return dask.delayed.Delayed otherwise.
         overwrite : bool
-            If given array already exists, overwrite=False will cause an error, where
-            overwrite=True will replace the existing data.
+            If True, an existing zarr store at `url` is replaced. If False (default), it
+            is replaced with a warning, which will become an error. Any other existing
+            file, or directory that is not empty, always raises a `FileExistsError`.
         kwargs :
             Keyword arguments passed to `dask.array.to_zarr`.
         """
@@ -3068,7 +3126,7 @@ def from_zarr(url: str, chunks: Optional[Chunks] = None):
 
     Parameters
     ----------
-    url : str
+    url : str or path
         Location of the data. A URL can include a protocol specifier like s3:// for
         remote data. For Zarr 3 zip stores, this should be a path to a .zip file.
     chunks :  tuple of ints or tuples of ints
@@ -3094,6 +3152,7 @@ def from_zarr(url: str, chunks: Optional[Chunks] = None):
             return obj
 
     # --- Open store ---
+    url = os.fspath(url)
     is_zip = url.endswith(".zip")
 
     if is_zip:
@@ -3182,6 +3241,11 @@ def _from_zarr_canonical(root, chunks, decode_types, url):
             kwargs["metadata"] = metadata
 
             obj = cls(**kwargs)
+
+        if f"finer_array{i}" in root:
+            obj._set_finer_array(
+                da.from_array(root[f"finer_array{i}"], chunks=obj._finer_chunks())
+            )
 
         imported.append(obj)
 

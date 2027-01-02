@@ -1334,24 +1334,34 @@ def test_double_channel_shares_the_transmissions_of_shared_slices(monkeypatch):
     """A crystal without frozen phonons yields one slice object for every
     z-repetition of a unit slice, and the driver builds one transmission
     function for each of them."""
+    from abtem.potentials.finer_grid import FinerGridTransmission
     from abtem.potentials.iam import PotentialArray
 
     atoms = ase.build.bulk("Si", cubic=True)
     unit = abtem.Potential(atoms, gpts=(16, 16), num_slices=2)
     crystal = abtem.CrystalPotential(unit, repetitions=(2, 2, 5))
+    assert len(crystal) == 10
 
     calls = []
-    transmission_function = PotentialArray.transmission_function
 
-    def counting(self, *args, **kwargs):
-        calls.append(1)
-        return transmission_function(self, *args, **kwargs)
+    def count(cls, name):
+        method = getattr(cls, name)
 
-    monkeypatch.setattr(PotentialArray, "transmission_function", counting)
+        def counting(self, *args, **kwargs):
+            calls.append(1)
+            return method(self, *args, **kwargs)
+
+        monkeypatch.setattr(cls, name, counting)
+
+    count(FinerGridTransmission, "frequencies")
     _double_channel_scan(crystal)
-
-    assert len(crystal) == 10
     assert len(calls) == len(unit) == 2
+
+    calls.clear()
+    count(PotentialArray, "transmission_function")
+    with abtem.config.set({"potential.transmission-oversampling": 1.0}):
+        _double_channel_scan(crystal)
+    assert len(calls) == len(unit)
 
 
 @pytest.mark.skipif("gpaw" not in sys.modules, reason="requires gpaw")
