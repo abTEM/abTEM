@@ -576,7 +576,9 @@ class StructureFactor(BaseStructureFactor, CopyMixin):
         self._occupancy = validate_per_atom_property(atoms, occupancy)
 
         if centering == "auto":
-            centering = auto_detect_centering(atoms)
+            centering = auto_detect_centering(
+                atoms, thermal_sigma=thermal_sigma, occupancy=occupancy
+            )
 
         self._centering = centering
 

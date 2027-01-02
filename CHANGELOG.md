@@ -169,6 +169,62 @@ Bugfixes:
   GPU 1 and `0` on GPU 0; `1` raised a `TypeError` and `0` was ignored, spanning every GPU. `false` no longer spans
   every GPU either: it reaches dask-cuda's own error about `CUDA_VISIBLE_DEVICES`
   ([PR #734](https://github.com/abTEM/abTEM/pull/734))
+- `max_batch` of a lazy `Potential.build()` (and of the builds of `CrystalPotential`, `ChargeDensityPotential`,
+  `GPAWPotential`, `MagneticField` and `VectorPotential`) sets the size of a dask chunk along the slice axis; it
+  had no effect, and the whole slice range was always one chunk. An integer gives at most that many slices per
+  chunk, and `"auto"` as many as the memory budget or `potential.slice-chunk-size` allows for the members of one
+  chunk. The default `None` keeps one chunk, as before. Each chunk repeats the setup of the potential for its
+  members, so small chunks cost build time, and a lazy multislice joins the chunks of a lazily built potential into
+  one array, as it does a single chunk, so chunking saves no memory there. A `max_batch` of any build (an eager one
+  too), a `chunk_size` of any `generate_chunked_slices` and a `potential_chunk_size` of a multislice (that of a
+  phase-scrambled crystal too, which does not read it) that is not a positive integer or `"auto"` raises a
+  `ValueError` naming it at the call, not at the first slice or at `compute()`, where these failed with a `ZeroDivisionError`, `AssertionError` or `TypeError`, a bool was taken as 1, and a
+  build ignored them; `max_batch` also accepts `None` ([PR #745](https://github.com/abTEM/abTEM/pull/745))
+- `Potential`, `MagneticField` and `VectorPotential` no longer cut the plane on the entrance face of a periodic crystal ([#741](https://github.com/abTEM/abTEM/issues/741)). With the default commensurate slicing, a first atomic plane less than half a slice step below the face (every ASE `bulk(...)` crystal has one at z = 0) got a half slice, so it acted half a plane spacing from the next plane instead of a whole one, and under frozen phonons the atoms displaced out of the cell were wrapped into the empty slice at the exit and acted a whole cell too deep. On Si [001] this was +4.7 % / +1.3 % in a 47–84 mrad annular signal with the infinite projection (against 0.025 Å slicing of the atoms), and −32 % / −34 % with the finite projection (against 0.025 Å slicing of the atoms moved by `d / 2` or `d / 4`), at 2 Å / 1 Å slices; now −0.4 % / −0.3 % and +0.2 % / −0.3 %. The potential now translates its placed atoms along z, and wraps them, by the rule of `abtem.slicing.commensurate_slicing`: planes on a lattice go to the middle of a base step of the first lattice step (so the crystal keeps its termination), at least 0.5 Å from the faces where the lattice allows it, which fine slicing needs for frozen phonons (with two base steps per lattice step and `d` below 2 Å, e.g. Si at the default 1 Å, the most there is is `d / 4`, 0.34 Å); other planes are moved the least that puts the first half a slice and 0.5 Å from the face, or midway in a gap across the face that is narrower than that allows. `potential.z_shift` is the translation, and a new `z_shift` argument of `Potential`, `MagneticField` and `VectorPotential` sets it (`z_shift=0.0`, a given slicing, `num_slices` and `commensurate=False` give the slicing of 1.1, bit for bit). A box cut out of the crystal with `periodic=False` is not translated where that would move a plane out of it. The `slice_thickness` of a potential now goes with its `z_shift`: a potential of other atoms made with the same slices needs both, and a finite projection or frozen phonons given such thicknesses alone give a warning (also when the same thicknesses were written by hand; `z_shift=0.0` accepts them), as the slice limits then cut through the atomic planes (40–140 mrad signal of Si [001] 25 % too low at 2 Å slices with the finite projection). `GPAWPotential` and `ChargeDensityPotential` do not translate their atoms: for the same slices, make the `Potential` with `z_shift=0.0`. `potential.atoms`, the atoms given and `get_transformed_atoms()` keep the frame of 1.1 (untranslated); `get_transformed_atoms(translate=True)` and `to_atoms_ensemble()` are the atoms as sliced, translated. Explicit core-loss `sites` are given in the frame of `get_transformed_atoms()` (for a `CrystalPotential` its unit's atoms, tiled) and the simulation translates them by `z_shift`, so `sites=unit.get_transformed_atoms() * repetitions` is right as it was, also for a built potential, which keeps its `z_shift` through slicing, tiling and files; a configuration of `to_atoms_ensemble()` is in the translated frame and is not a valid explicit site list (use `sites=None`, which takes each configuration's own). **Results change** for crystals with a plane near a face, which is every `bulk(...)` crystal, and for a monolayer (moved to the middle of a slice): the exit wave differs from 1.1 by a free-space propagation of `z_shift`; against the depth the crystal was built at it acts `s / 2 − z_shift` early (`s` the base step), which is at most a base step where the nearest centre has the clearance (nothing for a plane on the face at slices of 1 Å and coarser), and up to 0.5 Å plus two base steps where it does not (a plane on the face of Si acts 0.45 Å late at 0.5 and 0.25 Å, one and two base steps). Compare with Bloch waves, or another code, of the crystal translated by `potential.z_shift`: with a plane on the face, the finite projection used to divide its potential between the entrance and the exit (the beam intensities of a 40 Å thick test crystal differ by 2 %). `num_slices` can drop by one (so `exit_planes` indices map to other depths), and thin-crystal HAADF changes more than the error above (+17 % for six cells of Si, mostly a correction: against the same slab in vacuum the old slicing was −10 %). `abtem.slicing.commensurate_slicing` returns the slices and the translation; `commensurate_slice_thickness` is unchanged.
+- A frozen-phonon `CrystalPotential` no longer puts atoms on the faces of its unit together from pieces of
+  different configurations. Such atoms, as in every `ase.build.bulk` crystal, were blurred, and the ADF signal of
+  their columns was too high: for Si [001] 2.9 times at 60–120 mrad, for SrTiO3 2.7 times at 80–135 mrad, for Au
+  1.5 times at 80–135 mrad, with displacements of 0.08 Å. Planes on the slice limits of the unit were also left out
+  or doubled, 20–30 % more ADF signal. The configurations are now joined in the widest gap between the atoms along
+  each axis, and the signal agrees with that of the same atoms in one `Potential`. A `UserWarning` is given when
+  there is no such gap. Results of 1.0.10 to 1.1.0 with a mosaic of frozen phonons should be recalculated;
+  `Potential(FrozenPhonons(atoms * repetitions, ...))` was right
+- The automatic cropping window of C-PRISM (`SMatrix(upsample=True)`) is widened for the aberrations of the `ctf` of
+  a scan or reduction. It held only the probe in focus and cut off a defocused or aberrated one: at 200 kV and
+  22 mrad the ADF signal was 23 % too low at a defocus of −600 Å and 80 % at 1000 Å, where it is now within 0.1 %.
+  Such scans take longer and more memory; a given `window_gpts` is used as before
+- A CTF with a larger `semiangle_cutoff` than the S-matrix it reduces raises a `ValueError`. The S-matrix holds no
+  plane waves beyond its own cutoff, so the results were those of the smaller aperture (for 25 mrad on a 20 mrad
+  S-matrix, bright field 37 % too high and HAADF 10 % too low)
+- `SMatrixArray.multislice` raises a `ValueError` for an S-matrix that was downsampled when it was built, as it is by
+  default; the electrons scattered beyond the smaller grid were lost, 15 % of the signal at 40–70 mrad. Build it
+  with `downsample=False` to propagate it through another potential
+- `CTF`, `Aberrations`, `SpatialEnvelope` and `Probe` raise a `TypeError` for a keyword or aberration symbol they do
+  not know, and `Probe` for aberrations as keywords next to an `Aberrations` object. They were ignored, so a
+  misspelt `defocus`, or `Probe(focal_spread=80)`, gave the result without it
+- The aberrations of a `Probe` can be assigned, as in `probe.defocus = 200`; this had no effect
+- A detector whose `outer` angle is beyond the antialias cutoff of the simulation gives a `UserWarning`. The
+  electrons scattered beyond the cutoff are lost, so the signal is too low: 71 % for copper at 70–170 mrad and a
+  sampling of 0.1 Å. An outer angle beyond the grid already raised
+- The core-loss transition potentials give a `UserWarning` in a cell smaller than their range, three times the decay
+  length ħv/ΔE. The potentials of the periodic images of an atom are added to its own, and the signal is too strong:
+  for Si L2,3 at 200 kV 7 to 9 times in one unit cell (5.4 Å), 2.5 times at 10.9 Å and 1.5 times at 16.3 Å; for
+  losses above 450 eV less than 10 % at 10 Å. Repeat the cell laterally
+- The automatic `centering` of `BlochWaves` and `StructureFactor` distinguishes atoms of different occupancy and
+  thermal displacement. Superlattice reflections of a partly ordered alloy were dropped: for 77 Å of Pt3Co at
+  200 kV the direct beam was 0.78 of the incident one instead of 0.44. `centering="P"` was right
+- `to_zarr` raises a `FileExistsError` for an existing file or non-empty directory that is not a zarr store; it
+  deleted everything in such a directory, although `overwrite` was not given. Replacing an existing zarr store
+  without `overwrite=True` gives a `UserWarning`, and will raise in a later version. `to_zarr` and `from_zarr`
+  take path objects
+- A lazy `Probe` at one position, or other wave with one value along each ensemble axis, can be larger than
+  `dask.chunk-size`: 4096 × 4096 points raised "Object cannot be automatically chunked"
+- Bloch-wave diffraction patterns of several energies and several thicknesses can be plotted, and their members
+  cropped and indexed; they raised an error
+- `ChargeDensityPotential` and `GPAWPotential` work with the primitive cells of `ase.build.bulk` for fcc and diamond
+  crystals, which raised an `OverflowError`
+- `fft: mkl` works with mkl_fft 2.1 and later, where every transform raised a `TypeError`
+- Double-channel core loss of a tilt series works with slices of different thickness; it raised a `ValueError`
 
 ## 1.1.0
 

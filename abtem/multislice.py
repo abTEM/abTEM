@@ -18,7 +18,12 @@ from abtem.antialias import AntialiasAperture, antialias_aperture
 from abtem.core import config
 from abtem.core.axes import AxisMetadata
 from abtem.core.backend import emulates_float64, get_array_module
-from abtem.core.chunks import Chunks, ValidatedChunks, validate_chunks
+from abtem.core.chunks import (
+    Chunks,
+    ValidatedChunks,
+    validate_chunks,
+    validate_slice_chunk_size,
+)
 from abtem.core.complex import abs2, complex_exponential
 from abtem.core.diagnostics import TqdmWrapper
 from abtem.core.energy import energy2wavelength
@@ -333,6 +338,7 @@ class FreeSpacePropagator:
             waves.base_tilt,
             waves._valid_energy,
             waves.device,
+            order,
         )
 
         tilt_axes_metadata = _get_tilt_axes(waves)
@@ -342,7 +348,13 @@ class FreeSpacePropagator:
         if key == self._key:
             return self._array
 
-        self._array = self._calculate_array(waves, thickness, order=order)
+        array = self._calculate_array(waves, thickness, order=order)
+        # Leading axes of length one would add an axis to other waves with the same
+        # tilts and fewer ensemble axes, which get this array from the cache.
+        while len(array.shape) > 2 and array.shape[0] == 1:
+            array = array[0]
+
+        self._array = array
         self._key = key
 
         return self._array
@@ -1045,9 +1057,8 @@ def multislice_and_detect(
     The potential is consumed in chunks of contiguous slices. For an unbuilt
     :class:`.Potential`, each chunk is eagerly computed into memory, the wave
     functions are propagated through those slices, and the chunk is discarded
-    before the next one is built. This keeps peak memory bounded — previously,
-    ``build()`` placed the entire slice dimension into a single dask chunk, so
-    the full potential had to fit in memory (or VRAM) at once.
+    before the next one is built. This keeps peak memory bounded: the full
+    potential does not have to fit in memory (or VRAM) at once.
 
     On GPU, where dask uses a synchronous scheduler and the full dask chunk is
     materialized at once, this chunking is critical for simulations whose
@@ -1055,7 +1066,10 @@ def multislice_and_detect(
 
     When the potential is already a pre-built :class:`.PotentialArray` (eager or
     dask-backed), the chunks are views into the existing array and the memory
-    savings only apply if an unbuilt :class:`.Potential` is passed instead.
+    savings only apply if an unbuilt :class:`.Potential` is passed instead. A lazy
+    multislice joins the dask chunks of a lazily built :class:`.PotentialArray` into
+    one array, as it does a single chunk, so building it with ``max_batch`` saves no
+    memory there.
 
     Parameters
     ----------
@@ -1083,6 +1097,10 @@ def multislice_and_detect(
         during propagation. ``"auto"`` (default) selects based on the configured
         memory budget (``dask.chunk-size`` / ``dask.chunk-size-gpu``). Can also
         be set globally via the ``potential.slice-chunk-size`` configuration key.
+        The ``multislice`` and ``scan`` methods refuse anything but a positive
+        integer or ``"auto"`` with a ValueError when they are called, for a
+        phase-scrambled crystal as well, which does not read it. Called directly,
+        this function refuses it when the potential's chunks are made.
 
     """
     waves = waves.ensure_real_space()
@@ -1410,6 +1428,12 @@ def transition_potential_multislice_and_detect(
     algorithm: FourierMultislice or RealSpaceMultislice, optional
         Algorithm used for multislice operator (default is FourierMultislice()). A
         RealSpaceMultislice must have ``expansion_scope="propagator"``.
+    sites : Atoms or SliceIndexedAtoms, optional
+        Scattering sites. Auto-extracted from the potential if not given. Atoms are
+        given in the frame of the potential's ``get_transformed_atoms()``: the atoms
+        it was made from placed in its box, not translated along z by its
+        ``z_shift``, which the simulation applies to them (for a
+        ``CrystalPotential`` its unit's atoms, tiled).
 
     Returns
     -------
@@ -1864,6 +1888,9 @@ class MultisliceTransform(WavesTransform[BaseMeasurements]):
     ):
         if multislice_func is None:
             multislice_func = multislice_and_detect
+
+        if "potential_chunk_size" in multislice_func_kwargs:
+            validate_slice_chunk_size(multislice_func_kwargs["potential_chunk_size"])
 
         potential = validate_potential(potential)
         # refused here as well as in the drivers, so that a lazy run fails when it

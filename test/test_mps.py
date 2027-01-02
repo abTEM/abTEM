@@ -234,7 +234,7 @@ def test_stem_scan_matches_cpu(atoms):
         potential = abtem.Potential(atoms, gpts=128, device=device)
         probe = abtem.Probe(energy=100e3, semiangle_cutoff=20, device=device)
         scan = abtem.GridScan(start=(0, 0), end=(2.7, 2.7), gpts=(3, 3))
-        detector = abtem.AnnularDetector(inner=50, outer=150)
+        detector = abtem.AnnularDetector(inner=50, outer=140)
         arrays.append(
             asnumpy(probe.scan(potential, scan=scan, detectors=detector).array)
         )
@@ -778,7 +778,7 @@ def test_per_object_device_keeps_the_metal_scheduler(atoms, monkeypatch):
         probe = abtem.Probe(energy=100e3, semiangle_cutoff=20, device="mps")
         scan = abtem.GridScan(start=(0, 0), end=(2.7, 2.7), gpts=(2, 2))
         result = probe.scan(
-            potential, scan=scan, detectors=abtem.AnnularDetector(50, 150)
+            potential, scan=scan, detectors=abtem.AnnularDetector(50, 140)
         )
 
         assert result.device == "mps"

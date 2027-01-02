@@ -611,7 +611,9 @@ def _mkl_fft_dispatch(
         _raise_fft_lib_not_present("mkl_fft")
 
     with threadpool_limits(limits=config.get("mkl.threads")):
-        return getattr(mkl_fft, func_name)(x, overwrite_x=overwrite_x, **kwargs)
+        # `overwrite_x` only allows the input to be overwritten; mkl_fft does not take
+        # it since version 2.1.
+        return getattr(mkl_fft, func_name)(x, **kwargs)
 
 
 def _fftw_dispatch(

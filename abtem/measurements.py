@@ -6986,7 +6986,7 @@ class IndexedDiffractionPatterns(BaseMeasurements):
 
         if len(reciprocal_lattice_vectors.shape) <= len(array.shape):
             reciprocal_lattice_vectors = reciprocal_lattice_vectors[
-                (None,) * (len(reciprocal_lattice_vectors.shape) - len(array.shape) + 1)
+                (None,) * (len(array.shape) - len(reciprocal_lattice_vectors.shape) + 1)
             ]
 
         if not is_broadcastable(

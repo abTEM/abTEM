@@ -14,6 +14,7 @@ the site position or a sign flip of a sub-pixel shift.
 import ast
 import functools
 import sys
+import warnings
 
 import ase
 import numpy as np
@@ -816,3 +817,21 @@ def test_sites_follow_frozen_phonon_displacements_crystal_potential(device):
     np.testing.assert_array_less(
         _periodic_distance(inelastic, displaced, EXTENT), 5e-3
     )
+
+
+def test_a_cell_smaller_than_the_transition_potential_warns():
+    """The dipole part falls off over v / omega, 12 Å for a loss of 116 eV at 200 kV,
+    and the periodic images of an atom are added to it. The signal of the Si L2,3
+    edge was 7 to 9 times too strong in a cell of 5.4 Å."""
+    transitions = SubshellTransitions(Z=14, n=2, l=1, order=1, epsilon=20)
+
+    def build(extent):
+        transitions.get_transition_potentials(
+            extent=extent, gpts=32, energy=200e3
+        ).build()
+
+    with pytest.warns(UserWarning, match="5.4 Å is small for a core loss of .* 36 Å"):
+        build((40, 5.43))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        build(40)

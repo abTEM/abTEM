@@ -3,7 +3,7 @@ import warnings
 import numpy as np
 import pytest
 from ase import Atoms
-from ase.build import graphene
+from ase.build import bulk, graphene
 from utils import float64_devices
 
 import abtem
@@ -49,6 +49,21 @@ def test_build_paths_and_a_4d_density_give_one_potential(
         carbon_atoms, charge_density_3d[None], sampling=0.1
     )
     np.testing.assert_array_equal(four_dimensional.build(lazy=False).array, eager)
+
+
+def test_a_lazy_build_in_chunks_equals_the_eager_build(carbon_atoms, charge_density_3d):
+    """The lazy build splits the 5 slices into chunks of at most 2 along z."""
+    potential = ChargeDensityPotential(
+        carbon_atoms, charge_density_3d, sampling=0.2, slice_thickness=1.0
+    )
+    assert len(potential) == 5
+
+    built = potential.build(lazy=True, max_batch=2)
+
+    assert built.array.chunks[0] == (1, 2, 2)
+    np.testing.assert_array_equal(
+        built.compute().array, potential.build(lazy=False).array
+    )
 
 
 def test_slices_of_any_thickness_add_up_to_the_projected_potential(
@@ -483,3 +498,21 @@ def test_the_built_potential_scatters_as_the_unbuilt_one_on_either_grid(
         waves[coarse_grid] = exit_wave(potential)
         np.testing.assert_allclose(exit_wave(built), waves[coarse_grid], atol=1e-5)
     assert np.abs(waves[True] - waves[False]).max() > 1e-4
+
+
+def test_the_primitive_and_the_cubic_cell_give_one_potential():
+    """The primitive cell of `ase.build.bulk` has zeros on its diagonal, whose product
+    was taken for its volume: every fcc and diamond crystal raised an OverflowError."""
+    arrays = []
+    for cubic, gpts in ((False, 20), (True, 28)):
+        atoms = bulk("Al", cubic=cubic)
+        density = np.full((gpts,) * 3, 13 * len(atoms) / atoms.cell.volume)
+        potential = ChargeDensityPotential(
+            atoms, density, gpts=40, slice_thickness=1.0
+        )
+        np.testing.assert_allclose(potential.box, 4.05)
+        arrays.append(potential.build(lazy=False).array)
+    primitive, conventional = arrays
+    np.testing.assert_allclose(
+        primitive, conventional, rtol=0, atol=1e-5 * conventional.max()
+    )

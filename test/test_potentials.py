@@ -14,12 +14,14 @@ from utils import (
     devices,
     exactly_dividing_lengths,
     float64_devices,
+    from_joins,
     gpu,
     ignore_strain_warning,
     plane_rotation_by_hand,
     rotated_by_hand,
     si_cubic_atoms,
     si_diamond_atoms,
+    to_host_array,
 )
 
 import abtem
@@ -245,9 +247,17 @@ def test_crystal_potential_with_frozen_phonons(
     unit_array = np.asarray(unit.compute().array)
     n_slices, gx, gy = unit_array.shape[-3:]
     unit_configurations = unit_array.reshape((-1, n_slices, gx, gy))
-    crystal_array = np.asarray(crystal_potential.array).reshape(
+    built_array = np.asarray(crystal_potential.array).reshape(
         (-1, n_slices * tile[2], gx * tile[0], gy * tile[1])
     )
+    crystal_array = built_array
+    if is_array_unit and len(unit_configurations) > 1:
+        # the tiles extend from the joins of the mosaic to those of the next tile
+        joins = CrystalPotential(potential_unit, tile)._joins_of_pool(
+            unit_configurations
+        )
+        unit_configurations = from_joins(unit_configurations, joins)
+        crystal_array = from_joins(built_array, joins)
     assert len(crystal_array) == num_frozen_phonons
     unit_totals = unit_configurations.astype(np.float64).sum((1, 2, 3))
     for configuration in crystal_array:
@@ -385,7 +395,7 @@ def test_crystal_potential_frozen_phonons_lateral_disorder(lazy, device):
     reps = (2, 3, 2)  # asymmetric to catch tile-axis-order mistakes
     ug = 32
     fp = abtem.FrozenPhonons(si, num_configs=20, sigmas=0.1, seed=2)
-    unit = Potential(fp, gpts=(ug, ug), num_slices=4, device=device)
+    unit = Potential(fp, gpts=(ug, ug), slice_thickness=2.0, device=device)
     if lazy:
         unit = unit.build(lazy=True)
 
@@ -403,7 +413,7 @@ def test_crystal_potential_frozen_phonons_lateral_disorder(lazy, device):
     # copies (up to float rounding), which fixes the disorder floor to compare
     # against
     fp1 = abtem.FrozenPhonons(si, num_configs=1, sigmas=0.1, seed=2)
-    unit1 = Potential(fp1, gpts=(ug, ug), num_slices=4, device=device)
+    unit1 = Potential(fp1, gpts=(ug, ug), slice_thickness=2.0, device=device)
     if lazy:
         unit1 = unit1.build(lazy=True)
     slic1 = next(CrystalPotential(unit1, repetitions=reps).generate_slices())
@@ -433,7 +443,7 @@ def test_crystal_potential_pool_enlarged_to_avoid_lateral_duplication(device):
     n_tiles = reps[0] * reps[1]
 
     fp = abtem.FrozenPhonons(si, num_configs=6, sigmas=0.1, seed=0)  # pool < tiles
-    unit = Potential(fp, gpts=(ug, ug), num_slices=4, device=device)
+    unit = Potential(fp, gpts=(ug, ug), slice_thickness=2.0, device=device)
     cryst = CrystalPotential(unit, repetitions=reps)
 
     with pytest.warns(UserWarning, match="smaller than the number of lateral"):
@@ -448,7 +458,7 @@ def test_crystal_potential_pool_enlarged_to_avoid_lateral_duplication(device):
 
     # a pool already >= n_tiles is left untouched (no warning)
     fp_big = abtem.FrozenPhonons(si, num_configs=n_tiles, sigmas=0.1, seed=0)
-    unit_big = Potential(fp_big, gpts=(ug, ug), num_slices=4, device=device)
+    unit_big = Potential(fp_big, gpts=(ug, ug), slice_thickness=2.0, device=device)
     with warnings.catch_warnings():
         warnings.filterwarnings("error", category=UserWarning)  # any pool warning would fail here
         big = next(
@@ -479,7 +489,7 @@ def test_crystal_potential_balanced_pool_drawing(device):
     # z-only pool (full-lateral pattern): pool == nz -> every z-rep distinct
     nz = 6
     fp = abtem.FrozenPhonons(si, num_configs=nz, sigmas=0.1, seed=1)
-    unit = Potential(fp, gpts=(ug, ug), num_slices=4, device=device)
+    unit = Potential(fp, gpts=(ug, ug), slice_thickness=2.0, device=device)
     cryst = CrystalPotential(unit, repetitions=(1, 1, nz), seeds=(3,))
     slices = [asnumpy(s.array)[0] for s in cryst.generate_slices()]
     n_sub = len(slices) // nz
@@ -491,7 +501,7 @@ def test_crystal_potential_balanced_pool_drawing(device):
     n_tiles = tile_reps[0] * tile_reps[1]
     total_slots = n_tiles * tile_reps[2]
     fp2 = abtem.FrozenPhonons(si, num_configs=total_slots, sigmas=0.1, seed=1)
-    unit2 = Potential(fp2, gpts=(ug, ug), num_slices=4, device=device)
+    unit2 = Potential(fp2, gpts=(ug, ug), slice_thickness=2.0, device=device)
     cryst2 = CrystalPotential(unit2, repetitions=tile_reps, seeds=(3,))
     slices2 = [asnumpy(s.array)[0] for s in cryst2.generate_slices()]
     slots = set()
@@ -504,12 +514,14 @@ def test_crystal_potential_balanced_pool_drawing(device):
     # pool == n_tiles: usage perfectly balanced (each config used exactly nz
     # times over the crystal) and still distinct within every layer
     fp3 = abtem.FrozenPhonons(si, num_configs=n_tiles, sigmas=0.1, seed=1)
-    unit3 = Potential(fp3, gpts=(ug, ug), num_slices=4, device=device)
+    unit3 = Potential(fp3, gpts=(ug, ug), slice_thickness=2.0, device=device)
     cryst3 = CrystalPotential(unit3, repetitions=tile_reps, seeds=(3,))
     slices3 = [asnumpy(s.array)[0] for s in cryst3.generate_slices()]
     counts = Counter()
+    joins = cryst3._joins()[0]
     for i in range(tile_reps[2]):
-        layer = slices3[i * n_sub]
+        # the tiles extend from the joins of the mosaic to those of the next tile
+        layer = from_joins(slices3[i * n_sub][None], (*joins[:2], 0))[0]
         tiles = layer.reshape(tile_reps[0], ug, tile_reps[1], ug).transpose(0, 2, 1, 3)
         layer_keys = [t.round(6).tobytes() for t in tiles.reshape(n_tiles, ug, ug)]
         assert len(set(layer_keys)) == n_tiles  # in-plane distinctness kept
@@ -535,7 +547,7 @@ def test_crystal_potential_ensemble_members_have_independent_pools(device):
     nz = 6  # pool == nz: already exact for one member (see test above)
 
     fp = abtem.FrozenPhonons(si, num_configs=nz, sigmas=0.1, seed=1)
-    unit = Potential(fp, gpts=(ug, ug), num_slices=4, device=device)
+    unit = Potential(fp, gpts=(ug, ug), slice_thickness=2.0, device=device)
     cryst = CrystalPotential(unit, repetitions=(1, 1, nz), num_frozen_phonons=3)
     built = cryst.build(lazy=False)
     members = [asnumpy(built.array[i]) for i in range(3)]
@@ -550,6 +562,61 @@ def test_crystal_potential_ensemble_members_have_independent_pools(device):
         np.testing.assert_allclose(
             members[i], asnumpy(built_again.array[i])
         )
+
+
+@devices
+@pytest.mark.parametrize("built, z_shift", [(False, 0.0), (False, 0.68), (True, 0.68)])
+def test_crystal_potential_takes_atoms_on_unit_faces_whole(
+    built, z_shift, device, monkeypatch
+):
+    """An atom on a face of the unit, or on its corner, is one atom of one
+    configuration. It was put together from up to four pieces of as many
+    configurations, which scattered up to three times too much to high angles."""
+    rng = np.random.default_rng(1)
+    configurations = [si_cubic_atoms() for _ in range(8)]
+    for atoms in configurations:
+        atoms.positions += rng.normal(0, 0.1, atoms.positions.shape)
+    unit = Potential(
+        abtem.AtomsEnsemble(configurations),
+        gpts=32,
+        slice_thickness=(1.0, 2.0, 2.0, 0.43),
+        z_shift=z_shift,
+        device=device,
+    )
+    crystal = CrystalPotential(unit, (2, 2, 2), seeds=(3,))
+    sites = crystal
+    if built:
+        array = unit.build(lazy=False)
+        crystal = CrystalPotential(array, (2, 2, 2), seeds=(3,))
+        # a built unit finds the gaps in its array, perhaps other ones
+        joins = crystal._joins_of_pool(array.array)
+        monkeypatch.setattr(sites, "_joins", lambda: (joins, None))
+    atoms = sites._displaced_atoms()
+    whole = Potential(
+        atoms,
+        gpts=64,
+        slice_thickness=unit.slice_thickness * 2,
+        z_shift=z_shift,
+        device=device,
+    )
+
+    expected = to_host_array(whole.build(lazy=False)).sum(axis=0)
+    result = to_host_array(crystal.build(lazy=False)).reshape((-1, 64, 64)).sum(axis=0)
+    # the tails of the atoms, at least 0.6 Å from their centres, are cut at the joins
+    assert np.abs(result - expected).max() < 0.1 * expected.max()
+
+
+def test_crystal_potential_warns_when_its_joins_cut_atoms():
+    """Two slice limits of four equal slices of silicon lie on atomic planes, and so
+    do the other two: there is no limit to join displaced configurations at."""
+    fp = FrozenPhonons(si_cubic_atoms(), num_configs=4, sigmas=0.1, seed=1)
+    unit = Potential(fp, gpts=16, num_slices=4)
+    with pytest.warns(UserWarning, match="leave no gap along z in which"):
+        CrystalPotential(unit, (1, 1, 2))
+
+    # nothing is joined along z, and the default slicing leaves a gap
+    CrystalPotential(unit, (2, 2, 1))
+    CrystalPotential(Potential(fp, gpts=16), (2, 2, 2))
 
 
 def test_crystal_potential_get_sliced_atoms_raises_for_array_unit():
@@ -2582,6 +2649,7 @@ def test_non_periodic_default_grid_follows_the_atoms_cut_out_of_the_default_box(
     )
     reference = abtem.Potential(
         cut_cell(atoms, cell=potential.box, origin=origin),
+        z_shift=potential.z_shift,
     )
     assert (potential.gpts, len(potential.slice_thickness)) == (
         reference.gpts,

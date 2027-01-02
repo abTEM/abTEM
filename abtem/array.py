@@ -7,7 +7,9 @@ import importlib
 import json
 import numbers
 import operator
+import os
 import warnings
+import zipfile
 from abc import ABCMeta, abstractmethod
 from contextlib import contextmanager, nullcontext
 from functools import partial
@@ -34,6 +36,7 @@ from dask.diagnostics import Profiler, ProgressBar, ResourceProfiler
 from tqdm.dask import TqdmCallback
 
 from abtem._version import __version__
+from abtem.atoms import _stacklevel_outside_package
 from abtem.core import backend, config
 from abtem.core.axes import (
     AxesMetadataList,
@@ -484,6 +487,35 @@ def _safe_zarr_chunks(
     return tuple(chunks)
 
 
+def _check_zarr_target(url: str, overwrite: bool) -> None:
+    """Refuse to replace anything that is not a zarr store, and warn when one is
+    replaced that the caller did not ask to overwrite. Checked before the arrays are
+    computed."""
+    if not os.path.exists(url) or (os.path.isdir(url) and not os.listdir(url)):
+        return
+
+    markers = ("zarr.json", ".zgroup", ".zarray")
+    if os.path.isdir(url):
+        names = os.listdir(url)
+    elif zipfile.is_zipfile(url):
+        with zipfile.ZipFile(url) as file:
+            names = file.namelist()
+    else:
+        names = []
+
+    if not any(marker in names for marker in markers):
+        raise FileExistsError(
+            f"'{url}' exists and is not a zarr store, so it is not replaced. Give the "
+            "location of a new file or an empty directory."
+        )
+    if not overwrite:
+        warnings.warn(
+            f"The zarr store '{url}' exists and is replaced. Give overwrite=True to "
+            "replace it without this warning; a later version will raise an error.",
+            stacklevel=_stacklevel_outside_package(),
+        )
+
+
 class ComputableList(list):
     """A list with methods for conveniently computing its items."""
 
@@ -500,7 +532,7 @@ class ComputableList(list):
 
         Parameters
         ----------
-        url : str
+        url : str or path
             Location of the data. For Zarr 3 zip stores, use a .zip extension.
             For directory stores, use .zarr extension or a directory path.
         compute : bool
@@ -511,8 +543,9 @@ class ComputableList(list):
             synchronous GPU scheduler apply only to ``compute=True``. On GPU,
             prefer ``compute=True`` or compute the result before saving.
         overwrite : bool
-            If given array already exists, overwrite=False will cause an error, where
-            overwrite=True will replace the existing data.
+            If True, an existing zarr store at `url` is replaced. If False (default), it
+            is replaced with a warning, which will become an error. Any other existing
+            file, or directory that is not empty, always raises a `FileExistsError`.
         progress_bar : bool
             Display a progress bar in the terminal or notebook during computation. The
             progress bar is only displayed with a local scheduler.
@@ -522,8 +555,6 @@ class ComputableList(list):
         kwargs :
             Keyword arguments passed to `dask.array.to_zarr`.
         """
-        import os
-
         import zarr
 
         # Validate compression level
@@ -573,6 +604,9 @@ class ComputableList(list):
 
             else:
                 return obj
+
+        url = os.fspath(url)
+        _check_zarr_target(url, overwrite)
 
         # Determine if this is a zip file
         is_zip = url.endswith(".zip")
@@ -2295,8 +2329,9 @@ class ArrayObject(Ensemble, EqualityMixin, CopyMixin, metaclass=ABCMeta):
         compute : bool
             If true compute immediately; return dask.delayed.Delayed otherwise.
         overwrite : bool
-            If given array already exists, overwrite=False will cause an error, where
-            overwrite=True will replace the existing data.
+            If True, an existing zarr store at `url` is replaced. If False (default), it
+            is replaced with a warning, which will become an error. Any other existing
+            file, or directory that is not empty, always raises a `FileExistsError`.
         kwargs :
             Keyword arguments passed to `dask.array.to_zarr`.
         """
@@ -3091,7 +3126,7 @@ def from_zarr(url: str, chunks: Optional[Chunks] = None):
 
     Parameters
     ----------
-    url : str
+    url : str or path
         Location of the data. A URL can include a protocol specifier like s3:// for
         remote data. For Zarr 3 zip stores, this should be a path to a .zip file.
     chunks :  tuple of ints or tuples of ints
@@ -3117,6 +3152,7 @@ def from_zarr(url: str, chunks: Optional[Chunks] = None):
             return obj
 
     # --- Open store ---
+    url = os.fspath(url)
     is_zip = url.endswith(".zip")
 
     if is_zip:

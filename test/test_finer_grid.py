@@ -2,6 +2,7 @@
 (`abtem.potentials.finer_grid`)."""
 
 import ase
+import ase.build
 import numpy as np
 import pytest
 from utils import devices, to_host_array
@@ -176,15 +177,20 @@ def test_a_crystal_places_its_configurations_as_on_its_own_grid(device):
     ]
     drawn = crystal._draw_mosaic(3)
     assert len(np.unique(drawn)) > 1
+    joins = crystal._joins_of_pool(crystal._built_pool().array)
+    assert joins[0] > 0
 
     transmissions = crystal.generate_transmission_functions(ENERGY)
     for i, transmission in enumerate(transmissions):
-        tiles = np.split(to_host_array(transmission.array[0]), 3)
-        for tile, expected in zip(tiles, drawn[i // len(unit)][:, 0]):
+        # a tile reaches from its join to that of the next
+        whole = np.roll(to_host_array(transmission.array[0]), -joins[0], axis=0)
+        drawn_of_slice = crystal._tiles_of_slice(drawn, i, joins)[:, 0]
+        for tile, expected in zip(np.split(whole, 3), drawn_of_slice):
             # away from the seams between the tiles
-            errors = [
-                np.abs(tile - c[i % len(unit)])[10:-10].max() for c in configurations
+            slices = [
+                np.roll(c[i % len(unit)], -joins[0], axis=0) for c in configurations
             ]
+            errors = [np.abs(tile - c)[10:-10].max() for c in slices]
             assert np.argmin(errors) == expected
 
 
@@ -208,7 +214,7 @@ def test_the_blocks_of_a_lazy_scan_share_the_transmission_functions(
     probe = abtem.Probe(energy=list(energies), semiangle_cutoff=20, device=device)
     kwargs = dict(
         scan=abtem.GridScan((0, 0), (2, 2), gpts=(2, 3)),
-        detectors=abtem.AnnularDetector(40, 90),
+        detectors=abtem.AnnularDetector(40, 60),
     )
     lazy = probe.scan(potential, lazy=True, max_batch=2, **kwargs)
     assert not evaluated
@@ -334,6 +340,57 @@ def test_a_built_crystal_with_corrected_surfaces_scatters_as_the_unbuilt_one():
     crystal = abtem.CrystalPotential(_potential(projection="finite"), (1, 1, 4))
     assert crystal.correct_surfaces
     _assert_scatters_as(crystal.build(lazy=False), crystal)
+
+
+def _face_crystal(lazy=None, device="cpu", **kwargs):
+    # fcc gold with atoms on every face of the cell, which are cut into pieces of
+    # different configurations unless these are joined between the atoms
+    atoms = ase.build.bulk("Au", cubic=True)
+    phonons = abtem.FrozenPhonons(atoms, 12, sigmas=0.1, seed=2, ensemble_mean=False)
+    unit = _potential(phonons, device, gpts=(40, 45), **kwargs)
+    if lazy is not None:
+        unit = unit.build(lazy=lazy)
+    return abtem.CrystalPotential(unit, (2, 2, 2), correct_surfaces=False)
+
+
+@devices
+def test_a_crystal_joins_its_configurations_between_the_atoms_on_the_finer_grid(
+    device, monkeypatch
+):
+    crystal = _face_crystal(device=device)
+    atoms = crystal.get_sliced_atoms().atoms
+    whole = abtem.Potential(
+        atoms,
+        gpts=crystal.gpts,
+        slice_thickness=crystal.slice_thickness,
+        z_shift=0.0,
+        device=device,
+    )
+    expected = _transmissions(whole)
+
+    def error():
+        return np.abs(_transmissions(crystal) - expected).max()
+
+    joined = error()
+    monkeypatch.setattr(abtem.CrystalPotential, "_joins", lambda _: ([0] * 3, [0] * 3))
+    assert joined < 0.1 * error()
+
+
+@devices
+@pytest.mark.parametrize("unit_built", [None, True, False])
+def test_the_joins_are_the_same_for_built_and_unbuilt_crystals(unit_built, device):
+    crystal = _face_crystal(unit_built, device)
+    _assert_scatters_as(crystal.build(lazy=False), crystal)
+    _assert_scatters_as(crystal.build(lazy=True), crystal)
+
+
+@pytest.mark.parametrize("max_batch", [1, 2, "auto"])
+def test_a_lazy_build_in_chunks_of_slices_has_them_on_both_grids(max_batch):
+    potential = _potential(_phonons())
+    built = potential.build(lazy=True, max_batch=max_batch)
+    assert built.array.chunks[:-2] == built._finer_array.chunks[:-2]
+    _assert_scatters_as(built, potential)
+    _assert_scatters_as(built.rechunk((1, -1, -1, -1)), potential)
 
 
 def _round_trip(built, tmp_path):

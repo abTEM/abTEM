@@ -616,3 +616,11 @@ def jittered_snapshots(shape, base=None, scale=0.05, seed=0):
         snapshot.positions += rng.normal(scale=scale, size=snapshot.positions.shape)
         snapshots[index] = snapshot
     return snapshots
+
+
+def from_joins(array, joins):
+    """The slices, x and y of a mosaic, or of the unit it repeats, starting from the
+    joins of its tiles (`CrystalPotential._joins`), so that every tile is a whole
+    block of the array."""
+    x, y, z = joins
+    return np.roll(array, (-z, -x, -y), axis=(-3, -2, -1))

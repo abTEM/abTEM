@@ -1160,3 +1160,26 @@ def test_metal_and_emulated_warnings_warn_once_per_grid():
         _warn_slow_metal_fft_size((4, 200, 200))
         warn_if_slow_emulated_fft((360, 360))
         warn_if_slow_emulated_fft((7, 7))
+
+
+def test_the_mkl_functions_get_only_arguments_they_take(monkeypatch):
+    """mkl_fft 2.1 and later has no `overwrite_x`, which raised in every transform. The
+    signatures here are those of mkl_fft 2.4, on NumPy."""
+
+    class MKLFFTStandIn:
+        @staticmethod
+        def fft2(x, s=None, axes=(-2, -1), norm=None, out=None):
+            return np.fft.fft2(x, s=s, axes=axes, norm=norm)
+
+        @staticmethod
+        def ifft2(x, s=None, axes=(-2, -1), norm=None, out=None):
+            return np.fft.ifft2(x, s=s, axes=axes, norm=norm)
+
+    monkeypatch.setattr(abtem_fft, "mkl_fft", MKLFFTStandIn)
+    array = np.random.default_rng(0).random((2, 6, 8)).astype(np.complex64)
+    with config.set({"fft": "mkl"}):
+        for overwrite_x in (False, True):
+            transformed = abtem_fft.fft2(array.copy(), overwrite_x=overwrite_x)
+            np.testing.assert_allclose(transformed, np.fft.fft2(array), rtol=1e-5)
+            back = abtem_fft.ifft2(transformed, overwrite_x=overwrite_x)
+            np.testing.assert_allclose(back, array, atol=1e-6)
