@@ -553,14 +553,11 @@ def test_potential_from_structure_factor(
     # Compare the two on the requested grid, band-limited the same way:
     #
     # - The structure-factor potential there is the exact potential, Fourier
-    #   cropped to the grid. Potential's infinite projection is not: it
-    #   deposits each atom bilinearly onto the four nearest grid points and
-    #   only divides out the average (sinc) response of that, an inexact
-    #   sub-pixel shift whose error grows with the sampling relative to the
-    #   width of the thermally smeared atomic potential (up to ~5% at 0.1 Å
-    #   with the sharpest potentials here, ~0.05% with the atoms on grid
-    #   points). So the reference is built on a grid fine enough for that to
-    #   be negligible and Fourier cropped to the requested grid.
+    #   cropped to the grid. Potential's infinite projection holds the same
+    #   frequencies up to the antialiasing cutoff, but tapers them to zero from
+    #   there to the Nyquist frequency. So the reference is built on a grid fine
+    #   enough for the requested one to lie below its taper, and Fourier cropped
+    #   to the requested grid.
     # - The structure factors stop at g_max (a steep taper at 0.95 g_max), but
     #   a fine grid holds frequencies far beyond it (Nyquist 25 1/Å at
     #   0.02 Å), which the reference keeps: up to ~2.5% with the sharpest

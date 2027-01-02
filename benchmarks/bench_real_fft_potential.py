@@ -37,7 +37,7 @@ parser.add_argument("--precision", default="float32", choices=["float32", "float
 args = parser.parse_args()
 
 import abtem  # noqa: E402
-import abtem.integrals as integrals  # noqa: E402
+import abtem.core.fft as abtem_fft  # noqa: E402
 from abtem.core import backend  # noqa: E402
 from abtem.core.backend import asnumpy, get_array_module  # noqa: E402
 from abtem.core.fft import fft2, ifft2, irfft2, rfft2  # noqa: E402
@@ -192,9 +192,9 @@ atoms = atoms[
 
 
 def build(real):
-    original = integrals.real_fft2_available
+    original = abtem_fft.real_fft2_available
     if not real:
-        integrals.real_fft2_available = lambda array: False
+        abtem_fft.real_fft2_available = lambda array: False
     try:
         potential = abtem.Potential(
             atoms,
@@ -205,7 +205,7 @@ def build(real):
         )
         return potential.build(lazy=False).array
     finally:
-        integrals.real_fft2_available = original
+        abtem_fft.real_fft2_available = original
 
 
 reference = asnumpy(build(False))
