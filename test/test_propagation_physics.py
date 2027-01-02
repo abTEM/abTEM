@@ -18,10 +18,12 @@ onto itself.
 import ase
 import numpy as np
 import pytest
+from ase import units
+from scipy.special import j0
 from utils import gpu, to_host_array
 
 import abtem
-from abtem.core.energy import energy2wavelength
+from abtem.core.energy import energy2sigma, energy2wavelength
 from abtem.multislice import FourierMultislice, RealSpaceMultislice
 
 devices = pytest.mark.parametrize("device", ["cpu", gpu])
@@ -313,11 +315,11 @@ def test_tilted_plane_wave_matches_explicit_phase_ramp(n, energy, device):
     # The exact propagator of the co-moving frame is the lab-frame one evaluated
     # at k + k_t, so the frames differ only through the antialias aperture,
     # centred on k = 0 in one frame and on k_t in the other. At 200 keV it only
-    # touches beams at the aperture edge that carry < 1e-4 of the intensity at
+    # touches beams at the aperture edge that carry < 2e-4 of the intensity at
     # this sampling (the residual falls with finer sampling); at 300 eV every
     # beam near the aperture edge is evanescent and decays by e^-20 per slice,
     # so the frames agree to round-off.
-    bound = 1e-4 if energy > 1e4 else 1e-10
+    bound = 2e-4 if energy > 1e4 else 1e-10
     assert r1(beams(comoving)) < bound
     # the structure is sensitive to the tilt sign: the opposite tilt is far off
     assert r1(beams(mirrored)) > max(10 * bound, 1e-2)
@@ -733,3 +735,149 @@ def test_the_fresnel_names_are_deprecated_names_of_the_free_space_ones():
 
     with pytest.raises(AttributeError, match="no attribute 'NoSuchName'"):
         multislice.NoSuchName  # noqa: B018
+
+
+# ---------------------------------------------------------------------------
+# Scattering by one atom: the Born cross section
+# ---------------------------------------------------------------------------
+
+
+def _hydrogen_scattering_factor(q):
+    """The electron scattering factor of a hydrogen atom [Å], q in 1/Å.
+
+    The Mott-Bethe formula with the exact form factor of the 1s density,
+    1 / (1 + (pi a0 q)^2)^2. It has no fitted number, and tends to Rutherford
+    scattering at large q.
+    """
+    form_factor = 1 / (1 + (np.pi * units.Bohr * q) ** 2) ** 2
+    return (1 - form_factor) / (2 * np.pi**2 * units.Bohr * q**2)
+
+
+@devices
+@pytest.mark.parametrize("projection", ["infinite", "finite"])
+@pytest.mark.parametrize(
+    "offset",
+    [(0.0, 0.0), (0.5, 0.0), (0.5, 0.5)],
+    ids=["on a pixel", "between two", "between four"],
+)
+def test_a_hydrogen_atom_scatters_with_its_born_cross_section(
+    offset, projection, device
+):
+    """The 50-90 mrad signal of a plane wave through one hydrogen atom.
+
+    Oracle: in the Born approximation, which holds for hydrogen to far better than
+    the tolerance, reflection q has the intensity (gamma lambda f(q) / A)^2 of a
+    beam of unit intensity, A being the area of the cell. It has no dependence on
+    where the atom is, so it also holds for an atom between pixels: there the
+    infinite projection of abTEM 1.1.0 was 11 % and 21 % low, and the finite one was
+    5 % to 17 % low wherever the atom was (abTEM#747).
+
+    The signal is within 1.1e-4 of the oracle in single and double precision, most
+    of which is the potential parametrization, a fit; the tolerance is 1e-3.
+    """
+    energy, (inner, outer) = 80e3, (50.0, 90.0)
+    extent, gpts, thickness = (8.0, 7.0), (80, 70), 4.0
+
+    sampling = np.array(extent) / gpts
+    position = (np.array(gpts) // 2 + offset) * sampling
+    atom = ase.Atoms(
+        "H", positions=[(*position, thickness / 2)], cell=(*extent, thickness), pbc=True
+    )
+    potential = abtem.Potential(
+        atom,
+        gpts=gpts,
+        slice_thickness=thickness,
+        projection=projection,
+        device=device,
+    )
+    signal = (
+        abtem.PlaneWave(energy=energy, device=device)
+        .multislice(potential, detectors=abtem.AnnularDetector(inner, outer))
+        .compute()
+    )
+
+    wavelength = energy2wavelength(energy)
+    gamma = 1 + energy * units._e / (units._me * units._c**2)
+    q = np.hypot(
+        np.fft.fftfreq(gpts[0], sampling[0])[:, None],
+        np.fft.fftfreq(gpts[1], sampling[1])[None],
+    )
+    # no reflection is close enough to an edge for rounding to decide its side
+    angles = q * wavelength * 1e3
+    assert np.abs(angles[..., None] - (inner, outer)).min() > 1e-3
+    q = q[(angles > inner) & (angles < outer)]
+    born = (gamma * wavelength * _hydrogen_scattering_factor(q)) ** 2
+    expected = born.sum() / np.prod(extent) ** 2
+
+    np.testing.assert_allclose(to_host_array(signal.array), expected, rtol=1e-3)
+
+
+def _single_atom_amplitude(symbol, energy, q):
+    """The amplitude [Å^2] a thin atom scatters a plane wave with to frequency q [1/Å].
+
+    The Fourier transform of ``exp(i sigma V(r)) - 1`` for the analytic projected
+    potential V of one atom: an integral over the radius alone, without a grid.
+    """
+    potential = abtem.parametrizations.LobatoParametrization().projected_potential(
+        symbol
+    )
+    x, weights = np.polynomial.legendre.leggauss(1500)
+    x, weights = (x + 1) / 2, weights / 2
+    r, weights = 6.0 * x**2, 12.0 * x * weights  # dense at the nucleus
+    scattered = np.exp(1j * energy2sigma(energy) * potential(r)) - 1
+    return (2 * np.pi * r * weights * scattered) @ j0(2 * np.pi * np.outer(r, q))
+
+
+@devices
+@pytest.mark.parametrize("projection", ["infinite", "finite"])
+@pytest.mark.parametrize(
+    "offset", [(0.0, 0.0), (0.5, 0.5)], ids=["on a pixel", "between four"]
+)
+def test_a_gold_atom_scatters_with_the_amplitude_of_its_phase_shift(
+    offset, projection, device
+):
+    """The 60-120 mrad signal of a plane wave through one gold atom.
+
+    Gold is no weak scatterer: the phase shift sigma V is several radians near the
+    nucleus, and the frequencies of V that the grid does not hold change the
+    transmission function inside the antialiasing aperture. The signal is therefore
+    less accurate than that of a light atom: 21 % to 23 % too high with pixels of
+    0.05 Å, and 2.5 % to 3.1 % with the pixels of 0.025 Å here, for either
+    projection. In abTEM 1.1.0 it also depended on where the atom was: at 0.025 Å
+    only the infinite projection with the atom on a pixel was within the tolerance.
+    """
+    energy, (inner, outer) = 200e3, (60.0, 120.0)
+    extent, gpts, thickness = (8.0, 7.0), (320, 280), 4.0
+
+    sampling = np.array(extent) / gpts
+    position = (np.array(gpts) // 2 + offset) * sampling
+    atom = ase.Atoms(
+        "Au",
+        positions=[(*position, thickness / 2)],
+        cell=(*extent, thickness),
+        pbc=True,
+    )
+    potential = abtem.Potential(
+        atom,
+        gpts=gpts,
+        slice_thickness=thickness,
+        projection=projection,
+        device=device,
+    )
+    signal = (
+        abtem.PlaneWave(energy=energy, device=device)
+        .multislice(potential, detectors=abtem.AnnularDetector(inner, outer))
+        .compute()
+    )
+
+    q = np.hypot(
+        np.fft.fftfreq(gpts[0], sampling[0])[:, None],
+        np.fft.fftfreq(gpts[1], sampling[1])[None],
+    )
+    angles = q * energy2wavelength(energy) * 1e3
+    assert np.abs(angles[..., None] - (inner, outer)).min() > 1e-3
+    q = q[(angles > inner) & (angles < outer)]
+    amplitude = _single_atom_amplitude("Au", energy, q)
+    expected = (np.abs(amplitude) ** 2).sum() / np.prod(extent) ** 2
+
+    np.testing.assert_allclose(to_host_array(signal.array), expected, rtol=0.04)

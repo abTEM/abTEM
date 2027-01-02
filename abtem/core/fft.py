@@ -1013,6 +1013,40 @@ def irfft2(x, s, **kwargs):
     raise NotImplementedError("irfft2 needs fft='numpy', a CuPy or a torch array")
 
 
+def full_spectrum(x, m: int):
+    """The whole 2D spectrum of real data with `m` points along the last axis, from
+    its half spectrum `x` (the layout of `rfft2`)."""
+    xp = get_array_module(x)
+    n, half = x.shape
+    full = xp.empty((n, m), dtype=x.dtype)
+    full[:, :half] = x
+    # X(-i, -j) = conj(X(i, j)): the columns m - half, ..., 1 mirrored
+    mirrored = x[(-xp.arange(n)) % n]
+    full[:, half:] = xp.conj(mirrored[:, xp.arange(m - half, 0, -1)])
+    return full
+
+
+def half_spectrum(x):
+    """The half spectrum (the layout of `rfft2`) of the real 2D data `x`, by `rfft2`
+    where the FFT library has it and by the complex transform where it has not."""
+    if real_fft2_available(x):
+        return rfft2(x)
+    complex_dtype = get_dtype(complex=True)
+    full = fft2(x.astype(complex_dtype), overwrite_x=True)
+    # a copy, not a view that would keep the other half alive
+    return full[:, : x.shape[1] // 2 + 1].copy()
+
+
+def real_from_half_spectrum(x, s: tuple[int, int]):
+    """The real data of shape `s` with the half spectrum `x`, by `irfft2` where the
+    FFT library has it and by the complex inverse transform where it has not."""
+    if real_fft2_available(x):
+        return irfft2(x, s=tuple(s))
+    field = ifft2(full_spectrum(x, s[1]), overwrite_x=True)
+    # a copy, not a view that would keep the complex array alive
+    return field.real.astype(get_dtype(complex=False))
+
+
 # --- Shared diffraction-pattern FFT ----------------------------------------
 #
 # Several radial detectors (AnnularDetector, FlexibleAnnularDetector,

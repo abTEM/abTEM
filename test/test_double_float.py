@@ -323,11 +323,11 @@ def test_emulated_potential_keeps_its_cache_out_of_the_pickle():
     integrator = ScatteringFactorProjectionIntegrals()
     with config.set({"precision": "float64", "torch.emulate-float64": True}):
         integrator.integrate_on_grid(atoms, 0.0, 1.0, (32, 32), (0.17, 0.17))
-        assert len(integrator._emulated_kernels) == 1
+        assert len(integrator._scattering_factors) == 1
 
         restored = pickle.loads(pickle.dumps(integrator))
 
-    assert len(restored._emulated_kernels) == 0
+    assert len(restored._scattering_factors) == 0
 
 
 def test_emulated_multislice_uses_a_transmission_function_as_given():

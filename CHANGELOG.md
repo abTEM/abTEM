@@ -95,6 +95,41 @@ Planned for this release (not yet merged):
 
 Bugfixes:
 
+- The infinite projection, the default, places atoms at their exact positions
+  ([#747](https://github.com/abTEM/abTEM/issues/747)). Each atom was shared between four pixels, so the
+  high-angle signal depended on where it sat inside a pixel: a carbon atom between two or four 0.1 Å pixels
+  was 9 % or 19 % low in a 50–90 mrad annular signal, and with frozen phonons of 0.08 Å rms the mean was 12 %
+  low, however the gpts matched the equilibrium structure. Each atom is now spread over 10 × 10 pixels
+  (18 × 18 in double precision) with a smooth kernel whose transform is divided out, so that up to the
+  antialiasing cutoff a potential on a coarse grid holds the same frequencies as one on a fine grid, to the
+  rounding of the precision. Beyond the cutoff the potential is tapered to zero at the Nyquist frequency,
+  which keeps it from ringing around an atom between pixels. **Results change** for every infinite projection,
+  also of `GaussianProjectionIntegrals`. For light elements high-angle signals rise to their converged values.
+  **Heavy elements need a finer sampling than the default 0.05 Å for high-angle signals**: their
+  phase shift is several radians near the nucleus, where the frequencies of the potential beyond the cutoff
+  still change the wave, and the taper removes part of them. At 200 kV and 0.05 Å the 60–120 mrad signal of
+  a gold atom is now 21 % to 23 % too high wherever it sits in a pixel (before: 3 % to 4 %), and of a
+  strontium atom 6 % to 7 %; at 0.025 Å they are within 4 %. Check the convergence of the signal you
+  measure. Simulations of large models take up to about 1.15 times as long as before on a
+  GPU and 1.4 times on six CPU cores; building a potential with `GaussianProjectionIntegrals` takes up to
+  1.7 times as long. With `antialias.cutoff` set above 2/3 the phase factors of the atoms are summed directly
+  instead, at a cost that grows with the number of atoms
+- The finite projection, `projection="finite"`, no longer depends on where an atom sits inside a pixel either
+  ([#747](https://github.com/abTEM/abTEM/issues/747)). It interpolated the potential itself at the pixels,
+  which aliased its sharp core: in the same test a carbon atom on 0.1 Å pixels was 17 % low on a pixel, 5 %
+  between two and 11 % between four. Its radial tables now hold the potential band-limited to the grid.
+  **Results change** as for the infinite projection, `GPAWPotential` and `ChargeDensityPotential` included,
+  and heavy elements need a finer sampling here too. In both projections the potential near a nucleus is that
+  of the grid's frequencies, not the analytic one: with 0.05 Å pixels it differs for gold by up to 17 % within
+  0.1 Å of the nucleus, 8 % at 0.1–0.3 Å and 2 % at 0.3–0.5 Å (carbon: 13 %, 4 % and 0.8 %). The finite
+  projection builds about as fast as before on a CPU and up to 8 times as fast on a GPU, where the integrals
+  along z are now interpolated on the device. The table of an element takes longer to make (0.1–0.4 s instead
+  of 0.04–0.1 s), and `GPAWPotential` makes one for each atom of the calculator, not for each element
+- Two parameters of `QuadratureProjectionIntegrals` mean something else. The smallest radius of the table is the
+  finest sampling divided by 25 times `inner_cutoff_factor` (before: by the factor itself), and
+  `integration_step` holds beyond 1 Å from the atom only, with smaller steps nearer to it
+- A `Potential` of atoms with a NaN or infinite coordinate raises a `ValueError` that names the atom. The infinite
+  projection gave a potential of NaN, and the finite one left the atom out
 - The colour bar and axis label of a `PotentialArray` (what `Potential.build()` and the Bloch-wave
   `get_projected_potential` return) read "projected potential [V·Å]" where they said "potential [eV / e]". The
   slices hold the potential integrated along z, so their unit has the length; the values are unchanged. The radial
