@@ -95,6 +95,11 @@ Planned for this release (not yet merged):
 
 Bugfixes:
 
+- Lazy computations on the CPU with `fftw.threads` above 1 give the right results: dask's threads, planning FFTs at
+  the same time, could get plans that had overwritten the waves with zeros, and whole blocks of a scan were zero or
+  wrong, differently in every run. They could also be many times slower (14 to 24 times on a 16-core Linux
+  workstation). The default of one thread and eager computations were right. FFTW plans are now made by one thread
+  at a time ([PR #762](https://github.com/abTEM/abTEM/pull/762))
 - The colour bar and axis label of a `PotentialArray` (what `Potential.build()` and the Bloch-wave
   `get_projected_potential` return) read "projected potential [V·Å]" where they said "potential [eV / e]". The
   slices hold the potential integrated along z, so their unit has the length; the values are unchanged. The radial
