@@ -128,6 +128,14 @@ Bugfixes:
 - Two parameters of `QuadratureProjectionIntegrals` mean something else. The smallest radius of the table is the
   finest sampling divided by 25 times `inner_cutoff_factor` (before: by the factor itself), and
   `integration_step` holds beyond 1 Å from the atom only, with smaller steps nearer to it
+- The `sigmas` of a parametrization, which smooth the potential of an element by a Gaussian, are applied exactly by
+  the finite projection. It filtered the slices with a Gaussian sampled at the pixels, which is wrong for a width
+  below about a pixel: with 0.05 Å on 0.1 Å pixels up to 10 % of a Fourier coefficient, with 0.03 Å 17 %.
+  `GaussianProjectionIntegrals` ignored the `sigmas` of its `parametrization` and now applies them; `sigmas`
+  given to its `gaussian_parametrization` alone raise a `ValueError`. The infinite projection was right
+- `GaussianProjectionIntegrals` adds the core correction of an atom at z = 0 once. Where the slice thicknesses
+  summed to just above the height of the cell, by rounding, the atom's periodic image added it to the last slice
+  too, which changed the potential of a carbon atom by up to about 10 % at 5 1/Å
 - A `Potential` of atoms with a NaN or infinite coordinate raises a `ValueError` that names the atom. The infinite
   projection gave a potential of NaN, and the finite one left the atom out
 - The colour bar and axis label of a `PotentialArray` (what `Potential.build()` and the Bloch-wave
