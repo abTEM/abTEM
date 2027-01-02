@@ -24,7 +24,7 @@ from numba import jit  # type: ignore
 
 from abtem.antialias import antialias_aperture
 from abtem.core import config
-from abtem.core.backend import cp, get_array_module
+from abtem.core.backend import asnumpy, cp, get_array_module
 from abtem.core.complex import complex_exponential_scaled
 from abtem.core.fft import (
     _configure_cufft_cache,
@@ -67,6 +67,37 @@ def finer_gpts(gpts: tuple[int, int], oversampling: float) -> tuple[int, int]:
         return n
 
     return size(gpts[0]), size(gpts[1])
+
+
+@jit(nopython=True, nogil=True, cache=True)
+def _weighted_bits(bits) -> int:
+    total = np.uint64(0)
+    weight = np.uint64(1)
+    for i in range(bits.shape[0]):
+        total += np.uint64(bits[i]) * weight
+        weight += np.uint64(2)
+    return total
+
+
+def array_checksum(array) -> int:
+    """A number that changes when any value of `array` does, or when two of different
+    value change places: a sum of the bits of the values, weighted by their position in
+    their image (the last two axes), in whole numbers, so that it has no rounding."""
+    xp = get_array_module(array)
+    on_cuda = cp is not None and xp is cp
+    total = 0
+    for index in np.ndindex(array.shape[:-2]):
+        image = array[index].reshape(-1)
+        if not on_cuda:
+            image = np.ascontiguousarray(asnumpy(image))
+        bits = image.view(f"u{min(image.dtype.itemsize, 8)}")
+        if on_cuda:
+            weights = 2 * xp.arange(bits.size, dtype=np.uint64) + 1
+            image_total = int((bits.astype(np.uint64) * weights).sum())
+        else:
+            image_total = int(_weighted_bits(bits))
+        total = (31 * total + image_total) % 2**64
+    return total
 
 
 def taper(k, start: float, xp=np):
@@ -152,17 +183,13 @@ def _thread_pool(threads: int) -> ThreadPoolExecutor:
 
 class FinerGridTransmission:
     """Makes transmission functions on the grid `gpts` of the waves, limited to the
-    antialiasing aperture, from a potential on the grid `finer`. Without `aperture`
-    they are limited to the grid only."""
+    antialiasing aperture, from a potential on the grid `finer`."""
 
-    def __init__(self, gpts, sampling, finer, xp, aperture: bool = True):
+    def __init__(self, gpts, sampling, finer, xp):
         self._xp = xp
         self._gpts = tuple(gpts)
         self._finer = tuple(finer)
-        if aperture:
-            window = antialias_aperture(self._gpts, sampling, xp=np)
-        else:
-            window = np.ones(self._gpts, dtype=get_dtype(complex=False))
+        window = antialias_aperture(self._gpts, sampling, xp=np)
 
         # the frequencies inside the aperture, from negative to positive
         self._negative = []
@@ -171,8 +198,6 @@ class FinerGridTransmission:
             profile = window[:, 0] if axis == 0 else window[0]
             reach = int(np.nonzero(profile[: n // 2 + 1])[0].max())
             j = np.arange(-reach, reach + 1)
-            if len(j) > n:
-                j = j[1:]
             self._negative.append(int((j < 0).sum()))
             index.append(j % n)
             finer_index.append(j % m)
@@ -293,15 +318,11 @@ class FinerGridTransmission:
 
 
 @lru_cache(maxsize=8)
-def _cached_transmission(gpts, sampling, finer, device, aperture, *_):
-    return FinerGridTransmission(
-        gpts, sampling, finer, get_array_module(device), aperture
-    )
+def _cached_transmission(gpts, sampling, finer, device, *_):
+    return FinerGridTransmission(gpts, sampling, finer, get_array_module(device))
 
 
-def finer_grid_transmission(
-    gpts, sampling, finer, device, aperture: bool = True
-) -> FinerGridTransmission:
+def finer_grid_transmission(gpts, sampling, finer, device) -> FinerGridTransmission:
     """The `FinerGridTransmission` of the grids, on the current device."""
     from abtem.integrals import _device_cache_key
 
@@ -315,7 +336,6 @@ def finer_grid_transmission(
         tuple(float(d) for d in sampling),
         tuple(finer),
         name,
-        aperture,
         number,
         str(np.dtype(get_dtype(complex=False))),
         float(config.get("antialias.cutoff")),

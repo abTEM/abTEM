@@ -336,7 +336,7 @@ def _prepare(
         return _evaluate_shared_transmission_functions(
             configuration, energies
         ), emission
-    return configuration.build(lazy=False), emission
+    return configuration._on_own_grid().build(lazy=False), emission
 
 
 def _potential_configurations(

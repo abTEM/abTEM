@@ -618,7 +618,6 @@ def test_gpaw_eager_build_of_gpw_files(gpw_paths, case):
     np.testing.assert_allclose(result.array, expected.array, rtol=0, atol=1e-6 * scale)
 
 
-@pytest.mark.usefixtures("normal_transmission_grid")
 def test_gpaw_single_calculator_multislice(gpw_paths):
     # The real-GPAW twin of test_one_calculator_simulates_like_its_built_potential,
     # which covers every kind x wave x lazy with the fake GPAW. One case checks the
@@ -685,7 +684,6 @@ def test_the_pool_unit_of_a_member_is_the_unit_with_the_seed_of_the_member(fake_
         )
 
 
-@pytest.mark.usefixtures("normal_transmission_grid")
 @pytest.mark.filterwarnings("ignore:frozen-phonon pool .* is smaller:UserWarning")
 @pytest.mark.parametrize("lazy", [False, True])
 @pytest.mark.parametrize(

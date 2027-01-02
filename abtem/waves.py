@@ -254,7 +254,7 @@ def _prebuild_reused_potential(
         return shared
 
     if potential.num_slices <= chunk_size:
-        potential = potential.build()
+        potential = potential._on_own_grid().build()
 
     return potential
 

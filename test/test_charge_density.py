@@ -463,3 +463,23 @@ def test_chunks_of_several_configurations_get_their_own_charge_densities(
         np.testing.assert_allclose(
             built[i], expected, rtol=0, atol=1e-6 * expected.max()
         )
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_the_built_potential_scatters_as_the_unbuilt_one_on_either_grid(
+    carbon_atoms, charge_density_3d, lazy
+):
+    def exit_wave(potential):
+        waves = abtem.PlaneWave(energy=100e3).multislice(potential, lazy=lazy)
+        return waves.compute().array
+
+    waves = {}
+    for coarse_grid in (False, True):
+        potential = ChargeDensityPotential(
+            carbon_atoms, charge_density_3d, sampling=0.2, coarse_grid=coarse_grid
+        )
+        built = potential.build(lazy=lazy)
+        assert (built._finer_array is None) == coarse_grid
+        waves[coarse_grid] = exit_wave(potential)
+        np.testing.assert_allclose(exit_wave(built), waves[coarse_grid], atol=1e-5)
+    assert np.abs(waves[True] - waves[False]).max() > 1e-4

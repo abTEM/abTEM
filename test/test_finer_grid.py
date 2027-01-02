@@ -226,10 +226,18 @@ def test_which_potentials_use_the_finer_grid():
     potential = _potential()
     assert potential._evaluates_finer_grid()
     assert abtem.CrystalPotential(potential, (1, 1, 2))._evaluates_finer_grid()
-    # it has its own grid only
-    assert not potential.build(lazy=False)._evaluates_finer_grid()
+    built = potential.build(lazy=False)
+    assert built._evaluates_finer_grid()
+    assert abtem.CrystalPotential(built, (1, 1, 2))._evaluates_finer_grid()
+    # an array given by the user has its own grid only
+    given = abtem.PotentialArray(
+        built.array, slice_thickness=built.slice_thickness, extent=built.extent
+    )
+    assert not given._evaluates_finer_grid()
     with abtem.config.set({"potential.transmission-oversampling": 1}):
         assert not potential._evaluates_finer_grid()
+        assert not built._evaluates_finer_grid()
+        assert potential.build(lazy=False)._finer_array is None
     # without an aperture there is nothing to keep a transmission function inside of
     with abtem.config.set({"antialias.cutoff": 2.0}):
         assert not potential._evaluates_finer_grid()
@@ -240,3 +248,218 @@ def test_an_invalid_oversampling_raises(value):
     with abtem.config.set({"potential.transmission-oversampling": value}):
         with pytest.raises(ValueError, match="potential.transmission-oversampling"):
             _potential()._evaluates_finer_grid()
+
+
+# A potential that is already built scatters as the one it was built from.
+
+
+def _phonons():
+    return abtem.FrozenPhonons(_atoms(), 2, sigmas=0.1, seed=1, ensemble_mean=False)
+
+
+def _assert_scatters_as(potential, expected, rtol=1e-5):
+    """The transmission functions of every configuration of the potentials agree."""
+    members = [
+        [block.item() for _, _, block in p.generate_blocks(1)]
+        if p.ensemble_shape
+        else [p]
+        for p in (potential, expected)
+    ]
+    assert len(members[0]) == len(members[1])
+    for member, reference in zip(*members):
+        np.testing.assert_allclose(
+            _transmissions(member), _transmissions(reference), atol=rtol
+        )
+
+
+def _coarse_error(potential):
+    """What a potential that lost its slices on the finer grid would be off by."""
+    with abtem.config.set({"potential.transmission-oversampling": 1}):
+        coarse = _transmissions(potential)
+    return np.abs(coarse - _transmissions(potential)).max()
+
+
+@devices
+@pytest.mark.parametrize("lazy", [True, False])
+@pytest.mark.parametrize("projection", ["infinite", "finite"])
+def test_a_built_potential_scatters_as_the_unbuilt_one(projection, lazy, device):
+    potential = _potential(device=device, projection=projection)
+    assert _coarse_error(potential) > 1e-2
+    _assert_scatters_as(potential.build(lazy=lazy), potential)
+    _assert_scatters_as(potential.build(lazy=lazy).compute(), potential)
+
+
+@devices
+@pytest.mark.parametrize("lazy", [True, False])
+@pytest.mark.parametrize("algorithm", ["multislice", "prism"])
+def test_scans_of_built_and_unbuilt_potentials_agree(algorithm, lazy, device):
+    potential = _potential(_phonons(), device)
+    kwargs = dict(energy=ENERGY, semiangle_cutoff=20, device=device)
+    scan = abtem.GridScan((0, 0), (2, 2), gpts=(2, 3))
+    detector = abtem.AnnularDetector(40, 75)
+
+    def signal(potential):
+        if algorithm == "prism":
+            waves = abtem.SMatrix(potential=potential, **kwargs)
+            result = waves.scan(scan=scan, detectors=detector, lazy=lazy)
+        else:
+            result = abtem.Probe(**kwargs).scan(
+                potential, scan=scan, detectors=detector, lazy=lazy
+            )
+        return to_host_array(result.compute().array)
+
+    expected = signal(potential)
+    for built in (potential.build(lazy=True), potential.build(lazy=False)):
+        np.testing.assert_allclose(signal(built), expected, rtol=1e-4)
+    coarse = signal(_potential(_phonons(), device, coarse_grid=True))
+    assert np.abs(coarse / expected - 1).max() > 1e-2
+
+
+@devices
+@pytest.mark.parametrize("lazy", [True, False])
+@pytest.mark.parametrize("frozen", [True, False], ids=["pool", "single"])
+def test_crystals_built_and_of_built_units_scatter_as_the_unbuilt_one(
+    frozen, lazy, device
+):
+    unit = _potential(_phonons() if frozen else None, device)
+    crystal = abtem.CrystalPotential(unit, (2, 1, 2), correct_surfaces=False)
+    _assert_scatters_as(crystal.build(lazy=lazy), crystal)
+    if not frozen:
+        of_built = abtem.CrystalPotential(unit.build(lazy=lazy), (2, 1, 2))
+        _assert_scatters_as(of_built, crystal)
+        _assert_scatters_as(unit.build(lazy=lazy).tile((2, 1, 2)), crystal)
+
+
+def test_a_built_crystal_with_corrected_surfaces_scatters_as_the_unbuilt_one():
+    crystal = abtem.CrystalPotential(_potential(projection="finite"), (1, 1, 4))
+    assert crystal.correct_surfaces
+    _assert_scatters_as(crystal.build(lazy=False), crystal)
+
+
+def _round_trip(built, tmp_path):
+    url = str(tmp_path / "potential.zarr")
+    built.to_zarr(url)
+    return abtem.from_zarr(url)
+
+
+OPERATIONS = {
+    "copy": lambda p, _: p.copy(),
+    "lazy": lambda p, _: p.ensure_lazy(),
+    "computed": lambda p, _: p.ensure_computed(),
+    "rechunk": lambda p, _: p.ensure_lazy().rechunk((1,) + (-1,) * 3),
+    "expand_dims": lambda p, _: p.expand_dims((0,)).squeeze((0,)),
+    "zarr": _round_trip,
+    "device": lambda p, _: p.copy_to_device("cpu").copy_to_device(p.device),
+    "multiple": lambda p, _: 2 * p / 2,
+    "sum": lambda p, _: p + p - p,
+    "stack": lambda p, _: abtem.stack([p, p])[1],
+    "slices": lambda p, _: p[:, 0:],
+}
+
+
+@devices
+@pytest.mark.parametrize("lazy", [True, False])
+@pytest.mark.parametrize("operation", OPERATIONS)
+def test_operations_on_a_built_potential_keep_the_finer_grid(
+    operation, lazy, device, tmp_path
+):
+    potential = _potential(_phonons(), device)
+    built = potential.build(lazy=lazy)
+    result = OPERATIONS[operation](built, tmp_path)
+    assert result._evaluates_finer_grid()
+    assert result.shape == built.shape
+    _assert_scatters_as(result, potential)
+    _assert_scatters_as(built, potential)
+
+
+@pytest.mark.parametrize("lazy", [True, False])
+def test_indexing_a_built_potential_selects_the_slices_on_both_grids(lazy):
+    potential = _potential(_phonons())
+    built = potential.build(lazy=lazy)
+    members = [block.item() for _, _, block in potential.generate_blocks(1)]
+    expected = _transmissions(members[1])
+    np.testing.assert_allclose(_transmissions(built[1]), expected, atol=1e-5)
+    np.testing.assert_allclose(_transmissions(built[1, 1:]), expected[1:], atol=1e-5)
+    np.testing.assert_allclose(_transmissions(built[1][0]), expected[:1], atol=1e-5)
+    part = members[1].build(1, 2, lazy=lazy)
+    np.testing.assert_allclose(_transmissions(part), expected[1:2], atol=1e-5)
+
+
+def test_the_mean_of_a_built_potential_is_taken_on_both_grids():
+    built = _potential(_phonons()).build(lazy=False)
+    mean = built.mean(0)
+    np.testing.assert_allclose(mean._finer_array, built._finer_array.mean(0), rtol=1e-6)
+    assert built.max(0)._finer_array is None
+
+
+@devices
+def test_an_array_changed_after_the_build_is_used_as_it_is(device):
+    built = _potential(device=device).build(lazy=False)
+    original = built.copy()
+    built.array[0, 3, 4] += 5.0
+    expected = abtem.PotentialArray(
+        built.array, slice_thickness=built.slice_thickness, extent=built.extent
+    )
+    with pytest.warns(UserWarning, match="changed after it was built"):
+        result = _transmissions(built)
+    np.testing.assert_array_equal(result, _transmissions(expected))
+    assert original._valid_finer_array() is not None
+
+    replaced = original.copy()
+    replaced.array = expected.array
+    assert replaced._finer_array is None
+    # nor does the result of an operation that depends on the grid
+    assert (original + original.array)._finer_array is None
+    assert (original**2)._finer_array is None
+
+
+def test_the_checksum_sees_every_change():
+    rng = np.random.default_rng(0)
+    for dtype in (np.float32, np.float64):
+        array = rng.normal(size=(2, 5, 6)).astype(dtype)
+        checksums = {finer_grid.array_checksum(array)}
+        for _ in range(50):
+            index = tuple(rng.integers(n) for n in array.shape)
+            array[index] = np.nextafter(array[index], dtype(10))
+            checksums.add(finer_grid.array_checksum(array))
+        checksums.add(finer_grid.array_checksum(array[::-1]))
+        checksums.add(finer_grid.array_checksum(array[:, ::-1]))
+        assert len(checksums) == 53
+
+
+@devices
+@pytest.mark.parametrize("lazy", [True, False])
+def test_a_coarse_grid_is_used_by_both_pathways(lazy, device):
+    coarse = _potential(_phonons(), device, coarse_grid=True)
+    assert coarse.coarse_grid and not _potential().coarse_grid
+    assert not coarse._evaluates_finer_grid()
+    assert coarse.copy().coarse_grid
+    built = coarse.build(lazy=lazy)
+    assert built._finer_array is None
+    with abtem.config.set({"potential.transmission-oversampling": 1}):
+        expected = _potential(_phonons(), device)
+        _assert_scatters_as(coarse, expected, 0)
+    _assert_scatters_as(built, coarse, 1e-6)
+    crystal = abtem.CrystalPotential(coarse, (1, 1, 2))
+    assert not crystal._evaluates_finer_grid()
+    assert crystal.build(lazy=False)._finer_array is None
+
+
+def test_the_array_of_a_built_potential_does_not_depend_on_the_finer_grid():
+    potential = _potential(_phonons())
+    coarse = _potential(_phonons(), coarse_grid=True)
+    built = potential.build(lazy=False)
+    np.testing.assert_array_equal(built.array, coarse.build(lazy=False).array)
+    assert built == potential.build(lazy=True).compute()
+    assert built != coarse.build(lazy=False)
+    assert coarse.build(lazy=False) != built
+    np.testing.assert_array_equal(
+        potential.project().compute().array, coarse.project().compute().array
+    )
+
+
+def test_dask_counts_both_grids_of_a_built_potential():
+    from dask.sizeof import sizeof
+
+    built = _potential().build(lazy=False)
+    assert sizeof(built) >= built.array.nbytes + built._finer_array.nbytes

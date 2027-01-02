@@ -261,7 +261,9 @@ def _crystal_potential_ensemble(executions=None, device="cpu", lazy_unit=True):
     fp = abtem.FrozenPhonons(
         ase.build.bulk("Si", cubic=True), num_configs=2, sigmas=0.1, seed=1
     )
-    unit = abtem.Potential(fp, sampling=0.2, slice_thickness=1, device=device)
+    unit = abtem.Potential(
+        fp, sampling=0.2, slice_thickness=1, device=device, coarse_grid=True
+    )
     unit = unit.build(lazy=lazy_unit)
     if executions is not None:
 

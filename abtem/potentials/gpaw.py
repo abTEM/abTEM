@@ -560,9 +560,15 @@ class GPAWPotential(_PotentialBuilder):
     device : str, optional
         The device used for calculating the potential, 'cpu' or 'gpu'. The default is
         determined by the user configuration file.
+    coarse_grid : bool, optional
+        If True, the transmission functions are evaluated on the grid of the potential.
+        If False (default), they are evaluated on a finer grid, which the built
+        potential also holds (see :class:`~abtem.potentials.iam.Potential`).
     """
 
     _supports_box_and_origin = False
+    # the calculator is read and its density processed for both
+    _builds_grids_together = True
 
     def __init__(
         self,
@@ -579,7 +585,10 @@ class GPAWPotential(_PotentialBuilder):
         repetitions: Tuple[int, int, int] = (1, 1, 1),
         gridrefinement: int = 4,
         device: str = None,
+        coarse_grid: bool = False,
     ):
+        self._coarse_grid = bool(coarse_grid)
+
         if GPAW is None:
             raise RuntimeError(
                 "This functionality of abTEM requires GPAW, see https://wiki.fysik.dtu.dk/gpaw/."

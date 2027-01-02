@@ -310,6 +310,7 @@ def test_frozen_phonon_pool_at_the_surfaces(silicon, device):
     _assert_same(eager[:, 6:-6], plain[:, 6:-6], device)
 
 
+@pytest.mark.usefixtures("normal_transmission_grid")
 def test_surface_correction_moves_the_exit_wave_towards_the_slab(silicon):
     """The diffraction intensity of the crystal, with the correction, is closer to
     that of the slab with vacuum than that of the periodic stack."""

@@ -389,6 +389,10 @@ class ChargeDensityPotential(_PotentialBuilder):
     device : str, optional
         The device used for calculating the potential. The default is determined by the
         user configuration file.
+    coarse_grid : bool, optional
+        If True, the transmission functions are evaluated on the grid of the potential.
+        If False (default), they are evaluated on a finer grid, which the built
+        potential also holds (see :class:`~abtem.potentials.iam.Potential`).
     """
 
     _supports_box_and_origin = False
@@ -407,7 +411,10 @@ class ChargeDensityPotential(_PotentialBuilder):
         exit_planes: int = None,
         repetitions: Tuple[int, int, int] = (1, 1, 1),
         device: str = None,
+        coarse_grid: bool = False,
     ):
+        self._coarse_grid = bool(coarse_grid)
+
         if hasattr(atoms, "randomize"):
             self._frozen_phonons = atoms
         elif isinstance(atoms, Atoms):

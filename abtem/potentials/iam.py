@@ -10,7 +10,7 @@ from contextlib import contextmanager, nullcontext
 from functools import partial, reduce
 from numbers import Number
 from operator import mul
-from typing import TYPE_CHECKING, NamedTuple, Optional, Sequence, Type
+from typing import TYPE_CHECKING, Callable, NamedTuple, Optional, Sequence, Type
 
 import dask
 import dask.array as da
@@ -76,6 +76,7 @@ from abtem.integrals import (
 from abtem.measurements import Images
 from abtem.potentials.finer_grid import (
     FinerGridTransmission,
+    array_checksum,
     finer_gpts,
     finer_grid_transmission,
     transmission_oversampling,
@@ -252,6 +253,15 @@ class BaseField(Ensemble, HasGrid2DMixin, EqualityMixin, CopyMixin, metaclass=AB
         for slic in self.generate_slices():
             yield slic
 
+    def _evaluates_finer_grid(self) -> bool:
+        """Whether the transmission functions of the slices can be evaluated on a finer
+        grid than the field's own, and the configuration asks for it."""
+        return False
+
+    def _on_own_grid(self):
+        """This field without anything on a finer grid than its own."""
+        return self
+
     def project(self) -> Images:
         """
         Sum of the potential slices as an image.
@@ -261,7 +271,7 @@ class BaseField(Ensemble, HasGrid2DMixin, EqualityMixin, CopyMixin, metaclass=AB
         projected : Images
             The projected potential.
         """
-        return self.build().project()
+        return self._on_own_grid().build().project()
 
     @property
     def _default_ensemble_chunks(self) -> tuple:
@@ -276,7 +286,7 @@ class BaseField(Ensemble, HasGrid2DMixin, EqualityMixin, CopyMixin, metaclass=AB
         image_ensemble : Images
             The potential slices as images.
         """
-        return self.build().to_images()
+        return self._on_own_grid().build().to_images()
 
     def show(self, project: bool = True, **kwargs):
         """
@@ -329,7 +339,7 @@ class BaseField(Ensemble, HasGrid2DMixin, EqualityMixin, CopyMixin, metaclass=AB
             (z) vertical. Any ensemble axes (e.g. frozen phonons) are preserved; for a
             magnetic field or a vector potential the components are an ensemble axis.
         """
-        return self.build().depth_profile(
+        return self._on_own_grid().build().depth_profile(
             projection_axis=projection_axis,
             depth=depth,
         )
@@ -487,11 +497,6 @@ class BasePotential(BaseField, metaclass=ABCMeta):
         multislices of one build call, released on exit."""
         return nullcontext()
 
-    def _evaluates_finer_grid(self) -> bool:
-        """Whether the transmission functions of the slices can be evaluated on a finer
-        grid than the potential's own, and the configuration asks for it."""
-        return False
-
     def generate_transmission_functions(
         self, energy: float, first_slice: int = 0, last_slice: Optional[int] = None
     ):
@@ -500,11 +505,11 @@ class BasePotential(BaseField, metaclass=ABCMeta):
         inside the antialiasing aperture, as the Fourier multislice multiplies the
         waves by them.
 
-        A potential made from atoms evaluates them on a finer grid than its own, by the
-        factor of the configuration option 'potential.transmission-oversampling'. They
-        then hold what the slices of `generate_slices` cannot: near a heavy nucleus,
-        frequencies of the potential beyond its grid change the transmission function
-        inside the aperture. A built potential has only its own grid.
+        A potential made from atoms, built or not, evaluates them on a finer grid than
+        its own, by the factor of the configuration option
+        'potential.transmission-oversampling'. They then hold what the slices of
+        `generate_slices` cannot: near a heavy nucleus, frequencies of the potential
+        beyond its grid change the transmission function inside the aperture.
 
         Parameters
         ----------
@@ -1018,10 +1023,30 @@ class _FieldBuilder(BaseField):
         return self.build(lazy=False)[item]
 
     @staticmethod
-    def _wrap_build_potential(potential, first_slice, last_slice):
+    def _wrap_build_potential(potential, first_slice, last_slice, finer_grid=False):
         potential = potential.item()
-        array = potential.build(first_slice, last_slice, lazy=False).array
-        return array
+        if isinstance(potential, PotentialArray):  # built on both grids already
+            return potential._finer_array if finer_grid else potential.array
+        if finer_grid:
+            potential = potential._on_finer_grid()
+        else:
+            potential = potential._on_own_grid()
+        return potential.build(first_slice, last_slice, lazy=False).array
+
+    # Whether one task of a lazy build makes the slices on both grids, where what they
+    # have in common is most of the work. Otherwise those on the finer grid are not
+    # calculated when only the array of the built potential is.
+    _builds_grids_together = False
+
+    @staticmethod
+    def _build_both_grids(potential, first_slice, last_slice):
+        built = potential.item().build(first_slice, last_slice, lazy=False)
+        return _wrap_with_array(built, potential.ndim)
+
+    def _holding_slices_of_units(self):
+        """This field, or a copy of it that holds what its slices on any grid are made
+        from (the pool of a `CrystalPotential`)."""
+        return self
 
     def build(
         self,
@@ -1057,8 +1082,24 @@ class _FieldBuilder(BaseField):
 
         first_slice, last_slice = self._slice_range(first_slice, last_slice)
 
+        # The slices on the finer grid of the transmission functions go with the built
+        # potential, so that it scatters as this one does.
+        finer_shape = None
+        if self._evaluates_finer_grid():
+            finer_shape = self._finer_gpts()  # type: ignore[attr-defined]
+        finer_array = None
+
         if lazy:
             blocks = self.ensemble_blocks(self._default_ensemble_chunks)
+
+            if finer_shape is not None and self._builds_grids_together:
+                blocks = blocks.map_blocks(
+                    self._build_both_grids,
+                    first_slice=first_slice,
+                    last_slice=last_slice,
+                    dtype=object,
+                    meta=np.array((), dtype=object),
+                )
 
             xp = get_array_module(self.device)
             chunks = validate_chunks(self.ensemble_shape, self._default_ensemble_chunks)
@@ -1086,6 +1127,20 @@ class _FieldBuilder(BaseField):
                 meta=xp.array((), dtype=get_dtype(complex=False)),
             )
 
+            if finer_shape is not None:
+                # from the same blocks, hence the same configurations; not computed
+                # when only the array is needed
+                finer_array = da.map_blocks(
+                    self._wrap_build_potential,
+                    blocks,
+                    new_axis=new_axis,
+                    first_slice=first_slice,
+                    last_slice=last_slice,
+                    finer_grid=True,
+                    chunks=chunks[:-2] + finer_shape,
+                    meta=xp.array((), dtype=get_dtype(complex=False)),
+                )
+
         else:
             xp = get_array_module(self.device)
 
@@ -1093,6 +1148,25 @@ class _FieldBuilder(BaseField):
                 self.ensemble_shape + (last_slice - first_slice,) + self.base_shape[1:],
                 dtype=get_dtype(complex=False),
             )
+            if finer_shape is not None:
+                finer_array = xp.zeros(array.shape[:-2] + finer_shape, array.dtype)
+
+            def fill(index, potential):
+                # each configuration is used once for both grids: one of a
+                # `GPAWPotential` may hold a calculator that is read from a file
+                potential = potential._holding_slices_of_units()
+                for j, slic in enumerate(
+                    potential.generate_slices(first_slice, last_slice)
+                ):
+                    array[index + (j,)] = slic.array[0]
+                if finer_array is None:
+                    return
+                # after the other slices, to share the atoms sorted for them
+                potential = potential._on_finer_grid()
+                for j, slic in enumerate(
+                    potential.generate_slices(first_slice, last_slice)
+                ):
+                    finer_array[index + (j,)] = slic.array[0]
 
             if self.ensemble_shape:
                 # `_members` are the members of the ensemble `generate_chunked_slices`
@@ -1104,14 +1178,10 @@ class _FieldBuilder(BaseField):
                     )
 
                 for i, potential in members:
-                    for j, slic in enumerate(
-                        potential.generate_slices(first_slice, last_slice)
-                    ):
-                        array[i + (j,)] = slic.array[0]
+                    fill(i, potential)
 
             else:
-                for j, slic in enumerate(self.generate_slices(first_slice, last_slice)):
-                    array[j] = slic.array[0]
+                fill((), self)
 
         # The exit planes index the slices of the whole potential; the range keeps
         # those inside it, counted from its first slice. With none left, the exit
@@ -1132,13 +1202,16 @@ class _FieldBuilder(BaseField):
             exit_planes=exit_planes,
             ensemble_axes_metadata=self.ensemble_axes_metadata,
         )
+        if finer_array is not None:
+            output_potential._set_finer_array(finer_array)  # type: ignore[attr-defined]
         return output_potential
 
     def _chunk_builder(self):
         """A function that builds the chunk of the given first and last slice, made
         once per call of `generate_chunked_slices`, so that whatever the chunks
         share is made once rather than for each."""
-        return lambda first_slice, last_slice: self.build(
+        potential = self._on_own_grid()
+        return lambda first_slice, last_slice: potential.build(
             first_slice=first_slice, last_slice=last_slice, lazy=False
         )
 
@@ -1412,10 +1485,12 @@ class _FieldBuilderFromAtoms(_FieldBuilder):
         if not self.ensemble_shape:
             return super()._chunk_builder()
 
+        potential = self._on_own_grid()
         members = [
-            (index, wrapped.item()) for index, _, wrapped in self.generate_blocks(1)
+            (index, wrapped.item())
+            for index, _, wrapped in potential.generate_blocks(1)
         ]
-        return lambda first_slice, last_slice: self.build(
+        return lambda first_slice, last_slice: potential.build(
             first_slice=first_slice,
             last_slice=last_slice,
             lazy=False,
@@ -1929,10 +2004,25 @@ class _PotentialBuilder(_FieldBuilder, BasePotential):
     # On the finer grid of the transmission functions, the grid points of the
     # potential it was made from (see `_on_finer_grid`).
     _coarse_gpts: Optional[tuple[int, int]] = None
+    _coarse_grid: bool = False
+
+    @property
+    def coarse_grid(self) -> bool:
+        """Whether the transmission functions are evaluated on the grid of the
+        potential rather than on a finer one, before and after building it."""
+        return self._coarse_grid
+
+    def _on_own_grid(self):
+        if self.coarse_grid:
+            return self
+        new = copy.copy(self)
+        new._coarse_grid = True
+        return new
 
     def _evaluates_finer_grid(self) -> bool:
         return (
-            self._coarse_gpts is None
+            not self.coarse_grid
+            and self._coarse_gpts is None
             and transmission_oversampling() > 1.0
             # without an aperture the transmission function has modulus one on the
             # grid of the waves, which limiting it to that grid would change
@@ -2028,9 +2118,10 @@ def _share_transmission_functions(
     they need of it (see `_SharedTransmissionFunctions`).
 
     The tasks of a crystal share its pool of unit slices already (see
-    `CrystalPotential._partition_args`), which is all they need.
+    `CrystalPotential._partition_args`), which is all they need, and a built potential
+    holds its slices on the finer grid.
     """
-    if isinstance(potential, CrystalPotential):
+    if isinstance(potential, (CrystalPotential, PotentialArray)):
         return potential
     return _SharedTransmissionFunctions(potential, energies)  # type: ignore[arg-type]
 
@@ -2043,6 +2134,8 @@ def _evaluate_shared_transmission_functions(
     shared = _share_transmission_functions(configuration, energies)
     if isinstance(shared, _SharedTransmissionFunctions):
         return shared.evaluate()
+    if isinstance(shared, PotentialArray):
+        return shared
     assert isinstance(shared, CrystalPotential)
     # its members hold the pool made by partitioning it
     with shared._holding_build_state():
@@ -2372,6 +2465,13 @@ class Potential(_FieldBuilderFromAtoms, _PotentialBuilder):
         `slice_thickness` (or their defaults) are commensurate with the atoms, as
         described above. If False, they are the plain grid and uniform slices.
         `gpts`, `num_slices` and a sequence of slice thicknesses are not affected.
+    coarse_grid : bool, optional
+        If True, the transmission functions are evaluated on the grid of the potential.
+        If False (default), the Fourier multislice and PRISM evaluate them on a finer
+        grid (see the configuration `potential.transmission-oversampling`), which is
+        more accurate at high scattering angles, above all for heavy elements. The
+        built potential then holds its slices on both grids and takes four times the
+        memory.
     """
 
     _exclude_from_copy = ("parametrization", "projection")
@@ -2395,7 +2495,10 @@ class Potential(_FieldBuilderFromAtoms, _PotentialBuilder):
         device: str | None = None,
         num_slices: int | None = None,
         commensurate: bool = True,
+        coarse_grid: bool = False,
     ):
+        self._coarse_grid = bool(coarse_grid)
+
         if integrator is None:
             if projection == "finite":
                 integrator = QuadratureProjectionIntegrals(
@@ -2867,10 +2970,13 @@ class PotentialArray(BasePotential, FieldArray):
     The potential array represents slices of the electrostatic potential as an array.
     All other potentials build potential arrays.
 
-    The array holds the grid of the waves only, so its transmission functions are
-    evaluated there. Those of a potential that is not built are evaluated on a finer
-    grid (see the configuration `potential.transmission-oversampling`), which is more
-    accurate at high scattering angles, above all for heavy elements.
+    One built from a potential also holds the slices on the finer grid that the Fourier
+    multislice and PRISM evaluate the transmission functions on (see the configuration
+    `potential.transmission-oversampling`), so that it scatters as the potential it was
+    built from does. They take three times the memory of the array; build a potential
+    made with ``coarse_grid=True`` to leave them out. Indexing, tiling, copying between
+    devices, saving, and sums with and multiples of built potentials keep them. An
+    array given here, or changed after it was built, has its own grid only.
 
     Parameters
     ----------
@@ -2905,9 +3011,13 @@ class PotentialArray(BasePotential, FieldArray):
 
     _base_dims = 3
 
-    # The same slices on the finer grid of the transmission functions: kept by the pool
-    # of a CrystalPotential only.
-    _finer_array: Optional[np.ndarray] = None
+    # The same slices on the finer grid of the transmission functions, and the checksum
+    # of the array they belong to. Set them with `_set_finer_array` only, and read them
+    # with `_valid_finer_array`. The class has them for objects pickled without.
+    _finer_array: Optional[np.ndarray | da.core.Array] = None
+    _finer_checksum: Optional[int] = None
+
+    _eq_exclude = ("_finer_checksum",)
 
     def __init__(
         self,
@@ -2935,6 +3045,262 @@ class PotentialArray(BasePotential, FieldArray):
             ensemble_axes_metadata=ensemble_axes_metadata,
             metadata=metadata,
         )
+        self._set_finer_array(None)
+
+    def _set_finer_array(self, finer_array, checked: bool = True):
+        """Give this potential its slices on the finer grid of the transmission
+        functions, which belong to its array as it is now. Without `checked` the array
+        is trusted not to change."""
+        self._finer_array = finer_array
+        self._finer_checksum = None
+        if checked and finer_array is not None and not self.is_lazy:
+            self._finer_checksum = array_checksum(self._array)
+
+    def _valid_finer_array(self):
+        """The slices on the finer grid, or None without them. They are dropped when the
+        array was changed in place after they were made, which they do not show."""
+        if (
+            self._finer_checksum is not None
+            and array_checksum(self._array) != self._finer_checksum
+        ):
+            warnings.warn(
+                "The array of the built potential was changed after it was built, so "
+                "its transmission functions are evaluated on the grid of the array "
+                "rather than on a finer one, which is less accurate at high scattering "
+                "angles. Build a potential made with coarse_grid=True to always do so.",
+                stacklevel=_stacklevel_outside_package(),
+            )
+            self._set_finer_array(None)
+        return self._finer_array
+
+    def _pass_finer_array(self, new: PotentialArray, operation: Callable):
+        """`new`, made from this potential by an operation on its array, with the slices
+        on the finer grid that the same `operation` makes of this potential there."""
+        if self._valid_finer_array() is not None:
+            new._set_finer_array(operation(self._on_finer_grid())._array)
+        return new
+
+    def _evaluates_finer_grid(self) -> bool:
+        return (
+            self._finer_array is not None
+            and transmission_oversampling() > 1.0
+            and float(config.get("antialias.cutoff")) < 1.0
+        )
+
+    def _finer_gpts(self) -> tuple[int, int]:
+        assert self._finer_array is not None
+        return self._finer_array.shape[-2:]
+
+    def _on_finer_grid(self) -> PotentialArray:
+        """The slices on the finer grid as a potential of their own."""
+        assert self._finer_array is not None
+        kwargs = self._copy_kwargs(exclude=("array", "sampling"))
+        return PotentialArray(self._finer_array, **kwargs)
+
+    def _on_own_grid(self) -> PotentialArray:
+        if self._finer_array is None:
+            return self
+        new = copy.copy(self)
+        new._set_finer_array(None)
+        return new
+
+    @classmethod
+    def _from_arrays(cls, array, finer_array, kwargs) -> PotentialArray:
+        new = cls(array, **kwargs)
+        new._set_finer_array(finer_array, checked=False)
+        return new
+
+    @property
+    def _arrays(self) -> tuple:
+        if self._finer_array is None:
+            return super()._arrays
+        return self.array, self._finer_array
+
+    def _replace_arrays(self, arrays: tuple):
+        super()._replace_arrays(arrays[:1])
+        self._set_finer_array(*(arrays[1:] or (None,)))
+
+    def _replace_array(self, array):
+        # a new array, which the slices on the finer grid do not belong to
+        super()._replace_array(array)
+        self._set_finer_array(None)
+
+    def __getitem__(self, items):
+        return self._pass_finer_array(super().__getitem__(items), lambda p: p[items])
+
+    def tile(self, repetitions: tuple[int, int] | tuple[int, int, int]):
+        return self._pass_finer_array(
+            super().tile(repetitions), lambda p: p.tile(repetitions)
+        )
+
+    tile.__doc__ = FieldArray.tile.__doc__
+
+    def expand_dims(self, axis=None, axis_metadata=None):
+        return self._pass_finer_array(
+            super().expand_dims(axis, axis_metadata),
+            lambda p: p.expand_dims(axis, axis_metadata),
+        )
+
+    expand_dims.__doc__ = FieldArray.expand_dims.__doc__
+
+    def squeeze(self, axis=None):
+        new = super().squeeze(axis)
+        if new is self:
+            return new
+        return self._pass_finer_array(new, lambda p: p.squeeze(axis))
+
+    squeeze.__doc__ = FieldArray.squeeze.__doc__
+
+    def _finer_chunks(self) -> tuple:
+        """The chunks of the slices on the finer grid, for those of the array."""
+        return self._lazy_array.chunks[: self.ensemble_dims] + (-1,) * self._base_dims
+
+    def rechunk(self, chunks: Chunks, **kwargs):
+        new = super().rechunk(chunks, **kwargs)
+        return self._pass_finer_array(
+            new,
+            lambda p: super(PotentialArray, p).rechunk(new._finer_chunks()),
+        )
+
+    rechunk.__doc__ = FieldArray.rechunk.__doc__
+
+    def ensure_lazy(self, chunks: Chunks = "auto"):
+        if self.is_lazy:
+            return self
+        new = super().ensure_lazy(chunks)
+        return self._pass_finer_array(
+            new, lambda p: p.ensure_lazy(new._finer_chunks())
+        )
+
+    ensure_lazy.__doc__ = FieldArray.ensure_lazy.__doc__
+
+    def ensure_computed(self, **kwargs):
+        if not self.is_lazy:
+            return self
+        new = self._from_arrays(
+            self._array, self._finer_array, self._copy_kwargs(exclude=("array",))
+        )
+        return new.compute(**kwargs)
+
+    ensure_computed.__doc__ = FieldArray.ensure_computed.__doc__
+
+    def copy_to_device(self, device: str):
+        return self._pass_finer_array(
+            super().copy_to_device(device), lambda p: p.copy_to_device(device)
+        )
+
+    copy_to_device.__doc__ = FieldArray.copy_to_device.__doc__
+
+    def _arithmetic(self, other, func: str):
+        new = super()._arithmetic(other, func)
+        if new is NotImplemented:
+            return new
+        # the operations that are the same whichever grid they are done on
+        name = func.strip("_").removeprefix("i")
+        if isinstance(other, Number) and name in ("mul", "rmul", "truediv"):
+            return self._pass_finer_array(new, lambda p: p._arithmetic(other, func))
+        if (
+            isinstance(other, PotentialArray)
+            and name in ("add", "sub")
+            and other._valid_finer_array() is not None
+            and self._finer_array is not None
+            and self._finer_gpts() == other._finer_gpts()
+        ):
+            finer = other._on_finer_grid()
+            return self._pass_finer_array(new, lambda p: p._arithmetic(finer, func))
+        return new
+
+    def _reduction(self, reduction_func: str, axes=None, **kwargs):
+        new = super()._reduction(reduction_func, axes, **kwargs)
+        if axes is None or reduction_func not in ("mean", "sum"):
+            return new
+        return self._pass_finer_array(
+            new, lambda p: p._reduction(reduction_func, axes, **kwargs)
+        )
+
+    def _stack(self, array_objects, axis_metadata, axis):  # type: ignore[override]
+        new = super()._stack(array_objects, axis_metadata, axis)
+        if any(p._valid_finer_array() is None for p in array_objects):
+            return new
+        finer = [p._on_finer_grid() for p in array_objects]
+        if len({p.shape for p in finer}) == 1:
+            new._set_finer_array(finer[0]._stack(finer, axis_metadata, axis)._array)
+        return new
+
+    def _partition_args(self, chunks: Optional[Chunks] = None, lazy: bool = True):
+        if self._valid_finer_array() is None:
+            return super()._partition_args(chunks, lazy)
+        if not lazy and self.is_lazy:
+            return self.ensure_computed()._partition_args(chunks, lazy)
+        if chunks is None and self.is_lazy:
+            chunks = self._lazy_array.chunks[: self.ensemble_dims]
+
+        (blocks,) = super()._partition_args(chunks, lazy)
+        (finer,) = self._on_finer_grid()._partition_args(chunks, lazy)
+        ndims = len(self.ensemble_shape)
+
+        def combine(*args):
+            (array, axes_metadata), (finer_array, _) = unpack_blockwise_args(args)
+            return _wrap_with_array((array, axes_metadata, finer_array), ndims)
+
+        if lazy:
+            axes = tuple(range(ndims))
+            combined = da.blockwise(
+                combine,
+                axes,
+                blocks,
+                axes,
+                finer,
+                axes,
+                align_arrays=False,
+                dtype=object,
+                meta=np.array((), dtype=object),
+            )
+        else:
+            combined = np.empty(blocks.shape, dtype=object)
+            for index in np.ndindex(blocks.shape):
+                array, axes_metadata = blocks[index]
+                itemset(combined, index, (array, axes_metadata, finer[index][0]))
+        return (combined,)
+
+    @classmethod
+    def _from_partitioned_args_func(cls, *args, **kwargs):
+        block = unpack_blockwise_args(args)[0]
+        if len(block) == 2:
+            return super()._from_partitioned_args_func(*args, **kwargs)
+        array, axes_metadata, finer_array = block
+        new = cls._from_arrays(
+            array, finer_array, {**kwargs, "ensemble_axes_metadata": axes_metadata}
+        )
+        return _wrap_with_array(new, new.ensemble_dims)
+
+    def generate_transmission_functions(
+        self, energy: float, first_slice: int = 0, last_slice: Optional[int] = None
+    ):
+        if not self._evaluates_finer_grid() or self._valid_finer_array() is None:
+            yield from super().generate_transmission_functions(
+                energy, first_slice, last_slice
+            )
+            return
+
+        self._warn_if_ensemble()
+        first_slice, last_slice = self._slice_range(first_slice, last_slice)
+        potential = self.ensure_computed(progress_bar=False)
+        transmission = finer_grid_transmission(
+            self._valid_gpts, self._valid_sampling, self._finer_gpts(), self.device
+        )
+        sigma = float(energy2sigma(energy))
+        exit_plane_after = self._exit_plane_after
+        member = (0,) * len(self.ensemble_shape)
+        for i in range(first_slice, last_slice):
+            slic = TransmissionFunction(
+                transmission(None, potential._finer_array[member + (i,)], sigma)[None],
+                slice_thickness=self.slice_thickness[i : i + 1],
+                extent=self.extent,
+                energy=energy,
+            )
+            slic._exit_planes = tuple(np.where(exit_plane_after[i : i + 1])[0])
+            yield slic
 
     @staticmethod
     def _transmission_function(array, energy):
@@ -3938,12 +4304,11 @@ class CrystalPotential(_PotentialBuilder):
         if lazy:
             if unit_is_lazy:
                 # one task of this graph, which every block depends on
-                lazy_unit = dask.delayed(
-                    partial(
-                        potential_unit.__class__,
-                        **potential_unit._copy_kwargs(exclude=("array",)),
-                    )
-                )(potential_unit.array)
+                lazy_unit = dask.delayed(potential_unit._from_arrays)(
+                    potential_unit.array,
+                    potential_unit._finer_array,
+                    potential_unit._copy_kwargs(exclude=("array",)),
+                )
             else:
                 lazy_unit = dask.delayed(potential_unit)
 
@@ -4139,55 +4504,24 @@ class CrystalPotential(_PotentialBuilder):
         if surface_repetitions is not None:
             units = _surface_units(pool_unit, True, surface_repetitions)
 
-        finer_array = None
-        if pool_unit._evaluates_finer_grid():
-            potentials, finer_array = cls._build_on_both_grids(pool_unit)
-            if units is not None:
+        potentials = pool_unit.build(lazy=False)
+
+        if units is not None:
+            finer_array = potentials._finer_array
+            if finer_array is not None:
                 finer_array = cls._append_surface_stack(
                     finer_array,
                     pool_unit._on_finer_grid(),  # type: ignore[attr-defined]
                     units,
                 )
-        else:
-            potentials = pool_unit.build(lazy=False)
-
-        if units is not None:
             potentials = potentials.__class__(
                 cls._append_surface_stack(potentials.array, pool_unit, units),
                 slice_thickness=tuple(pool_unit.slice_thickness) * (1 + units.stack),
                 extent=potentials.extent,
                 ensemble_axes_metadata=potentials.ensemble_axes_metadata,
             )
-        potentials._finer_array = finer_array
+            potentials._set_finer_array(finer_array, checked=False)
         return potentials
-
-    @staticmethod
-    def _build_on_both_grids(unit: _PotentialBuilder):
-        """The built unit and, as an array with the same axes, its slices on the finer
-        grid. Each configuration is made once for both: one of a `GPAWPotential` may
-        hold a calculator that is read from a file."""
-        xp = get_array_module(unit.device)
-        finer = []
-
-        def add(configuration):
-            slices = configuration._on_finer_grid().generate_slices()
-            finer.append(xp.concatenate([s.array for s in slices]))
-
-        if not unit.ensemble_shape:
-            add(unit)
-            return unit.build(lazy=False), finer[0]
-
-        def members():
-            for index, _, block in unit.generate_blocks(1):
-                configuration = block.item()
-                del block
-                yield index, configuration
-                # while the caller holds this configuration, before the next is made
-                add(configuration)
-                del configuration
-
-        built = unit.build(lazy=False, _members=members())
-        return built, xp.stack(finer).reshape(unit.ensemble_shape + finer[0].shape)
 
     @classmethod
     def _append_surface_stack(cls, array, pool_unit: BasePotential, units):
@@ -4240,7 +4574,7 @@ class CrystalPotential(_PotentialBuilder):
                 integrator=pool_unit.integrator,
                 device=pool_unit.device,
             )
-            array = potential.build(lazy=False).array
+            array = potential._on_own_grid().build(lazy=False).array
             stack = array[n_vacuum : n_vacuum + n_unit * units.stack].copy()
             stack[0] += array[:n_vacuum].sum(0)
             stack[-1] += array[array.shape[0] - n_vacuum :].sum(0)
@@ -4255,6 +4589,20 @@ class CrystalPotential(_PotentialBuilder):
             and self.potential_unit._evaluates_finer_grid()
         )
 
+    @property
+    def coarse_grid(self) -> bool:
+        return getattr(self.potential_unit, "coarse_grid", False)
+
+    def _on_own_grid(self):
+        new = copy.copy(self)
+        new._potential_unit = self.potential_unit._on_own_grid()
+        return new
+
+    def _holding_slices_of_units(self):
+        new = copy.copy(self)
+        new._shared_pool = self._built_pool()
+        return new
+
     def _finer_gpts(self) -> tuple[int, int]:
         n, m = self.potential_unit._finer_gpts()  # type: ignore[attr-defined]
         return n * self.repetitions[0], m * self.repetitions[1]
@@ -4262,7 +4610,8 @@ class CrystalPotential(_PotentialBuilder):
     def _on_finer_grid(self):
         finer = super()._on_finer_grid()
         finer._potential_unit = self.potential_unit._on_finer_grid()
-        finer._shared_pool = finer._member_pools = None
+        finer._shared_pool = self._built_pool()._on_finer_grid()
+        finer._member_pools = None
         return finer
 
     def generate_transmission_functions(
@@ -4279,32 +4628,22 @@ class CrystalPotential(_PotentialBuilder):
         xp = get_array_module(self.device)
         unit = self.potential_unit
         finer_array = pool._finer_array
+        tile_xy = self.repetitions[:2]
         drawn_tiles = self._draw_mosaic(finer_array.shape[0])
+        # the transmission function of a mosaic of configurations has frequencies that
+        # those of its tiles do not, so it is evaluated whole
+        grid = unit if drawn_tiles is None else self
         transmission = finer_grid_transmission(
-            unit._valid_gpts,
-            unit._valid_sampling,
-            finer_array.shape[-2:],
-            self.device,
-            # a mosaic has frequencies that its tiles do not, so the aperture is
-            # applied to the whole of it, and only there
-            aperture=drawn_tiles is None,
+            grid._valid_gpts, grid._valid_sampling, grid._finer_gpts(), self.device
         )
         sigma = float(energy2sigma(energy))
-        tile_xy = self.repetitions[:2]
         pool_indices = self._pool_indices()
         exit_plane_after = self._exit_plane_after
-        aperture = AntialiasAperture()
 
         # The transmission functions of the unit are kept, and those of the crystal for
         # as long as someone else does, so that repeated slices are one object.
-        units: dict[tuple[int, int], np.ndarray] = {}
+        units: dict[int, np.ndarray] = {}
         tiled: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
-
-        def unit_transmission(configuration: int, j: int) -> np.ndarray:
-            key = (configuration, j)
-            if key not in units:
-                units[key] = transmission(None, finer_array[key], sigma)
-            return units[key]
 
         for i in range(first_slice, last_slice):
             j = int(pool_indices[i])
@@ -4315,26 +4654,22 @@ class CrystalPotential(_PotentialBuilder):
                 slic = tiled.get((j, exit_planes))
             if slic is None:
                 if drawn_tiles is None:
-                    array = xp.tile(unit_transmission(0, j), tile_xy)
+                    if j not in units:
+                        units[j] = transmission(None, finer_array[0, j], sigma)
+                    array = xp.tile(units[j], tile_xy)
                 else:
                     tiles = drawn_tiles[i // len(unit)]
-                    array = xp.concatenate(
-                        [
-                            xp.concatenate(
-                                [unit_transmission(int(c), j) for c in row], axis=1
-                            )
-                            for row in tiles
-                        ],
-                        axis=0,
+                    rows = [[finer_array[int(c), j] for c in row] for row in tiles]
+                    field = xp.concatenate(
+                        [xp.concatenate(row, axis=1) for row in rows], axis=0
                     )
+                    array = transmission(None, field, sigma)
                 slic = TransmissionFunction(
                     array[None],
                     slice_thickness=self.slice_thickness[i : i + 1],
                     extent=self.extent,
                     energy=energy,
                 )
-                if drawn_tiles is not None:
-                    slic = aperture.bandlimit(slic, in_place=True)
                 slic._exit_planes = exit_planes
                 if drawn_tiles is None:
                     tiled[(j, exit_planes)] = slic
@@ -4456,11 +4791,8 @@ class CrystalPotential(_PotentialBuilder):
 
         assert isinstance(potentials, PotentialArray)
 
-        finer_array = potentials._finer_array
         if len(potentials.shape) == 3:
             potentials = potentials.expand_dims(axis=0)
-            if finer_array is not None:
-                finer_array = finer_array[None]
 
         # A lazily-built PotentialArray unit (the default of Potential.build())
         # carries a dask array, and tiling it would yield dask-backed slices:
@@ -4471,12 +4803,11 @@ class CrystalPotential(_PotentialBuilder):
         # memory; this covers direct calls. The synchronous scheduler keeps a
         # compute that runs inside a task from starting a nested thread pool,
         # and CuPy kernels from running concurrently.
-        built = potentials.ensure_computed(scheduler="synchronous", progress_bar=False)
-        if finer_array is not None:
-            if built is potentials:
-                built = copy.copy(potentials)
-            built._finer_array = finer_array
-        return built
+        potentials = potentials.ensure_computed(
+            scheduler="synchronous", progress_bar=False
+        )
+        potentials._valid_finer_array()
+        return potentials
 
     def _mixing_rng(self) -> np.random.Generator:
         # The seed of the first member, as the pool uses (see `_built_pool`), or,

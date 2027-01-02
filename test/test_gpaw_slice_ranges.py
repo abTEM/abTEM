@@ -175,3 +175,17 @@ def test_a_slice_range_outside_the_potential_raises(calculator):
     for first_slice, last_slice in ((-1, None), (0, len(potential) + 1)):
         with pytest.raises(ValueError, match="slice range"):
             list(potential.generate_slices(first_slice, last_slice))
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_the_built_potential_scatters_as_the_unbuilt_one_on_either_grid(
+    calculator, lazy
+):
+    waves = {}
+    for coarse_grid in (False, True):
+        potential = _potential(calculator, coarse_grid=coarse_grid)
+        built = potential.build(lazy=lazy)
+        assert (built._finer_array is None) == coarse_grid
+        waves[coarse_grid] = _exit_wave(potential, lazy)
+        assert _relative_difference(_exit_wave(built, lazy), waves[coarse_grid]) < 1e-10
+    assert _relative_difference(waves[True], waves[False]) > 1e-4

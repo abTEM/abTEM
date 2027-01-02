@@ -37,8 +37,10 @@ Features:
   shift is several radians, and frequencies of the potential beyond the waves' grid change the scattering inside
   the aperture: with pixels of 0.05 Å the signal of a gold atom at 60-120 mrad and 200 kV is 2 % too high, where it
   was 21-23 %, and that of SrTiO3 changes by 4-6 %. The config key `potential.transmission-oversampling` sets the
-  factor; 1 gives the results of the grid of the waves, as does a potential built with `build()`, whose array holds
-  only that grid, and the real-space multislice
+  factor; 1 gives the results of the grid of the waves, which the real-space multislice still uses. A potential built
+  with `build()` scatters as the unbuilt one: it holds its slices on both grids, so **a built potential takes four
+  times the memory**. `Potential`, `GPAWPotential` and `ChargeDensityPotential` made with `coarse_grid=True` use the
+  grid of the waves, built or not
   ([PR #761](https://github.com/abTEM/abTEM/pull/761))
 
 Bugfixes:
