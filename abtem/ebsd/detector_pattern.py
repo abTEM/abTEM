@@ -399,8 +399,10 @@ class EBSDDetectorPattern(CopyMixin, EqualityMixin):
             )
             beam = incident.copy()
 
-            for index, potential_slice in enumerate(configuration.generate_slices()):
-                potential_slice = potential_slice.copy_to_device(self._device)
+            for index, transmission in enumerate(
+                configuration.generate_transmission_functions(self._energy)
+            ):
+                transmission = transmission.copy_to_device(self._device)
 
                 # the beam arriving at the slice, as in EBSD
                 atoms = sliced.get_atoms_in_slices(index)
@@ -418,10 +420,6 @@ class EBSDDetectorPattern(CopyMixin, EqualityMixin):
                             weight * values / values.mean()
                         )
 
-                transmission = aperture.bandlimit(
-                    potential_slice.transmission_function(energy=self._energy),
-                    in_place=True,
-                )
                 beam = conventional_multislice_step(
                     beam,
                     transmission,

@@ -446,6 +446,7 @@ class TestMultisliceWithChunking:
                 f"max diff={np.abs(ref.array - result.array).max()}"
             )
 
+    @pytest.mark.usefixtures("normal_transmission_grid")
     def test_chunked_matches_prebuilt_potential_array(self, si_potential):
         """Chunked unbuilt potential must match passing a pre-built PotentialArray.
 
@@ -504,6 +505,7 @@ class TestMultisliceWithChunking:
         assert np.allclose(ref.array, result.array)
 
     @devices
+    @pytest.mark.usefixtures("normal_transmission_grid")
     @pytest.mark.parametrize("lazy", [False, True], ids=["eager", "lazy"])
     @pytest.mark.parametrize("value", [None, -1], ids=repr)
     def test_multislice_with_an_invalid_slice_chunk_size_matches_auto(
@@ -914,6 +916,7 @@ class TestCrystalPotentialChunking:
         assert len(chunks) == len(crystal) == 8
         assert len(calls) == 1
 
+    @pytest.mark.usefixtures("normal_transmission_grid")
     @pytest.mark.parametrize("lazy", [False, True])
     def test_frozen_phonon_multislice_matches_the_built_crystal(self, lazy):
         """Simulating the crystal directly and simulating crystal.build() use
@@ -945,6 +948,7 @@ class TestCrystalPotentialChunking:
             result, expected, rtol=0, atol=1e-5 * np.abs(expected).max()
         )
 
+    @pytest.mark.usefixtures("normal_transmission_grid")
     def test_frozen_phonon_prism_matches_the_built_crystal(self):
         """PRISM builds its S-matrix through the same chunked slices."""
 
@@ -2220,6 +2224,7 @@ class TestAutoChunkSizeCountsTheEnsembleAxis:
         assert max(chunk_lengths(1)) == 8
         assert max(chunk_lengths(4)) == 2
 
+    @pytest.mark.usefixtures("normal_transmission_grid")
     def test_multislice_prices_a_slice_of_one_configuration(self, monkeypatch):
         """Multislice hands each configuration over with an ensemble axis of
         length 1, so its chunk size does not change."""

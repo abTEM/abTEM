@@ -1049,6 +1049,7 @@ _fft = SimpleNamespace(
     irfftn=_fft_func("irfftn"),
     fft=_fft_func("fft"),
     ifft=_fft_func("ifft"),
+    irfft=_fft_func("irfft"),
     fftshift=_fft_shift_func("fftshift"),
     ifftshift=_fft_shift_func("ifftshift"),
     fftfreq=fftfreq,

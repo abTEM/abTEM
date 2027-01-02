@@ -185,7 +185,7 @@ def featureless(monkeypatch):
     def without_scattering(*args, **kwargs):
         potential, emission = prepare(*args, **kwargs)
         vacuum = abtem.PotentialArray(
-            np.zeros_like(np.asarray(potential.array)),
+            np.zeros((potential.num_slices, *potential.gpts), dtype=np.float32),
             slice_thickness=potential.slice_thickness,
             extent=potential.extent,
         )

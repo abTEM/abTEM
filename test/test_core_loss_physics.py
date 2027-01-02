@@ -726,9 +726,10 @@ def test_scan_sites_follow_frozen_phonon_displacements(device, lazy, method):
     potential, _, displaced = _frozen_phonon_potential(device)
 
     if method == "multislice" and lazy:
-        # Precondition: the potential is pre-built, so the sites of each
-        # configuration must travel with that configuration's block of a
-        # PotentialArray, which carries no atoms.
+        # Precondition: the transmission functions are evaluated once for all blocks
+        # of the scan, so the sites of each configuration must travel with that
+        # configuration's block of them, which carries no atoms.
+        from abtem.potentials.iam import _SharedTransmissionFunctions
         from abtem.waves import _prebuild_reused_potential
 
         probe = abtem.Probe(energy=100e3, semiangle_cutoff=25, device=device)
@@ -741,7 +742,7 @@ def test_scan_sites_follow_frozen_phonon_displacements(device, lazy, method):
             max_batch=40, lazy=True,
         )
         assert isinstance(
-            _prebuild_reused_potential(potential, waves), abtem.PotentialArray
+            _prebuild_reused_potential(potential, waves), _SharedTransmissionFunctions
         )
 
     images = _core_loss_scan(potential, method, lazy, device).sum((-2, -1))

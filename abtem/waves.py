@@ -67,12 +67,19 @@ from abtem.measurements import (
 from abtem.multislice import (
     _DETECTORS_ELASTIC_MESSAGE,
     _FULL_EXPANSION_SCOPE_MESSAGE,
+    FourierMultislice,
     MultisliceTransform,
     _is_full_expansion_scope,
     _uses_phase_scramble_mixing,
     transition_potential_multislice_and_detect,
 )
-from abtem.potentials.iam import BasePotential, PotentialArray, validate_potential
+from abtem.potentials.iam import (
+    BasePotential,
+    PotentialArray,
+    _share_transmission_functions,
+    _SharedTransmissionFunctions,
+    validate_potential,
+)
 from abtem.scan import BaseScan, CustomScan, GridScan, validate_scan
 from abtem.slicing import SliceIndexedAtoms
 from abtem.distributions import (
@@ -194,7 +201,7 @@ def _max_batch_with_exit_planes(
 
 
 def _prebuild_reused_potential(
-    potential: Optional[BasePotential], waves: Waves
+    potential: Optional[BasePotential], waves: Waves, algorithm=None
 ) -> Optional[BasePotential]:
     """Build an unbuilt potential once, up front, if it is about to be reused
     across more than one lazy chunk of ``waves`` (e.g. a scan over many probe
@@ -211,6 +218,10 @@ def _prebuild_reused_potential(
     A phase-scrambled crystal is not built (`CrystalPotential.build` refuses it):
     every chunk generates its mixed slices itself, from the same seeds (see
     `CrystalPotential._draw_scramble_phases`).
+
+    The Fourier multislice (`algorithm`, the default when None) of a potential that
+    evaluates its transmission functions on a finer grid shares those instead (see
+    `_share_transmission_functions`).
     """
     if (
         potential is None
@@ -224,6 +235,23 @@ def _prebuild_reused_potential(
         return potential
 
     chunk_size = estimate_potential_chunk_size(potential.gpts, potential.device)
+
+    if potential._evaluates_finer_grid() and (
+        algorithm is None or isinstance(algorithm, FourierMultislice)
+    ):
+        from abtem.core.axes import EnergyAxis
+
+        energies: tuple[float, ...] = (waves.energy,)
+        for axis in waves.ensemble_axes_metadata:
+            if isinstance(axis, EnergyAxis):
+                energies = tuple(axis.values)
+        shared = _share_transmission_functions(potential, energies)
+        if (
+            isinstance(shared, _SharedTransmissionFunctions)
+            and potential.num_slices * shared._memory > chunk_size
+        ):
+            return potential
+        return shared
 
     if potential.num_slices <= chunk_size:
         potential = potential.build()
@@ -2154,7 +2182,9 @@ class Waves(BaseWaves, ArrayObject):
         # ensemble, every configuration ionised the first one's atoms.
         sites = _resolve_scattering_sites(potential, sites)
 
-        potential = _prebuild_reused_potential(potential, self)
+        potential = _prebuild_reused_potential(
+            potential, self, multislice_func_kwargs.get("algorithm")
+        )
 
         # One entry per transition potential, each a list over detectors. The
         # elastic multislice and the scattered waves are shared across
@@ -2256,7 +2286,9 @@ class Waves(BaseWaves, ArrayObject):
             (if no detector(s) given).
         """
         potential = validate_potential(potential, self)
-        potential = _prebuild_reused_potential(potential, self)
+        potential = _prebuild_reused_potential(
+            potential, self, multislice_func_kwargs.get("algorithm")
+        )
 
         multislice_transform = MultisliceTransform(
             potential=potential, detectors=detectors, **multislice_func_kwargs
@@ -3339,7 +3371,9 @@ class Probe(WavesBuilder):
                     waves = waves.rechunk(tuple(chunks))
                     break
 
-        potential = _prebuild_reused_potential(potential, waves)
+        potential = _prebuild_reused_potential(
+            potential, waves, multislice_func_kwargs.get("algorithm")
+        )
 
         multislice = MultisliceTransform(potential, detectors, **multislice_func_kwargs)
 

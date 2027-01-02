@@ -32,6 +32,14 @@ Features:
   electrostatic potential, vector potential and magnetic field from the same calculator(s) in one call,
   returning a `GPAWMagneticFields` bundle with `.tile()`, `.combined_potential()` and `.show()`
   ([PR #326](https://github.com/abTEM/abTEM/pull/326))
+- Behaviour change: the Fourier multislice and PRISM evaluate transmission functions on a grid 1.75 times finer
+  than that of the waves and keep their frequencies inside the antialiasing aperture. Near a heavy nucleus the phase
+  shift is several radians, and frequencies of the potential beyond the waves' grid change the scattering inside
+  the aperture: with pixels of 0.05 Å the signal of a gold atom at 60-120 mrad and 200 kV is 2 % too high, where it
+  was 21-23 %, and that of SrTiO3 changes by 4-6 %. The config key `potential.transmission-oversampling` sets the
+  factor; 1 gives the results of the grid of the waves, as does a potential built with `build()`, whose array holds
+  only that grid, and the real-space multislice
+  ([PR #761](https://github.com/abTEM/abTEM/pull/761))
 
 Bugfixes:
 

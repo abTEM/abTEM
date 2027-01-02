@@ -1956,12 +1956,7 @@ def _prism_eels_common_setup(
     antialias_aperture = AntialiasAperture()
     propagator = FreeSpacePropagator()
 
-    transmissions = [
-        antialias_aperture.bandlimit(
-            s.transmission_function(energy=energy), in_place=False
-        )
-        for s in potential.generate_slices()
-    ]
+    transmissions = list(potential.generate_transmission_functions(energy))
 
     # Arrives as one graph node shared by every task on this worker, so
     # match on a private view rather than mutating it. See _task_local.

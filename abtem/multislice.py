@@ -1227,6 +1227,13 @@ def multislice_and_detect(
             potential_slices = potential_configuration.generate_slices(
                 energy=waves._valid_energy
             )
+        elif (
+            isinstance(algorithm, FourierMultislice)
+            and potential_configuration._evaluates_finer_grid()
+        ):
+            potential_slices = potential_configuration.generate_transmission_functions(
+                waves._valid_energy
+            )
         else:
             # One stream of slices across the chunks: the last slice of a chunk
             # looks ahead to the first slice of the next one, so only the exit
@@ -1584,8 +1591,22 @@ def transition_potential_multislice_and_detect(
         # conventional_multislice_step, see iam.py:1300-1302). Single-channel
         # visits each slice exactly once, so caching is pure memory overhead and
         # we stream slices instead.
+        finer_grid = (
+            isinstance(algorithm, FourierMultislice)
+            and potential_configuration._evaluates_finer_grid()
+        )
+
+        def generate_slices():
+            if finer_grid:
+                return potential_configuration.generate_transmission_functions(
+                    waves_input._valid_energy
+                )
+            return potential_configuration.generate_slices()
+
         if double_channel:
-            if isinstance(algorithm, FourierMultislice):
+            if finer_grid:
+                slice_cache = list(generate_slices())
+            elif isinstance(algorithm, FourierMultislice):
                 # Dedup transmissions across z-repetitions. CrystalPotential's
                 # tile cache (iam.py CrystalPotential.generate_slices) yields the
                 # *same* PotentialArray object for every z-repetition of a unit
@@ -1631,7 +1652,7 @@ def transition_potential_multislice_and_detect(
         else:
             slice_cache = None
             n_outer = None
-            outer_iter = enumerate(potential_configuration.generate_slices())
+            outer_iter = enumerate(generate_slices())
 
         depth = 0.0
         for scatter_index, potential_slice in outer_iter:

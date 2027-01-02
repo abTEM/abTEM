@@ -142,6 +142,7 @@ def _built_array(potential):
 
 # 4 slices in chunks of 2, and 16 in chunks of 3, the last one short. Chunks of
 # one slice are taken by the configuration test below.
+@pytest.mark.usefixtures("normal_transmission_grid")
 @pytest.mark.parametrize("lazy", [False, True])
 def test_chunked_multislice_equals_the_multislice_of_the_built_potential(
     calculator, lazy
@@ -156,6 +157,7 @@ def test_chunked_multislice_equals_the_multislice_of_the_built_potential(
         assert _relative_difference(exit_wave, reference) < 1e-10, (reps, chunk_size)
 
 
+@pytest.mark.usefixtures("normal_transmission_grid")
 @pytest.mark.parametrize("chunk_size", [1, 3])
 def test_chunked_multislice_with_the_chunk_size_configuration(calculator, chunk_size):
     potential = _chunked_potential(calculator, (1, 1, 4))

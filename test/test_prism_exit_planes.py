@@ -130,6 +130,7 @@ def test_prism_exit_planes_with_a_ctf_series_match_multislice(
     )
 
 
+@pytest.mark.usefixtures("normal_transmission_grid")
 @pytest.mark.parametrize("lazy", [True, False])
 @pytest.mark.parametrize("frozen_phonons", [None, False, True])
 def test_prism_exit_planes_match_truncated_potentials(lazy, frozen_phonons):

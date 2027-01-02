@@ -669,6 +669,10 @@ class ChargeDensityPotential(_PotentialBuilder):
         else:
             ewald_potential = self._get_ewald_potential()
 
+        ewald_potential._integrator = self._finer_grid_integrator(
+            ewald_potential._integrator
+        )
+
         for slic in _generate_slices(
             array, ewald_potential, first_slice=first_slice, last_slice=last_slice
         ):

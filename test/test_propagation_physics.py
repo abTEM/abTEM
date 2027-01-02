@@ -829,25 +829,31 @@ def _single_atom_amplitude(symbol, energy, q):
 
 
 @devices
+@pytest.mark.parametrize(
+    "pixels_per_angstrom, oversampling, tolerance",
+    [(20, 1.75, 0.03), (40, 1.0, 0.04)],
+    ids=["finer grid", "fine waves"],
+)
 @pytest.mark.parametrize("projection", ["infinite", "finite"])
 @pytest.mark.parametrize(
     "offset", [(0.0, 0.0), (0.5, 0.5)], ids=["on a pixel", "between four"]
 )
 def test_a_gold_atom_scatters_with_the_amplitude_of_its_phase_shift(
-    offset, projection, device
+    offset, projection, pixels_per_angstrom, oversampling, tolerance, device
 ):
     """The 60-120 mrad signal of a plane wave through one gold atom.
 
     Gold is no weak scatterer: the phase shift sigma V is several radians near the
     nucleus, and the frequencies of V that the grid does not hold change the
-    transmission function inside the antialiasing aperture. The signal is therefore
-    less accurate than that of a light atom: 21 % to 23 % too high with pixels of
-    0.05 Å, and 2.5 % to 3.1 % with the pixels of 0.025 Å here, for either
-    projection. In abTEM 1.1.0 it also depended on where the atom was: at 0.025 Å
-    only the infinite projection with the atom on a pixel was within the tolerance.
+    transmission function inside the antialiasing aperture. With pixels of 0.05 Å the
+    signal is 21 % to 23 % too high when the transmission function is evaluated on the
+    grid of the waves, and 2.0 % to 2.3 % on the default finer grid. With pixels of
+    0.025 Å it is 2.5 % to 3.1 % too high on the grid of the waves. In abTEM 1.1.0 it
+    also depended on where the atom was.
     """
     energy, (inner, outer) = 200e3, (60.0, 120.0)
-    extent, gpts, thickness = (8.0, 7.0), (320, 280), 4.0
+    extent, thickness = (8.0, 7.0), 4.0
+    gpts = (8 * pixels_per_angstrom, 7 * pixels_per_angstrom)
 
     sampling = np.array(extent) / gpts
     position = (np.array(gpts) // 2 + offset) * sampling
@@ -864,11 +870,12 @@ def test_a_gold_atom_scatters_with_the_amplitude_of_its_phase_shift(
         projection=projection,
         device=device,
     )
-    signal = (
-        abtem.PlaneWave(energy=energy, device=device)
-        .multislice(potential, detectors=abtem.AnnularDetector(inner, outer))
-        .compute()
-    )
+    with abtem.config.set({"potential.transmission-oversampling": oversampling}):
+        signal = (
+            abtem.PlaneWave(energy=energy, device=device)
+            .multislice(potential, detectors=abtem.AnnularDetector(inner, outer))
+            .compute()
+        )
 
     q = np.hypot(
         np.fft.fftfreq(gpts[0], sampling[0])[:, None],
@@ -880,4 +887,4 @@ def test_a_gold_atom_scatters_with_the_amplitude_of_its_phase_shift(
     amplitude = _single_atom_amplitude("Au", energy, q)
     expected = (np.abs(amplitude) ** 2).sum() / np.prod(extent) ** 2
 
-    np.testing.assert_allclose(to_host_array(signal.array), expected, rtol=0.04)
+    np.testing.assert_allclose(to_host_array(signal.array), expected, rtol=tolerance)
