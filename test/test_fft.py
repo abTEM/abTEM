@@ -1,7 +1,9 @@
 """Tests for FFT helpers, in particular fast-radix transform-size handling."""
 
 import threading
+import time
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
@@ -474,6 +476,58 @@ def test_cached_fftw_convolution_is_thread_safe():
         thread.join()
 
     assert not failures
+
+
+@requires_pyfftw
+@pytest.mark.parametrize("threads", [1, 2])
+def test_concurrent_ffts_with_several_fftw_threads_are_right(threads):
+    # As in a lazy computation on the CPU: dask's threads each plan a transform on the
+    # array that holds the data, from wisdom. With `fftw.threads` above 1 the plans
+    # disturbed each other, and some returned an array of zeros.
+    rng = np.random.default_rng(20)
+    array, _ = _random_convolution_inputs(rng, batch=1, gpts=64)
+    expected = np.fft.fft2(array)
+
+    def transform(_):
+        result = abtem_fft._fftw_dispatch(array.copy(), "fft2", overwrite_x=True)
+        return np.allclose(result, expected, atol=1e-2)
+
+    # measured plans, the default, which conftest.py changes
+    settings = {"fftw.threads": threads, "fftw.planning_effort": "FFTW_MEASURE"}
+    with config.set(settings), ThreadPoolExecutor(8) as executor:
+        transform(0)
+        assert all(executor.map(transform, range(2000)))
+
+
+@requires_pyfftw
+def test_only_one_thread_makes_fftw_plans_at_a_time(monkeypatch):
+    # pyfftw sets the threads and the time limit of the planner outside its own lock
+    planning, together = [], []
+    make_plan = abtem_fft.pyfftw.FFTW
+
+    def recorded(*args, **kwargs):
+        planning.append(1)
+        together.append(len(planning))
+        time.sleep(0.005)
+        try:
+            return make_plan(*args, **kwargs)
+        finally:
+            planning.pop()
+
+    monkeypatch.setattr(abtem_fft.pyfftw, "FFTW", recorded)
+    array, kernel = _random_convolution_inputs(np.random.default_rng(21), gpts=16)
+
+    def transform(i):
+        if i % 2:
+            abtem_fft._fftw_dispatch(array.copy(), "ifft2", overwrite_x=True)
+        else:
+            abtem_fft.CachedFFTWConvolution()(array.copy(), kernel, True)
+
+    with ThreadPoolExecutor(4) as executor:
+        list(executor.map(transform, range(16)))
+
+    assert len(together) >= 24
+    assert max(together) == 1
 
 
 @requires_pyfftw

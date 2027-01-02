@@ -413,6 +413,24 @@ def _fftw_aligned(array: np.ndarray) -> np.ndarray:
     return _fftw_aligned_copy(array)
 
 
+_fftw_planning_lock = threading.Lock()
+
+
+def _plan_fftw(make_plan, *args, **kwargs) -> "pyfftw.FFTW":
+    """
+    ``make_plan(*args, **kwargs)``, which makes an FFTW plan, in one thread at a time.
+
+    Every plan in this module must be made here. pyfftw (0.15.1) locks the planning
+    itself, but sets the number of threads and the time limit of the planner, which are
+    global, before it takes that lock. FFTW changes the number of threads while it plans
+    a transform for several, so a second Python thread setting it meanwhile makes the
+    first look for the wrong wisdom. It is then told that there is none, or FFTW measures
+    a new plan despite ``FFTW_WISDOM_ONLY``, which overwrites the array with zeros.
+    """
+    with _fftw_planning_lock:
+        return make_plan(*args, **kwargs)
+
+
 def _new_fftw_object(
     array: np.ndarray,
     name: str,
@@ -427,7 +445,8 @@ def _new_fftw_object(
 
     direction = _fft_name_to_fftw_direction(name)
 
-    fftw_object = pyfftw.FFTW(
+    fftw_object = _plan_fftw(
+        pyfftw.FFTW,
         dummy,
         dummy,
         axes=axes,
@@ -577,7 +596,8 @@ def get_fftw_object(
         flags += ("FFTW_DESTROY_INPUT",)
 
     try:
-        fftw = pyfftw.FFTW(
+        fftw = _plan_fftw(
+            pyfftw.FFTW,
             array,
             array,
             axes=axes,
@@ -590,7 +610,7 @@ def get_fftw_object(
             raise
 
         if not allow_new_wisdom and config.get("fftw.allow_fallback"):
-            return getattr(pyfftw.builders, name)(array, axes=axes)
+            return _plan_fftw(getattr(pyfftw.builders, name), array, axes=axes)
 
         elif not allow_new_wisdom:
             raise
