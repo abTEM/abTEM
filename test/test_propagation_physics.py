@@ -19,10 +19,11 @@ import ase
 import numpy as np
 import pytest
 from ase import units
+from scipy.special import j0
 from utils import gpu, to_host_array
 
 import abtem
-from abtem.core.energy import energy2wavelength
+from abtem.core.energy import energy2sigma, energy2wavelength
 from abtem.multislice import FourierMultislice, RealSpaceMultislice
 
 devices = pytest.mark.parametrize("device", ["cpu", gpu])
@@ -809,3 +810,74 @@ def test_a_hydrogen_atom_scatters_with_its_born_cross_section(
     expected = born.sum() / np.prod(extent) ** 2
 
     np.testing.assert_allclose(to_host_array(signal.array), expected, rtol=1e-3)
+
+
+def _single_atom_amplitude(symbol, energy, q):
+    """The amplitude [Å^2] a thin atom scatters a plane wave with to frequency q [1/Å].
+
+    The Fourier transform of ``exp(i sigma V(r)) - 1`` for the analytic projected
+    potential V of one atom: an integral over the radius alone, without a grid.
+    """
+    potential = abtem.parametrizations.LobatoParametrization().projected_potential(
+        symbol
+    )
+    x, weights = np.polynomial.legendre.leggauss(1500)
+    x, weights = (x + 1) / 2, weights / 2
+    r, weights = 6.0 * x**2, 12.0 * x * weights  # dense at the nucleus
+    scattered = np.exp(1j * energy2sigma(energy) * potential(r)) - 1
+    return (2 * np.pi * r * weights * scattered) @ j0(2 * np.pi * np.outer(r, q))
+
+
+@devices
+@pytest.mark.parametrize("projection", ["infinite", "finite"])
+@pytest.mark.parametrize(
+    "offset", [(0.0, 0.0), (0.5, 0.5)], ids=["on a pixel", "between four"]
+)
+def test_a_gold_atom_scatters_with_the_amplitude_of_its_phase_shift(
+    offset, projection, device
+):
+    """The 60-120 mrad signal of a plane wave through one gold atom.
+
+    Gold is no weak scatterer: the phase shift sigma V is several radians near the
+    nucleus, and the frequencies of V that the grid does not hold change the
+    transmission function inside the antialiasing aperture. The signal is therefore
+    less accurate than that of a light atom: 21 % to 23 % too high with pixels of
+    0.05 Å, and 2.5 % to 3.1 % with the pixels of 0.025 Å here, for either
+    projection. In abTEM 1.1.0 it also depended on where the atom was: at 0.025 Å
+    only the infinite projection with the atom on a pixel was within the tolerance.
+    """
+    energy, (inner, outer) = 200e3, (60.0, 120.0)
+    extent, gpts, thickness = (8.0, 7.0), (320, 280), 4.0
+
+    sampling = np.array(extent) / gpts
+    position = (np.array(gpts) // 2 + offset) * sampling
+    atom = ase.Atoms(
+        "Au",
+        positions=[(*position, thickness / 2)],
+        cell=(*extent, thickness),
+        pbc=True,
+    )
+    potential = abtem.Potential(
+        atom,
+        gpts=gpts,
+        slice_thickness=thickness,
+        projection=projection,
+        device=device,
+    )
+    signal = (
+        abtem.PlaneWave(energy=energy, device=device)
+        .multislice(potential, detectors=abtem.AnnularDetector(inner, outer))
+        .compute()
+    )
+
+    q = np.hypot(
+        np.fft.fftfreq(gpts[0], sampling[0])[:, None],
+        np.fft.fftfreq(gpts[1], sampling[1])[None],
+    )
+    angles = q * energy2wavelength(energy) * 1e3
+    assert np.abs(angles[..., None] - (inner, outer)).min() > 1e-3
+    q = q[(angles > inner) & (angles < outer)]
+    amplitude = _single_atom_amplitude("Au", energy, q)
+    expected = (np.abs(amplitude) ** 2).sum() / np.prod(extent) ** 2
+
+    np.testing.assert_allclose(to_host_array(signal.array), expected, rtol=0.04)

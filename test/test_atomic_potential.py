@@ -669,12 +669,11 @@ class TestFiniteProjectionIsBandLimited:
         np.testing.assert_allclose(
             table._integrate_compiled(a, b, np.float64), expected, rtol=0, atol=atol
         )
-        if device == "gpu":
-            xp = get_array_module(device)
-            got = table._integrate_on_device(
-                a, b, xp.asarray(table.values), np.float64
-            )
-            np.testing.assert_allclose(asnumpy(got), expected, rtol=0, atol=atol)
+        if device == "mps":
+            return  # no double precision on Metal
+        xp = get_array_module(device)
+        got = table._integrate_on_device(a, b, xp.asarray(table.values), np.float64)
+        np.testing.assert_allclose(asnumpy(got), expected, rtol=0, atol=atol)
 
     def test_the_tables_follow_the_antialiasing_cutoff(self):
         integrator = QuadratureProjectionIntegrals()

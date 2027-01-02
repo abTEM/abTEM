@@ -14,7 +14,6 @@ import numpy as np
 from ase import Atoms
 from ase.data import chemical_symbols
 from numba import jit  # type: ignore
-from scipy import integrate  # type: ignore
 from scipy.optimize import brentq  # type: ignore
 from scipy.special import erf, j0  # type: ignore
 
@@ -655,9 +654,13 @@ def sinc(
     gpts: tuple[int, int], sampling: tuple[float, float], device: str = "cpu"
 ) -> np.ndarray:
     """
-    Returns an array representing a 2D sinc function centered at [0, 0]. The result is
-    used to compensate for the finite size of single pixels used for representing delta
-    functions.
+    Returns an array representing a 2D sinc function centered at [0, 0].
+
+    The function is ``sin(k) / k`` times the area of a pixel, with `k` the spatial
+    frequency in cycles per pixel, without the factor of π that the Fourier transform
+    of a pixel has (``sin(π k) / (π k)``). It does therefore not compensate for the
+    size of the pixels. abTEM no longer uses it: `delta_spectrum` places the atoms at
+    their exact positions.
 
     Parameters
     ----------
@@ -1010,8 +1013,12 @@ def _cached_band_limit(cache, gpts, spectrum) -> np.ndarray:
 class ScatteringFactorProjectionIntegrals(_CacheStateMixin, FieldIntegrator):
     """
     A FieldIntegrator calculating infinite projections of radial potential
-    parametrizations. The hybrid real and reciprocal space method by
-    Wouter Van den Broek et al. is used.
+    parametrizations.
+
+    The scattering factor of each element multiplies the Fourier transform of its
+    atoms, as in the hybrid real and reciprocal space method by Wouter Van den Broek
+    et al. The atoms are placed differently: at their exact positions, by
+    `delta_spectrum`, instead of shared between the nearest pixels.
 
     Parameters
     ----------
